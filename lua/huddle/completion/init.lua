@@ -1,4 +1,6 @@
 local config = require("huddle.config")
+local roles = require("huddle.roles")
+local util = require("huddle.util")
 
 local M = {}
 
@@ -52,7 +54,23 @@ local BUILTIN_COMMANDS = {
     { name = "bots", description = "List the agents of this channel and what they are doing", scope = "builtin", source = "builtin" },
     { name = "cancel", description = "Cancel the task of a topic, or all tasks", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "channel", description = "Open or create a channel, or list them", argument_hint = "[name]", scope = "builtin", source = "builtin" },
+    { name = "fork", description = "Copy this channel, with its agents and what they know, to a new one", argument_hint = "[name]", scope = "builtin", source = "builtin" },
     { name = "handoff", description = "Have an agent draft the first message of a new channel", argument_hint = "name goal", scope = "builtin", source = "builtin" },
+    { name = "help", description = "Show what each channel command does", scope = "builtin", source = "builtin" },
+    { name = "archive", description = "Move this channel to the archive", scope = "builtin", source = "builtin" },
+    { name = "context", description = "Show what the next prompt of an agent will have", argument_hint = "@topic", scope = "builtin", source = "builtin" },
+    { name = "focus", description = "Show only one agent, or all again", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
+    { name = "rename", description = "Give this channel another name", argument_hint = "name", scope = "builtin", source = "builtin" },
+    { name = "reply", description = "Reply in the thread of an answer", argument_hint = "#r1 text", scope = "builtin", source = "builtin" },
+    { name = "reset", description = "Give an agent a new session without its earlier messages", argument_hint = "@topic", scope = "builtin", source = "builtin" },
+    { name = "restore", description = "Bring back an archived channel", scope = "builtin", source = "builtin" },
+    { name = "search", description = "Search all channels, also archived ones", argument_hint = "words from:agent in:channel since:3d until:2026-12-25", scope = "builtin", source = "builtin" },
+    { name = "star", description = "Keep this channel first in the list, or not any more", scope = "builtin", source = "builtin" },
+    { name = "pin", description = "Put a text, an answer, or one of your messages in every prompt", argument_hint = "[#r1 | text]", scope = "builtin", source = "builtin" },
+    { name = "unpin", description = "Take a pinned message out of the prompts", argument_hint = "[#r1 | all]", scope = "builtin", source = "builtin" },
+    { name = "resume", description = "Go on with tasks that were not finished when Neovim was closed", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
+    { name = "retry", description = "Try failed tasks again, with what waited for them", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
+    { name = "tasks", description = "Show running, waiting, and failed tasks", scope = "builtin", source = "builtin" },
     { name = "recall", description = "Withdraw an answer or one of your messages, also from the agents' context", argument_hint = "[#r1]", scope = "builtin", source = "builtin" },
     { name = "remove", description = "End the session of an agent and take it out of the channel", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Archive the messages of this channel and give its agents new sessions", scope = "builtin", source = "builtin" },
@@ -601,15 +619,6 @@ function M.get_command_entries(session)
     out[#out + 1] = entry
   end
 
-  if session.group then
-    -- In the log of an agent, these go to the group.
-    for _, c in ipairs(M.get_builtin_commands("group")) do
-      if c.name == "add" or c.name == "bots" or c.name == "cancel" or c.name == "remove" or c.name == "recall" or c.name == "channel" or c.name == "handoff" then
-        add(c)
-      end
-    end
-  end
-
   for _, c in ipairs(session.commands or {}) do
     add({
       name = c.name,
@@ -1116,9 +1125,6 @@ local function build_add_items(line, row0, col0)
       return nil
     end
   end
-  if #names > 1 and not vim.tbl_contains(names, "all") and #listed == 0 then
-    names[#names + 1] = "all"
-  end
   local items = {}
   for i, name in ipairs(names) do
     if not vim.tbl_contains(listed, name) then
@@ -1126,7 +1132,7 @@ local function build_add_items(line, row0, col0)
         label = name,
         filterText = at .. name,
         kind = get_kinds().Reference,
-        labelDetails = { description = i > #config.provider_names() and "one of each" or "new topic" },
+        labelDetails = { description = "new topic" },
         sortText = string.format("!%03d", i),
         textEdit = {
           newText = name,
@@ -1141,7 +1147,221 @@ local function build_add_items(line, row0, col0)
   return items
 end
 
----Topics to cancel or remove, if the cursor is in the names after `/cancel` or `/remove`.
+---@class huddle.ModelChoice
+---@field value string what `model:` is set to
+---@field name? string
+---@field efforts? string[] empty if the model has no effort setting
+---@field is_default? boolean
+
+local CLAUDE_EFFORTS = { "low", "medium", "high", "xhigh", "max" }
+-- For a CLI that could not be asked.
+local COMMON_EFFORTS = { "low", "medium", "high" }
+local MODELS_TTL_MS = 10 * 60 * 1000
+
+---Models by provider. Asking a CLI takes seconds, so it is done once, also for requests that come in the meantime.
+---@type table<string, { at: integer, choices?: huddle.ModelChoice[], waiting?: function[] }>
+local model_cache = {}
+
+---@param group huddle.Group
+---@param provider string
+---@param cb fun(choices: huddle.ModelChoice[]) empty if they are not known
+local function model_choices(group, provider, cb)
+  local cfg = config.options.providers[provider] or {}
+  local driver = require("huddle.drivers").get(cfg.adapter or provider) or {}
+  if driver.known_models then
+    return cb(vim.tbl_map(function(model)
+      return { value = model.modelId, name = model.name, efforts = CLAUDE_EFFORTS }
+    end, driver.known_models()))
+  end
+  -- A session has already asked.
+  for _, member in pairs(group.members) do
+    if member.provider_name == provider and member.driver and member.driver.model_choices then
+      local found = member.driver:model_choices()
+      if #found > 0 then
+        return cb(found)
+      end
+    end
+  end
+  local entry = model_cache[provider]
+  if entry and entry.waiting then
+    entry.waiting[#entry.waiting + 1] = cb
+    return
+  elseif entry and now_ms() - entry.at < MODELS_TTL_MS then
+    return cb(entry.choices)
+  end
+  local resolved = driver.list_model_choices and require("huddle.providers").resolve(provider, cfg)
+  if not resolved then
+    return cb({})
+  end
+  entry = { at = now_ms(), waiting = { cb } }
+  model_cache[provider] = entry
+  driver.list_model_choices(resolved, group.cwd, function(err, choices)
+    choices = choices or {}
+    if err then
+      util.log("completion", "cannot list the models of " .. provider .. ": " .. tostring(err.message))
+    end
+    local waiting = entry.waiting
+    entry.waiting, entry.at, entry.choices = nil, now_ms(), choices
+    if #choices == 0 then
+      model_cache[provider] = nil
+    end
+    for _, fn in ipairs(waiting) do
+      fn(choices)
+    end
+  end)
+end
+
+---The efforts of the model that a new agent of the provider will use.
+---@param group huddle.Group
+---@param provider string
+---@param options huddle.AgentOptions that are already on the line
+---@param cb fun(efforts: string[])
+local function effort_choices(group, provider, options, cb)
+  local cfg = config.options.providers[provider] or {}
+  local adapter = cfg.adapter or provider
+  if adapter == "claude" then
+    for _, member in pairs(group.members) do
+      local opt = member.provider_name == provider and member:find_config_option("thought_level")
+      local found = opt and util.flatten_select_options(opt.options) or {}
+      if #found > 0 then
+        return cb(vim.tbl_map(function(choice)
+          return tostring(choice.value)
+        end, found))
+      end
+    end
+    return cb(CLAUDE_EFFORTS)
+  end
+  local model = (roles.apply(provider, cfg, options) or cfg).model
+  if type(model) ~= "string" or model == "" then
+    model = require("huddle.state").get_last_model(provider)
+  end
+  model_choices(group, provider, function(choices)
+    local all = {}
+    for _, choice in ipairs(choices) do
+      for _, effort in ipairs(choice.efforts or {}) do
+        if not vim.list_contains(all, effort) then
+          all[#all + 1] = effort
+        end
+        -- The model may be given with its effort, as agy lists it.
+        if model == choice.value .. "-" .. effort then
+          return cb(choice.efforts)
+        end
+      end
+      if choice.value == model or (not model and choice.is_default) then
+        return cb(choice.efforts or {})
+      end
+    end
+    cb(#choices > 0 and all or COMMON_EFFORTS)
+  end)
+end
+
+---What can follow `model:` or `effort:` for agents of these providers.
+---@param group huddle.Group
+---@param key "model"|"effort"
+---@param providers string[]
+---@param options huddle.AgentOptions that are already on the line
+---@param cb fun(choices: { value: string, name?: string }[])
+local function option_choices(group, key, providers, options, cb)
+  if key == "model" then
+    return model_choices(group, providers[1], cb)
+  end
+  -- Only the efforts that all of them have.
+  local common
+  local function step(i)
+    if i > #providers then
+      return cb(vim.tbl_map(function(value)
+        return { value = value }
+      end, common or {}))
+    end
+    effort_choices(group, providers[i], options, function(efforts)
+      common = vim.tbl_filter(function(value)
+        return vim.list_contains(efforts, value)
+      end, common or efforts)
+      step(i + 1)
+    end)
+  end
+  step(1)
+end
+
+---`model:`, `effort:`, and `role:` after the names of an `/add`, and their values.
+---@param group huddle.Group
+---@param line string
+---@param row0 integer
+---@param col0 integer
+---@param cb fun(items: table[])
+---@return boolean handled false if the cursor is somewhere else
+local function complete_add_options(group, line, row0, col0, cb)
+  local group_mod = require("huddle.group")
+  local before = line:sub(1, col0)
+  local word = before:match("%S*$")
+  local done = before:sub(1, #before - #word)
+  local parsed = group_mod.parse_add_line(done, group_mod.names_by_length())
+  if not parsed or #parsed.names == 0 or #parsed.invalid > 0 or vim.trim(done:sub(parsed.head + 1)) ~= "" then
+    return false
+  end
+  local providers = vim.tbl_values(parsed.providers)
+  local adapter = group_mod.one_adapter(providers)
+  local given = parsed.options or {}
+  local function item(text, start, description, index)
+    return {
+      label = text,
+      filterText = text,
+      kind = get_kinds().Reference,
+      labelDetails = description and { description = description } or nil,
+      sortText = string.format("!%03d", index),
+      textEdit = {
+        newText = text,
+        range = {
+          start = { line = row0, character = start },
+          ["end"] = { line = row0, character = col0 },
+        },
+      },
+    }
+  end
+  local key, value = word:match("^(%a+):(.*)$")
+  if key == "role" then
+    local items = {}
+    for i, name in ipairs(given.role and {} or roles.names()) do
+      local permission = roles.get(name)
+      items[i] = item(name, col0 - #value, permission and permission.permission, i)
+    end
+    cb(items)
+    return true
+  elseif key == "model" or key == "effort" then
+    if given[key] or (key == "model" and not adapter) then
+      cb({})
+      return true
+    end
+    option_choices(group, key, providers, given, function(choices)
+      local items = {}
+      for i, choice in ipairs(choices) do
+        local name = choice.name ~= choice.value and choice.name or nil
+        items[i] = item(tostring(choice.value), col0 - #value, name, i)
+      end
+      cb(items)
+    end)
+    return true
+  end
+  if adapter and not given.model then
+    -- `model:` is likely next, and should not have to wait for the CLI.
+    model_choices(group, providers[1], function() end)
+  end
+  local items = {}
+  for i, name in ipairs({ "model", "effort", "role" }) do
+    if vim.startswith(name, word) and not given[name] and (name ~= "model" or adapter) then
+      items[#items + 1] = item(name .. ":", col0 - #word, "of the new agent", i)
+    end
+  end
+  if #items == 0 then
+    return false
+  end
+  cb(items)
+  return true
+end
+
+local NAMED_COMMANDS = { cancel = "every task", remove = "every agent", retry = "every failed task", resume = "every paused task", reset = "every agent", focus = "every agent", context = false }
+
+---Topics to choose from, if the cursor is in the names after `/cancel`, `/remove`, `/retry`, or `/resume`.
 ---@param group huddle.Group
 ---@param line string
 ---@param row0 integer
@@ -1152,7 +1372,7 @@ local function build_cancel_items(group, line, row0, col0, around)
   local before = line:sub(1, col0)
   local cmd, names = before:match("^%s*/(%a+)%s(.*)$")
   cmd = cmd and cmd:lower()
-  if (cmd ~= "cancel" and cmd ~= "remove") or vim.trim(table.concat(around and around.above or {})) ~= "" then
+  if NAMED_COMMANDS[cmd] == nil or vim.trim(table.concat(around and around.above or {})) ~= "" then
     return nil
   end
   local word = names:match("[^%s,]*$")
@@ -1175,12 +1395,12 @@ local function build_cancel_items(group, line, row0, col0, around)
       },
     }
   end
-  local open = cmd == "cancel" and group:cancellable() or group:bots()
+  local open = cmd == "cancel" and group:cancellable() or (cmd == "retry" or cmd == "resume") and group:choices_for(cmd) or group:bots()
   for _, entry in ipairs(open) do
     add(entry.name, entry.status, entry.text or entry.title)
   end
-  if #open > 0 and not vim.tbl_contains(config.provider_names(), "all") then
-    add("all", cmd == "cancel" and "every task" or "every agent")
+  if #open > 0 and NAMED_COMMANDS[cmd] and not vim.tbl_contains(config.provider_names(), "all") then
+    add("all", NAMED_COMMANDS[cmd])
   end
   return items
 end
@@ -1282,7 +1502,7 @@ local function build_channel_items(group, line, row0, col0, around)
       label = channel.name,
       filterText = line:sub(start, start) == "#" and ("#" .. channel.name) or channel.name,
       kind = get_kinds().Reference,
-      labelDetails = { description = channel.name == group.channel and "this channel" or channel.status },
+      labelDetails = { description = (channel.starred and "★ " or "") .. (channel.name == group.channel and "this channel" or channel.status) },
       sortText = string.format("!%04d", i),
       textEdit = {
         newText = channel.name,
@@ -1379,17 +1599,24 @@ end
 ---@return fun()?
 function M.get_completions(session, line, row0, col0, callback, around)
   local group = session and (session.is_group and session or session.group)
-  local channels = group and build_channel_items(group, line, row0, col0, around)
+  -- The log of an agent has the commands of that agent, not those of the channel.
+  local home = group == session and group or nil
+  local channels = home and build_channel_items(group, line, row0, col0, around)
   if channels then
     callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = channels })
     return nil
   end
-  local add = group and build_add_items(line, row0, col0)
+  local add = home and build_add_items(line, row0, col0)
   if add then
     callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = add })
     return nil
   end
-  local cancel = group and build_cancel_items(group, line, row0, col0, around)
+  if home and complete_add_options(group, line, row0, col0, function(items)
+    callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = items })
+  end) then
+    return nil
+  end
+  local cancel = home and build_cancel_items(group, line, row0, col0, around)
   if cancel then
     callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = cancel })
     return nil

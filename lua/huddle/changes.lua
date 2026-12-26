@@ -20,7 +20,7 @@ end
 ---@param item table
 ---@param cwd? string
 ---@return string
-local function absolute_path(item, cwd)
+function M.absolute_path(item, cwd)
   local path = item.file or item.path or ""
   if path:sub(1, 1) ~= "/" and type(cwd) == "string" and cwd ~= "" then
     path = cwd .. "/" .. path
@@ -135,7 +135,7 @@ function M.build(items, cwd)
   local groups, by_file = {}, {}
   for _, item in ipairs(type(items) == "table" and items or {}) do
     if type(item) == "table" and item.type == "diff" then
-      local file = absolute_path(item, cwd)
+      local file = M.absolute_path(item, cwd)
       local group = by_file[file]
       if not group then
         group = { file = file, path = tostring(item.path or "file"), items = {} }
@@ -250,7 +250,7 @@ function M.edited_files(blocks, first, cwd)
       for _, item in ipairs(blk.content) do
         -- Items without a file are summaries, such as the codex turn diff.
         if type(item) == "table" and item.type == "diff" and item.file then
-          local path = absolute_path(item, cwd)
+          local path = M.absolute_path(item, cwd)
           local entry = by_file[path]
           if not entry then
             entry = { path = item.path, file = path, items = {}, added = 0, removed = 0 }

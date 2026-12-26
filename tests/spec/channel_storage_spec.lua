@@ -206,7 +206,7 @@ run_test("channel: channels are separate chats of one directory", function()
     -- The picker, also for a new channel.
     local orig_select, orig_input = vim.ui.select, vim.ui.input
     vim.ui.select = function(all, opts, cb)
-      assert_true(opts.format_item(all[1]) == "#main — new answers", opts.format_item(all[1]))
+      assert_true(vim.startswith(opts.format_item(all[1]), "#main — new answers — "), opts.format_item(all[1]))
       cb(all[#all])
     end
     vim.ui.input = function(_, cb) cb("Review") end
@@ -294,11 +294,22 @@ run_test("channel: /handoff has an agent draft the first message of a new channe
     h.done("mock_claude#01", "<handoff>BUILD</handoff>")
     wait_for(function() return dev:get_prompt_text() == "/add mock_codex\nBUILD" end, 1000, "draft for the other: " .. dev:get_prompt_text())
 
+    -- `@all` in the goal: the draft names every provider that can be started.
+    vim.api.nvim_set_current_buf(main.buf)
+    h.say("/handoff everyone @mock_claude#01 ask @all")
+    h.wait_prompt("mock_claude#01", 3)
+    local every = arrive("everyone")
+    local expected = vim.tbl_filter(function(name)
+      return require("huddle.providers").resolve(name, require("huddle.config").options.providers[name]) ~= nil
+    end, require("huddle.config").provider_names())
+    h.done("mock_claude#01", "<handoff>ASK</handoff>")
+    wait_for(function() return every:get_prompt_text() == "/add " .. table.concat(expected, ",") .. "\nASK" end, 1000, "draft for all: " .. every:get_prompt_text())
+
     -- Cancelled, and the channel cleared meanwhile: no draft, and the user is told.
     for i, stop in ipairs({ function() main.session:cancel() end, function() main:clear() end }) do
       vim.api.nvim_set_current_buf(main.buf)
       h.say("/handoff ops" .. i .. " @mock_claude#01 ship it")
-      h.wait_prompt("mock_claude#01", 2 + i)
+      h.wait_prompt("mock_claude#01", 3 + i)
       local ops = arrive("ops" .. i)
       h.notes = {}
       main.session.members["mock_claude#01"].driver.cancel = function() h.finish["mock_claude#01"](nil, { stop_reason = "cancelled" }) end
@@ -344,17 +355,22 @@ run_test("channel: handoff from a title, a log, the keymap, and into an edited m
     assert_true(target:get_prompt_text() == "edited text", target:get_prompt_text())
     target._edit = nil
 
-    -- In a log, its own topic writes it, not the last one.
+    -- In a log, it is that of the agent: a new chat, whose draft is written by that agent and not the last one.
     h.say("@mock_codex#01 again")
     h.wait_prompt("mock_codex#01", 2)
     h.done("mock_codex#01", "THREE")
     local log = main._logs[main.session.members["mock_claude#01"]]
     vim.api.nvim_set_current_buf(log.buf)
-    log:append_prompt_text("/handoff more go on")
+    log:append_prompt_text("/handoff mock_codex go on, @mock_codex#01")
     log:submit()
-    h.wait_prompt("mock_claude#01", 3)
+    assert_true(h.wait_prompt("mock_claude#01", 3):find("> go on, @mock_codex#01", 1, true), h.prompts["mock_claude#01"][3])
     wait_for(function() return vim.api.nvim_get_current_buf() ~= log.buf end, 1000, "opened from the log")
-    table.insert(h.views, view_mod.get(vim.api.nvim_get_current_buf()))
+    local chat = view_mod.get(vim.api.nvim_get_current_buf())
+    table.insert(h.views, chat)
+    assert_true(not chat._group and chat.session.provider_name == "mock_codex", chat.session.provider_name)
+    h.done("mock_claude#01", "<handoff>GO</handoff>")
+    wait_for(function() return chat:get_prompt_text() == "GO" end, 1000, "draft in the chat")
+    assert_true(#h.prompts["mock_codex#01"] == 2, "a mention in the goal calls nobody")
   end)
 end)
 

@@ -534,12 +534,7 @@ run_test("channel: /cancel cancels the named tasks", function()
     wait_for(function() return not g._running["mock_codex#01"] and not g._running["mock_claude#02"] end, 5000, "both cancelled")
     assert_true(g._running["mock_claude#01"] ~= nil, "not named")
 
-    -- In a log, the name can be left out.
-    local log = h.v._logs[g.members["mock_claude#01"]]
-    assert_true(labels(log, "/cancel @")[1] == "@mock_claude#01", "completion in a log")
-    log:clear_prompt()
-    log:append_prompt_text("/cancel")
-    log:submit()
+    h.say("/cancel @mock_claude#01")
     wait_for(function() return not g._running["mock_claude#01"] end, 5000, "cancelled from the log")
 
     h.say("/add mock_codex @mock_claude#01 f @mock_codex after:mock_claude#01 g")
@@ -797,5 +792,140 @@ run_test("channel: failed startup drops queued work and dependents, then allows 
     assert_true(p:find("retry", 1, true), p)
     h.done("dev", "RECOVERED")
     assert_true(not h.g:is_busy() and not h.prompts.reader, "old dependencies stay dropped")
+  end)
+end)
+
+run_test("channel: messages to a busy topic are queued, and send_now adds them to its turn", function()
+  with_group(function(h)
+    local steered = {}
+    -- What the stubbed CLIs of claude and codex do in a real turn.
+    local function takes_messages(name)
+      local d = h.g.members[name].driver
+      d.can_steer = function() return true end
+      d.joins_channel_turn = d.can_steer
+      d.steer = function(_, text, id)
+        steered[#steered + 1] = { text = text, id = id }
+        return true
+      end
+    end
+    local function event(name, ev) h.g.members[name]:_on_event(ev) end
+
+    h.say("/add mock_claude:dev FIRST")
+    h.wait_prompt("dev", 1)
+    takes_messages("dev")
+    h.say("/add mock_codex:reader after:dev review")
+    event("dev", { type = "assistant_delta", text = "ANSWER_ONE" })
+    h.say("@dev SECOND")
+    h.has("Queued")
+    assert_true(#steered == 0 and #h.prompts.dev == 1, "queued by default")
+    h.v:send_now()
+    assert_true(#steered == 1 and #h.prompts.dev == 1, "added to the turn")
+    assert_true(steered[1].text:find('needs_reply="true">\n@dev SECOND', 1, true) and not steered[1].text:find("FIRST", 1, true), steered[1].text)
+    h.has("Continues below, with your next message")
+    h.has("has not read your message yet")
+    h.has("Waiting for dev")
+    event("dev", { type = "steer_applied", id = steered[1].id })
+    h.lacks("has not read your message yet")
+    event("dev", { type = "tool_call", id = "t1", title = "ls", status = "completed" })
+    h.done("dev", "ANSWER_TWO")
+    local answer = h.g.messages[#h.g.messages]
+    assert_true(answer.text == "ANSWER_ONE\n\nANSWER_TWO", answer.text)
+    local text = h.text()
+    assert_true(text:find("@dev SECOND", 1, true) < text:find("ANSWER_ONE", 1, true), "answer is below the message")
+    -- What waited for the first task gets the answer of the whole turn.
+    local p = h.wait_prompt("reader", 1)
+    assert_true(p:find("ANSWER_TWO", 1, true), p)
+    h.done("reader", "ok")
+
+    -- A message the agent did not get before the turn was cancelled comes with the next one.
+    h.say("@dev THIRD")
+    h.wait_prompt("dev", 2)
+    h.say("@dev after:dev LATER")
+    h.v:send_now()
+    assert_true(#steered == 1, "after: waits")
+    h.say("@dev FOURTH")
+    h.v:send_now()
+    assert_true(#steered == 2 and not steered[2].text:find("LATER", 1, true), "added past a task that waits")
+    h.g:cancel_topic("dev")
+    h.finish.dev(nil, { stop_reason = "cancelled" })
+    wait_for(function() return not h.g._running.dev end, 1000, "cancelled")
+    h.say("@dev FIFTH")
+    p = h.wait_prompt("dev", 3)
+    assert_true(p:find("FOURTH", 1, true) and p:find("FIFTH", 1, true) and not p:find("THIRD", 1, true), p)
+    h.done("dev", "ANSWER_FIVE")
+    h.wait_prompt("dev", 4)
+
+    -- Recalling the first message of a turn also withdraws the shared answer.
+    h.say("@dev SIXTH")
+    h.say("@dev SEVENTH")
+    h.v:send_now()
+    assert_true(#steered == 2, "asks which one")
+    -- The user picks the later one; the other stays queued.
+    for _, title in ipairs(h.v._titles) do
+      local msg = h.g:message_of(title.block_id)
+      if msg and msg.text == "@dev SEVENTH" then
+        vim.api.nvim_win_set_cursor(0, { title.row + 1, 0 })
+        assert_true(table.concat(h.v:_action_hints(title), " "):find("send now", 1, true), "hint on the title")
+        break
+      end
+    end
+    h.v:send_now()
+    assert_true(#steered == 3 and steered[3].text:find("SEVENTH", 1, true) and not steered[3].text:find("SIXTH", 1, true), vim.inspect(steered))
+    event("dev", { type = "steer_applied", id = steered[#steered].id })
+    h.done("dev", "SHARED")
+    local first
+    for _, msg in ipairs(h.g.messages) do
+      first = msg.text == "@dev after:dev LATER" and msg or first
+    end
+    assert_true(h.wait_prompt("dev", 5):find("SIXTH", 1, true), "the other one runs next")
+    h.done("dev", "ANSWER_SIX")
+    assert_true(h.g:recall({ first }), "recalled")
+    h.lacks("SHARED")
+    h.has("ANSWER_SIX")
+
+    -- agy takes no messages in a channel, so they are queued.
+    h.say("/add mock_agy:other ONE")
+    h.wait_prompt("other", 1)
+    h.g.members.other.driver.can_steer = function() return true end
+    h.g.members.other.driver.steer = function() error("agy got a message") end
+    h.say("@other TWO")
+    h.v:send_now()
+    h.has("Queued")
+    h.done("other", "one")
+    h.wait_prompt("other", 2)
+    h.done("other", "two")
+  end)
+end)
+
+run_test("channel: send_now works while the CLI starts, but not during a handoff", function()
+  with_group(function(h)
+    local finish_start = hold_start(h.g)
+    local steered = {}
+    h.say("/add mock_codex:dev FIRST")
+    local d = h.g.members.dev.driver
+    d.joins_channel_turn = function() return true end
+    d.can_steer = d.joins_channel_turn
+    d.is_running = d.joins_channel_turn
+    d.steer = function(_, text) steered[#steered + 1] = text return true end
+    h.say("@dev SECOND")
+    h.v:send_now()
+    h.has("Sent as soon as the agent has started")
+    assert_true(#steered == 0, "not before the start")
+    finish_start(nil)
+    h.wait_prompt("dev", 1)
+    assert_true(#steered == 1 and steered[1]:find("SECOND", 1, true), vim.inspect(steered))
+    assert_true(not h.prompts.dev[1]:find("SECOND", 1, true), h.prompts.dev[1])
+    h.done("dev", "BOTH")
+
+    local got
+    assert_true(h.g:ask("@dev HANDOFF", function(task) got = task.output end), "asked")
+    h.wait_prompt("dev", 2)
+    h.say("@dev UNRELATED")
+    h.v:send_now()
+    assert_true(#steered == 1, "queued behind the handoff")
+    h.done("dev", "SUMMARY")
+    h.wait_prompt("dev", 3)
+    assert_true(got == "SUMMARY", tostring(got))
+    h.done("dev", "ok")
   end)
 end)

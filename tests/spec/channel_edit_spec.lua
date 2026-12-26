@@ -403,13 +403,14 @@ do
   run_test("channel: an edit can exchange @all and single mentions", function()
     with_mocks(function(h)
       local g = h.g
+      h.say("/add mock_codex")
       h.say("/add mock_agy busy")
       h.wait_prompt("mock_agy#01", 1)
       h.say("/add mock_claude after:mock_agy#01 x")
-      local msg = g.messages[2]
+      local msg = g.messages[3]
       local claude = h.task(msg, "mock_claude#01")
-      assert_true(h.edit(msg, "/add all after:mock_agy#01 x2"))
-      assert_true(names(msg.to) == "mock_agy#02 mock_claude#01 mock_codex#01", names(msg.to))
+      assert_true(h.edit(msg, "@all after:mock_agy#01 x2"))
+      assert_true(names(msg.to) == "mock_agy#01 mock_claude#01 mock_codex#01", names(msg.to))
       assert_true(h.task(msg, "mock_claude#01") == claude, "keeps its task")
       for _, name in ipairs(msg.to) do
         local task = h.task(msg, name)
@@ -417,16 +418,17 @@ do
         assert_true(not vim.tbl_contains(task.peers, name), "not its own peer")
       end
 
-      assert_true(h.edit(msg, "/add mock_claude after:mock_agy#01 x3"))
+      assert_true(h.edit(msg, "@mock_claude#01 after:mock_agy#01 x3"))
       assert_true(names(msg.to) == "mock_claude#01" and #g._tasks == 2, names(msg.to))
       assert_true(claude.peers == nil and names(claude.deps) == "mock_agy#01", "asked alone again")
     end)
     -- An agent that has started did not get the @all, so the others wait for it.
     with_mocks(function(h)
+      h.say("/add mock_agy")
       h.say("/add mock_claude,mock_codex @mock_claude x @mock_codex after:mock_claude y")
       h.wait_prompt("mock_claude#01", 1)
-      local msg = h.g.messages[1]
-      assert_true(h.edit(msg, "/add all after:all z"))
+      local msg = h.g.messages[2]
+      assert_true(h.edit(msg, "@all after:all z"))
       for _, name in ipairs({ "mock_agy#01", "mock_codex#01" }) do
         assert_true(names(h.task(msg, name).deps) == "mock_claude#01", name .. ": " .. names(h.task(msg, name).deps))
       end
@@ -441,7 +443,8 @@ do
       h.done("mock_codex#01", "A_DONE")
       h.say("/add mock_agy busy")
       h.wait_prompt("mock_agy#01", 1)
-      h.say("/add all after:mock_agy#01 x #r1")
+      h.say("/add mock_claude")
+      h.say("@all after:mock_agy#01 x #r1")
       local msg = g.messages[#g.messages]
       local path = h.group.log_path(h.cwd)
       local function snapshot()
@@ -468,7 +471,7 @@ do
         [""] = "message is empty",
         ["nobody"] = "has to mention an agent",
         ["/add mock_claude y #r99"] = "no answer #r99",
-        ["/add all y #r1 #r99"] = "no answer #r99",
+        ["@all y #r1 #r99"] = "no answer #r99",
         ["/add mock_claude after:mock_agy#77 y"] = "no topic mock_agy#77",
         ["/add mock_claude after:mock_codex y\n/add mock_codex after:mock_claude z"] = "would wait for a task that waits for it",
       }) do

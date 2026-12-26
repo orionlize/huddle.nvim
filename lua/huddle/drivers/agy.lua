@@ -589,6 +589,46 @@ function M.list_models(resolved, cwd, cb)
   end
 end
 
+local EFFORT_RANK = { none = 1, low = 2, medium = 3, high = 4, xhigh = 5, max = 6 }
+
+---The CLI lists each model once per effort (`gemini-x-low`, `gemini-x-high`), but a session has them as two options.
+---@param models? { modelId: string, name?: string }[]
+---@return huddle.ModelChoice[]
+local function group_models(models)
+  local out, by_id = {}, {}
+  for _, m in ipairs(models or {}) do
+    local id, effort = tostring(m.modelId):match("^(.+)%-(%l+)$")
+    if not EFFORT_RANK[effort] then
+      id, effort = tostring(m.modelId), nil
+    end
+    local choice = by_id[id]
+    if not choice then
+      local name = tostring(m.name or id)
+      choice = { value = id, name = effort and name:gsub("%s*%([^()]*%)$", "") or name, efforts = {} }
+      by_id[id] = choice
+      out[#out + 1] = choice
+    end
+    if effort then
+      choice.efforts[#choice.efforts + 1] = effort
+    end
+  end
+  for _, choice in ipairs(out) do
+    table.sort(choice.efforts, function(a, b)
+      return EFFORT_RANK[a] < EFFORT_RANK[b]
+    end)
+  end
+  return out
+end
+
+---@param resolved huddle.ResolvedProvider
+---@param cwd string
+---@param cb fun(err?: table, choices?: huddle.ModelChoice[])
+function M.list_model_choices(resolved, cwd, cb)
+  M.list_models(resolved, cwd, function(err, models)
+    cb(err, not err and group_models(models) or nil)
+  end)
+end
+
 ---@return table
 local function build_initialize_params()
   return {
@@ -1083,6 +1123,31 @@ function AgyDriver:_build_models()
   }
 end
 
+---@return huddle.ModelChoice[] as listed by the running session
+function AgyDriver:model_choices()
+  return group_models((self._models or {}).availableModels)
+end
+
+---A changed option comes without the list of models, whose ids have the effort in them.
+function AgyDriver:_sync_current_model()
+  local model = find_config_option(self._config_options, "model")
+  if not model or type(self._models) ~= "table" then
+    return
+  end
+  local effort = find_config_option(self._config_options, "thought_level")
+  local with_effort = effort and string.format("%s-%s", model.currentValue, effort.currentValue)
+  local found
+  for _, m in ipairs(self._models.availableModels or {}) do
+    if m.modelId == with_effort then
+      found = with_effort
+      break
+    elseif m.modelId == model.currentValue then
+      found = m.modelId
+    end
+  end
+  self._models.currentModelId = found or self._models.currentModelId
+end
+
 ---@param event table
 function AgyDriver:_emit(event)
   if self._opts.on_event then
@@ -1137,6 +1202,8 @@ function AgyDriver:_apply_session_state(result)
     if type(result.models.currentModelId) == "string" and result.models.currentModelId ~= "" then
       self._state.model = result.models.currentModelId
     end
+  elseif type(result.configOptions) == "table" then
+    self:_sync_current_model()
   end
   if type(result.modes) == "table" then
     self._modes = normalize_modes(result.modes, self._config_options)
@@ -1234,9 +1301,11 @@ function AgyDriver:_on_notification(method, params)
     if type(update.configOptions) == "table" then
       self._config_options = update.configOptions
       self._modes = normalize_modes(self._modes, self._config_options)
+      self:_sync_current_model()
       self:_emit({
         type = "config",
         modes = self._modes,
+        models = self._models,
         config_options = self._config_options,
       })
     end
@@ -1477,20 +1546,29 @@ function AgyDriver:_apply_initial_overrides(desired, done)
     local cur_model = self._models and self._models.currentModelId
     if desired.model ~= cur_model then
       steps[#steps + 1] = function(next_step)
-        self:set_model(desired.model, function()
-          next_step()
+        -- The answer to `session/set_model` does not have the new options, which the effort depends on.
+        self:set_config_option("model", desired.model, function(err)
+          if err then
+            self:set_model(desired.model, function()
+              next_step()
+            end)
+          else
+            next_step()
+          end
         end)
       end
     end
   end
   if type(desired.effort) == "string" and desired.effort ~= "" then
-    local opt = find_config_option(self._config_options, "thought_level")
-    if opt and desired.effort ~= opt.currentValue then
-      steps[#steps + 1] = function(next_step)
-        self:set_config_option("thought_level", desired.effort, function()
-          next_step()
-        end)
+    steps[#steps + 1] = function(next_step)
+      -- Only now: the model that was just set has its own efforts.
+      local opt = find_config_option(self._config_options, "thought_level")
+      if not opt or desired.effort == opt.currentValue then
+        return next_step()
       end
+      self:set_config_option("thought_level", desired.effort, function()
+        next_step()
+      end)
     end
   end
 
@@ -1603,9 +1681,46 @@ function AgyDriver:_open_session(resume_session_id, cb)
   end)
 end
 
+---@return boolean whether sessions can be copied; an older CLI may still refuse
+function M.can_fork()
+  return true
+end
+
+---Copy a session and open the copy. The CLI copies only the current state, so this fails if the session has gone on.
+---@param session_id string
+---@param fork_at number time in seconds
+---@param cb fun(err?: table, info?: table)
+function AgyDriver:_fork_session(session_id, fork_at, cb)
+  local sc = self._capabilities.sessionCapabilities or self._capabilities.session_capabilities or {}
+  if not sc.fork then
+    cb({ message = "this version of agy cannot copy a session" }, nil)
+    return
+  end
+  self._client:request("session/list", { cwd = self._opts.cwd }, function(list_err, list_res)
+    local updated
+    for _, item in ipairs(not list_err and type(list_res) == "table" and type(list_res.sessions) == "table" and list_res.sessions or {}) do
+      updated = item.sessionId == session_id and item.updatedAt or updated
+    end
+    -- The CLI can save the end of a turn a moment after the turn is over.
+    local limit = os.date("!%Y-%m-%dT%H:%M:%S", math.floor(fork_at) + 2)
+    if type(updated) ~= "string" or updated:sub(1, 19) > limit then
+      cb({ message = "cannot copy the session: " .. (updated and "it has gone on since" or "it was not found") }, nil)
+      return
+    end
+    self._client:request("session/fork", { sessionId = session_id, cwd = self._opts.cwd, mcpServers = {} }, function(err, res)
+      if err or type(res) ~= "table" or type(res.sessionId) ~= "string" then
+        cb(err or { message = "agy did not copy the session" }, nil)
+        return
+      end
+      self:_open_session(res.sessionId, cb)
+    end)
+  end, 15000)
+end
+
 ---@param resume_session_id? string
 ---@param cb fun(err?: table, info?: table)
-function AgyDriver:start(resume_session_id, cb)
+---@param fork_at? number go on in a copy of the session as it was at this time, in seconds
+function AgyDriver:start(resume_session_id, cb, fork_at)
   if self._warm_client then
     local warm = self._warm_client
     self._warm_client = nil
@@ -1653,6 +1768,10 @@ function AgyDriver:start(resume_session_id, cb)
     end
     if type(init_res) == "table" and type(init_res.agentCapabilities) == "table" then
       self._capabilities = init_res.agentCapabilities
+    end
+    if resume_session_id and fork_at then
+      self:_fork_session(resume_session_id, fork_at, cb)
+      return
     end
     self:_open_session(resume_session_id, cb)
   end)

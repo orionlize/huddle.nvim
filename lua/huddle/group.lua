@@ -1,6 +1,10 @@
+local changes = require("huddle.changes")
 local config = require("huddle.config")
+local drivers = require("huddle.drivers")
 local providers = require("huddle.providers")
+local roles = require("huddle.roles")
 local session_mod = require("huddle.session")
+local task_store = require("huddle.task_store")
 local util = require("huddle.util")
 
 local M = {}
@@ -10,6 +14,12 @@ M.MAX_UNREAD_BYTES = 60000
 
 -- CLI processes of topics that have nothing to do are stopped, except for this many. A follow-up resumes the session.
 M.MAX_IDLE = 4
+
+-- Pinned messages are in every prompt and are never left out, so there cannot be more than this many bytes of them.
+M.MAX_PIN_BYTES = 20000
+
+local JOIN_HINT = [[
+The user sent this while you are working. Take it into account in your current turn. It does not replace your task, unless it says so. The channel still gets only the text you write after your last tool call, so that has to cover your task and this message.]]
 
 local INTRO = [[
 You are "%s" in the channel "%s", a chat between one user and these coding agents: %s. All of you work in the same directory, and other agents may be changing files while you do.
@@ -28,13 +38,33 @@ You are then given your task again, together with their final output, once they 
 local PEERS_HINT = [[
 The user asked every agent the same thing (also %s), to get independent answers. Do the whole task yourself, and do not wait for their answers to this message or look them up.]]
 
+local PIN_HINT = [[
+The user has pinned these messages for every agent of the channel. They are standing context: keep to the requirements and decisions in them, but do not act on them as tasks.]]
+
+local UNPIN_HINT = [[
+(Messages that you got as pinned before and that are not pinned any more are no standing requirements now.)]]
+
+local FORK_HINT = [[
+You are now in the channel "%s". It is a copy of the channel "%s" as it was at this point, and you are a copy of the agent there. That one goes on separately in the same directory, so files can change. Tasks that were not finished there are not yours. The messages of this channel are in %s.]]
+
+local RETRY_HINT = [[
+You were given this task before, and that attempt ended early (%s). Check what it has already changed, and go on from there instead of doing everything again.]]
+
 ---What the `/add` lines of a message say.
 ---@class huddle.GroupAdd
----@field names table<string, string> provider by name: the provider itself (or "all"), or the name chosen for the agent
+---@field names table<string, string> provider by name: the provider itself, or the name chosen for the agent
 ---@field bad_name? string why a chosen name cannot be used
 ---@field invalid string[] words that are no provider; "" if there is none
 ---@field twice? string provider that is there more than once
----@field rest string the message without `/add` and the names
+---@field options table<string, huddle.AgentOptions> by name, for the names that have any
+---@field bad_option? string why `model:`, `effort:`, or `role:` cannot be used
+---@field rest string the message without `/add`, the names, and their options
+
+---What the user chose for an agent with `model:`, `effort:`, and `role:`. It is used each time its CLI starts.
+---@class huddle.AgentOptions
+---@field role? string name of a role in the configuration
+---@field model? string
+---@field effort? string
 
 ---@class huddle.GroupMessage
 ---@field from string "user" or the name of a topic, such as "claude#01"
@@ -42,6 +72,7 @@ The user asked every agent the same thing (also %s), to get independent answers.
 ---@field id? integer number of an answer, which the user refers to as `#r<id>`
 ---@field to? string[] topics the message was given to; nil for a note
 ---@field names? table<string, string> provider of the topics in `to` and `added` whose name the user chose
+---@field options? table<string, huddle.AgentOptions> options of the topics in `to` and `added` that the message opened
 ---@field added? string[] topics that were opened without a task; the message is only this
 ---@field kept? boolean `added` has the topics that were there before the channel was cleared
 ---@field removed? string[] topics that `/remove` took out of the channel; the message is only this
@@ -53,9 +84,20 @@ The user asked every agent the same thing (also %s), to get independent answers.
 ---@field editing? boolean the user is changing it now; its queued tasks are on hold
 ---@field uid? string identifies a message of the user, see `reply_to`
 ---@field reply_to? string `uid` of the message that an answer is for
+---@field also_reply_to? string[] `uid`s of earlier messages it answers too, because `reply_to` was added to their turn
 ---@field refs? integer[] ids of the answers of others that the session of an answer has read
+---@field read_msgs? string[] `uid`s of messages for other agents that the session of an answer has read
+---@field session? { name: string, id: string, read: integer, refs: integer[], read_msgs: string[] } what a session has read whose last turn gave no answer; the message is only this
 ---@field recalled? boolean the user withdrew it; its text is gone
 ---@field stale? boolean the session of an answer has read a message that was recalled meanwhile, so it is not resumed
+---@field pinned? boolean it is in every prompt; false if it was before
+---@field took? string how long the agent worked on an answer
+---@field files? { path: string, file: string, added: integer, removed: integer, note?: string }[] files edited for an answer
+---@field thread? integer id of the answer whose thread it belongs to
+---@field fresh? string[] topics that start again without their earlier messages; the message is only this
+---@field renamed? string name that the channel had before; the message is only this
+---@field forked? { from: string, at: table<string, number>, lost?: string[] } the messages before it are a copy of the channel `from`. `at`: time up to which an agent takes over its session there, `lost`: agents that cannot; the message is only this
+---@field raw? boolean a command for the CLI of the agent it mentions, see raw_command()
 ---@field reset? string[] topics that start a new session because of a recalled message; the message is only this
 
 ---One message to one agent. It has one entry in the transcript, which is updated until the task is over.
@@ -92,7 +134,21 @@ The user asked every agent the same thing (also %s), to get independent answers.
 ---@field on_over? fun(task: huddle.GroupTask) called once when the task is over, also if the channel is closed
 ---@field given? huddle.GroupMessage[] messages whose text is in the prompt
 ---@field recalled? boolean the user withdrew the message while the agent was working on it; its output is not posted
----@field resumed_by? huddle.GroupTask set for a cancelled task once its topic gets a new message
+---@field resumed_by? huddle.GroupTask set for a cancelled task once its topic gets a new message, and for one that another took over
+---@field can_join? boolean the user wants it in the running turn of its topic; set while the CLI is still starting
+---@field joined? huddle.GroupMessage[] earlier messages of the turn that this task took over; its output answers them too
+---@field paused? "running"|"queued" what it was when Neovim was closed; it waits for the user to resume it
+---@field retry? string how the earlier attempt at this task ended
+---@field retried? boolean another task has taken its place, see retry()
+---@field dropped_for? huddle.GroupTask[] tasks whose failure is the reason that this one was dropped
+---@field edits? table<string, string> files it has edited or wants to: path as shown, by absolute path
+---@field turn_ns? integer when the turn began
+---@field ended_ns? integer when it was over
+---@field seq? integer order in which tasks were over in this run
+---@field left_out? huddle.GroupMessage[] messages that did not fit in the prompt
+---@field gone? boolean stands for a task that was not done and cannot be restored, so what waits for it must not run
+---@field command? string command that waits for the answer, so the task cannot be started again without it
+---@field steers? { block: huddle.Block, read: integer, given: huddle.GroupMessage[] }[] messages added to the turn
 
 ---Behaves like a Session towards the view. Every `/add` of a provider opens a topic, `name#01`, `name#02`, ...,
 ---with a Session of its own. Mentioning the topic continues it, also after a restart.
@@ -102,7 +158,7 @@ The user asked every agent the same thing (also %s), to get independent answers.
 ---@field blocks huddle.Block[]
 ---@field pending_permissions huddle.Block[]
 ---@field members table<string, huddle.Session> by topic
----@field topics table<string, { provider: string, title: string, order: integer }> all topics of the chat, by name
+---@field topics table<string, { provider: string, title: string, order: integer, options?: huddle.AgentOptions }> all topics of the chat, by name
 ---@field turn_of table<string, huddle.GroupTask> task that each agent block belongs to
 ---@field messages huddle.GroupMessage[]
 local Group = {}
@@ -155,11 +211,16 @@ function M.saved_channels(cwd)
   return out
 end
 
----@param cwd string
----@param channel? string
+---Whether a message only says what happened to the agents or the channel.
+---@param msg huddle.GroupMessage
+---@return boolean
+function M.is_control(msg)
+  return (msg.added or msg.removed or msg.reset or msg.fresh or msg.renamed or msg.forked or msg.session) ~= nil
+end
+
+---@param path string
 ---@return huddle.GroupMessage[], table<huddle.GroupMessage, string> lines
-local function load_log(cwd, channel)
-  local path = M.log_path(cwd, channel)
+local function load_log(path)
   if vim.fn.filereadable(path) ~= 1 then
     return {}, {}
   end
@@ -172,6 +233,15 @@ local function load_log(cwd, channel)
     end
   end
   return out, saved
+end
+
+---The command that a message has for the CLI of an agent. The CLI knows it only if nothing else comes before it.
+---@param msg huddle.GroupMessage
+---@param name string agent
+---@return string?
+function M.raw_command(msg, name)
+  local mention, command = msg.text:match("^@(%S+)%s+(/.*)$")
+  return msg.raw and mention == name and command or nil
 end
 
 ---@param text string
@@ -252,16 +322,16 @@ local function saved_topic_name(name, provider)
   return name
 end
 
----@param cwd string
----@param channel? string
+---@param path string
 ---@return huddle.GroupMessage[], table<huddle.GroupMessage, string> lines
-local function load_messages(cwd, channel)
-  local messages, saved = load_log(cwd, channel)
+function M.load_messages(path)
+  local messages, saved = load_log(path)
   local last_id = 0
   for _, msg in ipairs(messages) do
     if msg.from == "user" then
       msg.to = type(msg.to) == "table" and msg.to or nil
       msg.names = type(msg.names) == "table" and msg.names or nil
+      msg.options = type(msg.options) == "table" and msg.options or nil
       msg.added = type(msg.added) == "table" and vim.tbl_filter(function(name)
         return type(name) == "string"
       end, msg.added) or nil
@@ -271,6 +341,10 @@ local function load_messages(cwd, channel)
       msg.reset = type(msg.reset) == "table" and vim.tbl_filter(function(name)
         return type(name) == "string"
       end, msg.reset) or nil
+      msg.fresh = type(msg.fresh) == "table" and msg.fresh or nil
+      msg.renamed = type(msg.renamed) == "string" and msg.renamed or nil
+      msg.forked = type(msg.forked) == "table" and type(msg.forked.at) == "table" and msg.forked or nil
+      msg.session = type(msg.session) == "table" and msg.session or nil
       for i, name in ipairs(msg.to or {}) do
         -- Without a number it is not known which session got it.
         msg.to[i] = tostring(name):find("#", 1, true) and saved_topic_name(name) or name
@@ -281,6 +355,7 @@ local function load_messages(cwd, channel)
       msg.id = type(msg.id) == "number" and msg.id > last_id and msg.id or last_id + 1
       last_id = msg.id
       msg.refs = type(msg.refs) == "table" and msg.refs or nil
+      msg.read_msgs = type(msg.read_msgs) == "table" and msg.read_msgs or nil
     end
   end
   return messages, saved
@@ -391,7 +466,7 @@ function Group:_split_mention(mention, add)
   if not vim.tbl_contains(config.provider_names(), mention) then
     if self.topics[mention] then
       return self.topics[mention].provider, mention
-    elseif add and add.names[mention] and not is_everyone(mention) then
+    elseif add and add.names[mention] then
       return add.names[mention], mention
     end
     local provider = mention:match("^(.*)#%d+$")
@@ -453,12 +528,87 @@ local function chosen_name(text)
   return name, #colon + #name
 end
 
+---@param word string
+---@return string? key "model", "effort", "role" or "after", string? value
+local function option_word(word)
+  local key, value = word:match("^(%a+):(.*)$")
+  if not key then
+    key, value = word:match("^(%a+)：(.*)$")
+  end
+  key = key and key:lower()
+  if key == "model" or key == "effort" or key == "role" or key == "after" then
+    return key, value
+  end
+end
+
+local OPTION_PATTERNS = {
+  model = "^%w[%w%._/:@%[%]%+%-]*$",
+  effort = "^%w[%w_%-]*$",
+  role = "^[%w_\128-\255][%w_%-\128-\255]*$",
+}
+
+---Parse the `model:x`, `effort:y`, and `role:z` that follow the names of an `/add`, in any order, also around an `after:`.
+---@param line string
+---@param pos integer where the names end
+---@return huddle.AgentOptions? options nil if there are none, integer[][] spans where they are, integer stop where they end, string? err
+local function parse_options(line, pos)
+  local options, spans, err = {}, {}, nil
+  while true do
+    local start, word, stop = line:match("^%s+()(%S+)()", pos)
+    local key, value = option_word(word or "")
+    if not key then
+      break
+    end
+    pos = stop
+    if key ~= "after" then
+      spans[#spans + 1] = { start, stop - 1 }
+      if value == "" then
+        err = err or string.format("%s: needs a value right after the colon", key)
+      elseif options[key] then
+        err = err or string.format("%s: is there twice", key)
+      elseif not value:match(OPTION_PATTERNS[key]) then
+        err = err or string.format('"%s" cannot be the %s; agents with different options need an /add line each', value, key)
+      elseif key == "role" then
+        err = err or select(2, roles.get(value))
+      end
+      options[key] = key == "effort" and value:lower() or value
+    end
+  end
+  return next(options) and options or nil, spans, pos, err
+end
+
+---@param line string
+---@param spans integer[][]
+---@return string line of the same length, with spaces in the spans
+local function blank_spans(line, spans)
+  for _, span in ipairs(spans) do
+    line = line:sub(1, span[1] - 1) .. (" "):rep(span[2] - span[1] + 1) .. line:sub(span[2] + 1)
+  end
+  return line
+end
+
+---@param options? huddle.AgentOptions
+---@return string? label such as "reviewer role, opus, high effort"
+function M.options_label(options)
+  local out = {}
+  if options and options.role then
+    out[#out + 1] = options.role .. " role"
+  end
+  if options and options.model then
+    out[#out + 1] = options.model
+  end
+  if options and options.effort then
+    out[#out + 1] = options.effort .. " effort"
+  end
+  return #out > 0 and table.concat(out, ", ") or nil
+end
+
 ---Parse a line that starts with `/add`: providers separated by commas, each with an optional `@` and an optional name
----for the agent (`claude:reviewer`), then other text.
+---for the agent (`claude:reviewer`), then `model:`, `effort:`, and `role:` for all of them, then other text.
 ---Spaces are enough if nothing but providers follows.
 ---@param line string
 ---@param names string[] provider names, longest first
----@return { names: string[], providers: table<string, string>, bad_name?: string, invalid: string[], len: integer }? result nil if it is no such line; `len` is the length without the other text
+---@return { names: string[], providers: table<string, string>, bad_name?: string, invalid: string[], len: integer, options?: huddle.AgentOptions, bad_option?: string, spans: integer[][], head: integer }? result nil if it is no such line; `len` is the length without the options and the other text, `head` the length with the options
 local function parse_add_line(line, names)
   local pos = line:match("^%s*/[aA][dD][dD]()%s") or line:match("^%s*/[aA][dD][dD]()$")
   if not pos then
@@ -469,14 +619,11 @@ local function parse_add_line(line, names)
   while more do
     pos = line:match("^%s*@?()", pos)
     local name, len = leading_name(names, line:sub(pos))
-    if name and (is_everyone(name) or vim.tbl_contains(names, name)) and not line:match("^#%w", pos + len) then
+    if name and vim.tbl_contains(names, name) and not line:match("^#%w", pos + len) then
       pos = pos + len
       local chosen, chosen_len = chosen_name(line:sub(pos))
       if chosen then
-        res.bad_name = res.bad_name
-          or check_bot_name(chosen)
-          or (is_everyone(name) and "all agents cannot have the same name; add them one by one")
-          or nil
+        res.bad_name = res.bad_name or check_bot_name(chosen)
         pos = pos + chosen_len
       end
       res.names[#res.names + 1] = chosen or name
@@ -492,11 +639,14 @@ local function parse_add_line(line, names)
     more = next_pos ~= nil
     if not more and #res.invalid == 0 then
       local rest = vim.split(vim.trim(line:sub(pos)), "%s+", { trimempty = true })
+      while rest[1] and vim.list_contains({ "model", "effort", "role" }, (option_word(rest[#rest]))) do
+        rest[#rest] = nil
+      end
       more = #rest > 0
         and vim.iter(rest):all(function(word)
           word = word:gsub("^@", "")
           local name, len = leading_name(names, word)
-          if not name or not (is_everyone(name) or vim.tbl_contains(names, name)) then
+          if not name or not vim.tbl_contains(names, name) then
             return false
           end
           return len == #word or select(2, chosen_name(word:sub(len + 1))) == #word - len
@@ -505,14 +655,36 @@ local function parse_add_line(line, names)
     pos = next_pos or pos
   end
   res.len = pos - 1
+  local stop
+  res.options, res.spans, stop, res.bad_option = parse_options(line, pos)
+  res.head = stop - 1
+  if res.options and res.options.model and not res.bad_option and not M.one_adapter(vim.tbl_values(res.providers)) then
+    res.bad_option = "a model belongs to one provider; give each provider an /add line with its own model:"
+  end
   return res
+end
+
+M.parse_add_line = parse_add_line
+
+---The CLI that all of these providers use.
+---@param names string[] providers
+---@return string? adapter nil if they use different ones
+function M.one_adapter(names)
+  local found
+  for _, name in ipairs(names) do
+    local adapter = (config.options.providers[name] or {}).adapter or name
+    if found and found ~= adapter then
+      return nil
+    end
+    found = adapter
+  end
+  return found
 end
 
 ---Providers or topics (`@a#02`) mentioned in a message, in order, and the ones each has to wait for (`@a after:b,c`).
 ---An `after:` belongs to the mention before it, or to all mentions if there is none before it.
 ---A line that starts with `/add a,b:name` counts as a mention of `a` and `name`; only this opens new topics.
----`@all` stands for the topics that the message does not mention by name, and `/add all` for the providers; an `after:`
----that follows it is for these.
+---`@all` stands for the topics that the message does not mention by name; an `after:` that follows it is for these.
 ---In the lists, `after:all` stays "all".
 ---Paths (`@claude/x.lua`), addresses (`me@claude`), numbers that are not topics (`@claude#0`), quoted lines,
 ---and code do not count.
@@ -524,7 +696,7 @@ function M.parse_mentions(text, topics, all_providers)
   local provider_names = M.names_by_length()
   local out, after, for_all, invalid = {}, {}, {}, {}
   local current, again, everyone = nil, false, false
-  local add, every_provider, every_topic, bound = nil, all_providers or topics == nil, false, {} -- bound: names that an `after:` belongs to
+  local add, bound = nil, {} -- bound: names that an `after:` belongs to
   local lines = util.split_lines(text)
   local masked, add_lines = M.mask_code(lines), {}
   -- Names that the message itself gives can be used anywhere in it.
@@ -541,15 +713,16 @@ function M.parse_mentions(text, topics, all_providers)
     local pos = line:match("^%s*>") and #line + 1 or 1
     local added = add_lines[i]
     if added then
-      add = add or { names = {}, invalid = {} }
+      line, lines[i] = blank_spans(line, added.spans), blank_spans(lines[i], added.spans)
+      add = add or { names = {}, invalid = {}, options = {} }
+      add.bad_option = add.bad_option or added.bad_option
       add.bad_name = add.bad_name or added.bad_name
       vim.list_extend(add.invalid, added.invalid)
       for _, name in ipairs(added.names) do
         add.twice = add.twice or (add.names[name] and name)
         add.names[name] = added.providers[name]
-        if is_everyone(name) then
-          everyone, every_provider = true, true
-        elseif not vim.tbl_contains(out, name) then
+        add.options[name] = added.options
+        if not vim.tbl_contains(out, name) then
           out[#out + 1] = name
         end
         current, again = name, false
@@ -568,7 +741,6 @@ function M.parse_mentions(text, topics, all_providers)
           current, bound = name, { name }
           if is_everyone(name) then
             again, everyone = everyone, true
-            every_topic = true
           else
             again = vim.tbl_contains(out, name)
           end
@@ -597,8 +769,7 @@ function M.parse_mentions(text, topics, all_providers)
   end
   local broadcast = {}
   if everyone then
-    local all = every_provider and config.provider_names() or {}
-    for _, name in ipairs(vim.list_extend(all, every_topic and not all_providers and topics or {})) do
+    for _, name in ipairs(not all_providers and topics or config.provider_names()) do
       if not vim.tbl_contains(out, name) then
         out[#out + 1] = name
         broadcast[name] = true
@@ -616,13 +787,16 @@ function M.parse_mentions(text, topics, all_providers)
   return out, after, current, again, invalid, broadcast, add
 end
 
-local COMMANDS = { add = true, bots = true, cancel = true, channel = true, clear = true, handoff = true, recall = true, remove = true }
+local COMMANDS = {}
+for _, name in ipairs({ "add", "archive", "bots", "cancel", "channel", "clear", "context", "focus", "fork", "handoff", "help", "pin", "recall", "remove", "rename", "reply", "reset", "restore", "resume", "retry", "search", "star", "tasks", "unpin" }) do
+  COMMANDS[name] = true
+end
 
 ---@class huddle.Token
 ---@field line integer index of the line
 ---@field col_start integer 0-based
 ---@field col_end integer exclusive
----@field kind "mention"|"ref"|"dep"|"command"
+---@field kind "mention"|"ref"|"dep"|"command"|"option"
 ---@field name? string agent of a mention; "all" for everyone
 
 ---@param lines string[]
@@ -658,6 +832,10 @@ local function find_tokens(lines, topics)
           add(i, from, to, "mention", list.names[n] or item)
         end
         pos = list.len + 1
+        for _, span in ipairs(list.spans) do
+          add(i, span[1], span[2] + 1, "option")
+        end
+        line = blank_spans(line, list.spans)
       end
     elseif line:match("^%s*>") then
       pos = #line + 1
@@ -695,6 +873,12 @@ local function find_tokens(lines, topics)
   return out
 end
 
+---@param word string
+---@return boolean whether a channel has a command of that name
+function M.is_command(word)
+  return COMMANDS[word:lower()] == true
+end
+
 local token_cache, token_cache_size = {}, 0
 
 ---What a message has for the channel: mentions, references to answers, `after:`, and commands. This is only for
@@ -729,7 +913,7 @@ end
 function M.new(opts)
   local channel = opts.channel or M.MAIN
   local dir = vim.fn.fnamemodify(opts.cwd, ":t")
-  local messages, saved = load_messages(opts.cwd, channel)
+  local messages, saved = M.load_messages(M.log_path(opts.cwd, channel))
   local self = setmetatable({
     is_group = true,
     provider_name = "group",
@@ -759,10 +943,13 @@ function M.new(opts)
     _unsaved_recalls = {}, -- recalled messages whose text is still in the log, because writing it failed
     _stale = {}, -- by topic: true if its running session has read a recalled message; it is replaced after the turn
     _since = {}, -- by name that was removed: number of messages then. An agent that gets the name again starts after them
+    _context_from = {}, -- by name that was reset: number of messages then. Its session does not get those before
+    _over_seq = 0,
     _topic_count = 0,
     _numbers = {},
     _last_id = 0,
     _session_ids = {},
+    _forks = {}, -- by topic: { id, at } of the session in another channel that its first session here is a copy of
     _used = {},
     _seq = 0,
     _member_seq = 0,
@@ -778,13 +965,14 @@ function M.new(opts)
   for i, msg in ipairs(self.messages) do
     self:_show_message(msg)
     if msg.from == "user" then
-      local chosen = msg.names or {}
+      local chosen, options = msg.names or {}, msg.options or {}
       for _, name in ipairs(msg.added or {}) do
-        self:_add_topic(name, "", chosen[name])
+        self:_add_topic(name, "", chosen[name], options[name])
       end
       for _, name in ipairs(msg.to or {}) do
-        self:_add_topic(name, msg.text, chosen[name])
-        asked[name] = i
+        self:_add_topic(name, msg.text, chosen[name], options[name])
+        -- With a command the agent got no other messages.
+        asked[name] = M.raw_command(msg, name) and (asked[name] or 0) or i
       end
       for _, name in ipairs(msg.removed or {}) do
         self:_forget_topic(name, i)
@@ -792,6 +980,16 @@ function M.new(opts)
       end
       for _, name in ipairs(msg.reset or {}) do
         self:_forget_session(name)
+      end
+      for _, name in ipairs(msg.fresh or {}) do
+        self:_forget_session(name)
+        self._context_from[name] = i
+      end
+      if msg.session then
+        self:_restore_session(msg.session)
+      end
+      if msg.forked then
+        self:_restore_fork(msg.forked)
       end
     else
       self:_add_topic(msg.from, msg.text, msg.provider)
@@ -804,7 +1002,10 @@ function M.new(opts)
       end
     end
   end
+  self:_restore_tasks()
   self:_rebuild()
+  -- From now on they belong to this Neovim.
+  self:_save_tasks()
   return self
 end
 
@@ -822,7 +1023,8 @@ end
 ---@param name string
 ---@param text string its first message; "" if there is none yet
 ---@param chosen_provider? string its provider, if the user chose the name
-function Group:_add_topic(name, text, chosen_provider)
+---@param options? huddle.AgentOptions
+function Group:_add_topic(name, text, chosen_provider, options)
   local provider, digits = name:match("^(.*)#(%d+)$")
   provider = provider or (type(chosen_provider) == "string" and chosen_provider or nil)
   local add = select(7, M.parse_mentions(text))
@@ -833,6 +1035,13 @@ function Group:_add_topic(name, text, chosen_provider)
   if provider and not self.topics[name] then
     self._topic_count = self._topic_count + 1
     self.topics[name] = { provider = provider, title = text, order = self._topic_count }
+    if type(options) == "table" then
+      self.topics[name].options = {
+        model = type(options.model) == "string" and options.model or nil,
+        effort = type(options.effort) == "string" and options.effort or nil,
+        role = type(options.role) == "string" and options.role or nil,
+      }
+    end
     if digits then
       self._numbers[provider] = math.max(self._numbers[provider] or 0, tonumber(digits))
     end
@@ -845,7 +1054,13 @@ end
 function Group:_forget_topic(name, count)
   self.topics[name], self.members[name], self._read[name], self._session_ids[name] = nil, nil, nil, nil
   self._used[name], self._cancelled[name], self._got[name], self._stale[name] = nil, nil, nil, nil
-  self._since[name] = count
+  self._since[name], self._context_from[name] = count, nil
+end
+
+---@param name string
+---@return integer number of messages that the sessions of a topic do not get, because they are older than it or its reset
+function Group:_context_start(name)
+  return math.max(self._since[name] or 0, self._context_from[name] or 0)
 end
 
 ---Do not resume the session of a topic. The next one gets the messages of the topic that are left.
@@ -882,31 +1097,96 @@ function Group:_restore_got(answer, index)
   for _, id in ipairs(answer.refs or {}) do
     ids[id] = true
   end
+  local uids = {}
+  for _, uid in ipairs(answer.read_msgs or {}) do
+    uids[uid] = true
+  end
   for i = 1, index do
     local msg = self.messages[i]
     if msg.from == "user" and not msg.recalled then
-      local is_note = #(msg.to or {}) == 0
-      if is_note or (i > (self._since[name] or 0) and vim.tbl_contains(msg.to, name)) then
+      -- Pinned messages went to all agents, also those that were for one of them.
+      local is_note = #(msg.to or {}) == 0 or msg.pinned ~= nil
+      if is_note or (i > self:_context_start(name) and vim.tbl_contains(msg.to, name)) then
         got[msg] = true
         for _, id in ipairs(is_note and {} or M.parse_refs(msg.text)) do
           ids[id] = true
         end
+      elseif msg.uid and uids[msg.uid] then
+        got[msg] = true
       end
     end
   end
   for i = 1, index do
     local msg = self.messages[i]
-    if msg.id and (ids[msg.id] or (msg.from == name and i > (self._since[name] or 0))) then
+    if msg.id and (ids[msg.id] or msg.pinned ~= nil or (msg.from == name and i > self:_context_start(name))) then
       got[msg] = true
     end
   end
 end
 
----@return { name: string, provider: string }[] all topics, oldest first
+---What the session of a topic has read and _restore_got() cannot know from the messages themselves.
+---@param name string
+---@return integer[]? refs ids of answers of others, or of its own from before its session, string[]? read_msgs `uid`s of messages for others
+function Group:_read_by(name)
+  local got, refs, uids = self._got[name] or {}, {}, {}
+  for i, msg in ipairs(self.messages) do
+    if got[msg] and msg.id and not (msg.from == name and i > self:_context_start(name)) then
+      refs[#refs + 1] = msg.id
+    elseif got[msg] and msg.uid and #(msg.to or {}) > 0 and not (i > self:_context_start(name) and vim.tbl_contains(msg.to, name)) then
+      uids[#uids + 1] = msg.uid
+    end
+  end
+  return #refs > 0 and refs or nil, #uids > 0 and uids or nil
+end
+
+---@param session table see `session` of a message
+function Group:_restore_session(session)
+  local name = session.name
+  if not self.topics[name] or type(session.id) ~= "string" then
+    return
+  end
+  self._session_ids[name] = session.id
+  self._read[name] = math.min(tonumber(session.read) or 0, #self.messages)
+  self:_restore_got({ from = name, refs = session.refs, read_msgs = session.read_msgs }, self._read[name])
+end
+
+---The sessions up to here belong to another channel, which goes on with them. The agents start with copies.
+---@param forked table see `forked` of a message
+function Group:_restore_fork(forked)
+  for _, name in ipairs(type(forked.lost) == "table" and forked.lost or {}) do
+    self:_forget_session(name)
+  end
+  for name, id in pairs(vim.deepcopy(self._session_ids)) do
+    local provider = (self.topics[name] or {}).provider
+    local resolved = provider and providers.resolve(provider, config.options.providers[provider])
+    local driver = resolved and drivers.get(resolved.adapter)
+    local at = tonumber(forked.at[name])
+    if not at or not driver or not driver.can_fork or not driver.can_fork(resolved.provider_cfg) then
+      self:_forget_session(name)
+    elseif (self._forks[name] or {}).id ~= id then
+      -- Otherwise it is a fork of a fork, where the agent has done nothing yet.
+      self._forks[name] = { id = id, at = at, from = forked.from }
+    end
+  end
+end
+
+---Save what a session has read after a turn without an answer. Otherwise it would be resumed after a restart without
+---knowing that it has read a message that is recalled then.
+---@param name string
+---@param id? string its session
+function Group:_record_session(name, id)
+  if self._closed or vim.v.exiting ~= vim.NIL or self._stale[name] or not id or not self.topics[name] or (self._read[name] or 0) == 0 then
+    return
+  end
+  local refs, read_msgs = self:_read_by(name)
+  self:_record({ from = "user", text = "", session = { name = name, id = id, read = self._read[name], refs = refs, read_msgs = read_msgs } })
+end
+
+---@return { name: string, provider: string, options?: huddle.AgentOptions }[] all topics, oldest first
 function Group:roster()
   local out = {}
   for name, topic in pairs(self.topics) do
-    out[#out + 1] = { name = name, provider = topic.provider }
+    out[#out + 1] = { name = name, provider = topic.provider, options = topic.options }
   end
   table.sort(out, function(a, b)
     return self.topics[a.name].order < self.topics[b.name].order
@@ -915,14 +1195,15 @@ function Group:roster()
 end
 
 ---Put the topics of a cleared channel in this new one. They have no messages and no session yet.
----@param roster { name: string, provider: string }[]
+---@param roster { name: string, provider: string, options?: huddle.AgentOptions }[]
 function Group:keep_topics(roster)
   if #roster == 0 then
     return
   end
-  local added, chosen, shown = {}, {}, {}
+  local added, chosen, shown, options = {}, {}, {}, {}
   for i, topic in ipairs(roster) do
-    self:_add_topic(topic.name, "", topic.provider)
+    self:_add_topic(topic.name, "", topic.provider, topic.options)
+    options[topic.name] = topic.options
     added[i], shown[i] = topic.name, topic.provider
     if not topic.name:find("#", 1, true) then
       chosen[topic.name] = topic.provider
@@ -934,6 +1215,7 @@ function Group:keep_topics(roster)
     text = "/add " .. table.concat(shown, ","),
     added = added,
     names = next(chosen) and chosen or nil,
+    options = next(options) and options or nil,
     kept = true,
   }
   self:_show_message(msg)
@@ -961,6 +1243,16 @@ end
 ---Add a saved message, or a new one of the user, to the transcript.
 ---@param msg huddle.GroupMessage
 function Group:_show_message(msg)
+  if msg.session then
+    return
+  end
+  if msg.fresh or msg.renamed or msg.forked then
+    local text = msg.fresh and string.format("New sessions without the earlier messages: %s. The answers stay in the channel", table.concat(msg.fresh, ", "))
+      or msg.renamed and string.format("This channel was called %s before", msg.renamed)
+      or string.format("Forked from #%s. The agents know what is above, and go on here without changing #%s", msg.forked.from, msg.forked.from)
+    self._items[#self._items + 1] = { block = { id = self:_next_block_id(), kind = "notice", level = "info", text = text } }
+    return
+  end
   if msg.reset then
     self._items[#self._items + 1] = {
       block = {
@@ -974,12 +1266,16 @@ function Group:_show_message(msg)
   end
   if msg.added or msg.removed then
     local text
+    local added = table.concat(vim.tbl_map(function(name)
+      local label = M.options_label((msg.options or {})[name])
+      return label and string.format("%s (%s)", name, label) or name
+    end, msg.added or {}), ", ")
     if msg.removed then
       text = string.format("Removed %s. Earlier answers stay in the channel", table.concat(msg.removed, ", "))
     elseif msg.kept then
-      text = string.format("Chat cleared. Still here, with new sessions: %s. /remove takes an agent out", table.concat(msg.added, ", "))
+      text = string.format("Chat cleared. Still here, with new sessions: %s. /remove takes an agent out", added)
     else
-      text = string.format("Added %s. Give it work with @%s", table.concat(msg.added, ", "), msg.added[1] or "")
+      text = string.format("Added %s. Give it work with @%s", added, msg.added[1] or "")
     end
     self._items[#self._items + 1] = {
       block = { id = self:_next_block_id(), kind = "notice", level = "info", text = text },
@@ -1008,6 +1304,12 @@ function Group:_show_message(msg)
       detail = (msg.recalled and "Recalled" or msg.outcome and ("Turn " .. msg.outcome) or "Done") .. time,
       ended_at = msg.time,
       output = not msg.recalled and msg.text or nil,
+      result = msg,
+      took = type(msg.took) == "string" and msg.took or nil,
+      files = type(msg.files) == "table" and #msg.files > 0 and vim.tbl_map(function(file)
+        -- The edits themselves are not saved, so there is no place to go to in the file.
+        return vim.tbl_extend("force", file, { items = { { whole = true, deleted = file.note == "deleted" } } })
+      end, msg.files) or nil,
     },
   }
 end
@@ -1023,6 +1325,7 @@ local function encode_message(msg)
     kept = msg.kept,
     removed = msg.removed,
     names = msg.names,
+    options = msg.options,
     time = msg.time,
     outcome = msg.outcome,
     text = msg.text,
@@ -1031,10 +1334,21 @@ local function encode_message(msg)
     edited = msg.edited,
     uid = msg.uid,
     reply_to = msg.reply_to,
+    also_reply_to = msg.also_reply_to,
     refs = msg.refs,
+    read_msgs = msg.read_msgs,
+    session = msg.session,
     recalled = msg.recalled,
     stale = msg.stale,
     reset = msg.reset,
+    thread = msg.thread,
+    fresh = msg.fresh,
+    renamed = msg.renamed,
+    forked = msg.forked,
+    raw = msg.raw,
+    pinned = msg.pinned,
+    took = msg.took,
+    files = msg.files,
   })
 end
 
@@ -1123,12 +1437,14 @@ end
 ---@return boolean ok false if they could not be moved, string? archived path of the archived messages; nil if there are none
 function Group:archive()
   local path = self:path()
+  -- Its tasks are cancelled for good.
+  task_store.save(task_store.path(path), {}, 0)
   if not vim.uv.fs_stat(path) then
     return true
   end
-  local saved = load_log(self.cwd, self.channel)
+  local saved = load_log(path)
   local only_roster = #saved > 0 and vim.iter(saved):all(function(msg)
-    return msg.added ~= nil or msg.removed ~= nil or msg.reset ~= nil
+    return M.is_control(msg) or msg.kept == true
   end)
   if only_roster then
     -- Nothing was said since the channel was cleared.
@@ -1223,11 +1539,11 @@ local function is_held(task)
   return task.state == "queued" and task.msg ~= nil and task.msg.editing == true
 end
 
----Whether a task cannot start before the user does something: it is blocked or on hold, or waits for such a task.
+---Whether a task cannot start before the user does something: it is blocked, paused, or on hold, or waits for such a task.
 ---@param task huddle.GroupTask
 ---@return boolean
 local function is_stuck(task)
-  return task.state == "queued" and (is_held(task) or #cancelled_deps(task) > 0 or vim.iter(open_deps(task)):any(is_stuck))
+  return task.state == "queued" and (task.paused ~= nil or is_held(task) or #cancelled_deps(task) > 0 or vim.iter(open_deps(task)):any(is_stuck))
 end
 
 ---What a running agent is doing, in one line.
@@ -1239,6 +1555,7 @@ local function progress(task)
     return "Starting..."
   end
   local tools, running, step = 0, nil, nil
+  local steer = task.steers and task.steers[#task.steers].block.steer
   for i = task.first, #member.blocks do
     local blk = member.blocks[i]
     if blk.kind == "tool_call" then
@@ -1270,6 +1587,9 @@ local function progress(task)
     now = "Thinking..."
   end
   local parts = { now }
+  if steer == "waiting" and member.state ~= "cancelling" then
+    parts[2] = "has not read your message yet"
+  end
   if step then
     table.insert(parts, 1, step)
   end
@@ -1293,12 +1613,15 @@ local function status_block(task)
     local deps, cancelled = open_deps(task), cancelled_deps(task)
     if is_held(task) then
       blk.text = "On hold while you edit the message"
+    elseif task.paused then
+      blk.status = "paused"
+      blk.text = (task.paused == "running" and "Interrupted when Neovim was closed" or "Not started before Neovim was closed") .. ". /resume continues it"
     elseif #cancelled > 0 then
       local names = task_names(cancelled)
       blk.status = "blocked"
       blk.text = string.format("Blocked: %s cancelled. Send a message to @%s to continue", names, (names:gsub(", ", ", @")))
     else
-      blk.text = #deps > 0 and ("Waiting for " .. task_names(deps)) or "Queued"
+      blk.text = #deps > 0 and ("Waiting for " .. task_names(deps)) or task.can_join and "Sent as soon as the agent has started" or "Queued"
     end
   else
     blk.text = task.detail
@@ -1306,27 +1629,73 @@ local function status_block(task)
     blk.files = task.files
     -- The title says the rest.
     blk.hidden = task.outcome == "done" and task.output ~= nil
+    blk.pinned = task.result ~= nil and task.result.pinned and not task.result.recalled
   end
   return blk
+end
+
+---@param item table
+---@return integer? id of the answer whose thread it belongs to
+local function thread_of(item)
+  local msg = item.msg or (item.task and (item.task.msg or item.task.result))
+  return msg and msg.thread
+end
+
+---The entries of the transcript, with those of a thread right below the answer that it is about.
+---@param items table[]
+---@return table[] items, table<integer, table[]> threads by id of that answer
+local function with_threads(items)
+  local roots, threads, out = {}, {}, {}
+  for _, item in ipairs(items) do
+    if item.task and item.task.reply_id then
+      roots[item.task.reply_id] = true
+    end
+  end
+  for _, item in ipairs(items) do
+    local root = thread_of(item)
+    if root and roots[root] then
+      threads[root] = threads[root] or {}
+      table.insert(threads[root], item)
+    end
+  end
+  if next(threads) == nil then
+    return items, threads
+  end
+  for _, item in ipairs(items) do
+    local root = thread_of(item)
+    if not (root and roots[root]) then
+      out[#out + 1] = item
+      vim.list_extend(out, item.task and threads[item.task.reply_id or 0] or {})
+    end
+  end
+  return out, threads
 end
 
 ---Rebuild the transcript. Agents show one status line, open questions, and in the end their output;
 ---everything else they do is only in their own session's log.
 function Group:_rebuild()
   local blocks, turn_of, pending = {}, {}, {}
+  local items, threads = with_threads(self._items)
+  local thread
   local function add(blk, task)
+    blk.thread = thread
     blocks[#blocks + 1] = blk
     turn_of[blk.id] = task
   end
-  for _, item in ipairs(self._items) do
+  for _, item in ipairs(items) do
     local task = item.task
-    if not task then
+    thread = thread_of(item)
+    if item.for_paused and #self:paused_tasks() == 0 then
+      -- The user has decided about all of them.
+    elseif not task then
       if item.msg then
-        item.block.to, item.block.time = item.msg.to or {}, item.msg.time
+        item.block.to, item.block.time, item.block.pinned = item.msg.to or {}, item.msg.time, item.msg.pinned
       end
       add(item.block)
     else
-      add(status_block(task), task)
+      local status = status_block(task)
+      status.replies = threads[task.reply_id or 0] and #threads[task.reply_id] or nil
+      add(status, task)
       if task.state == "running" then
         for _, blk in ipairs(task.member.pending_permissions) do
           add(blk, task)
@@ -1371,6 +1740,9 @@ end
 ---@param reason string
 function Group:_emit(reason)
   self:_rebuild()
+  if not self._closed and reason ~= "stream" and reason ~= "tool_stream" and reason ~= "usage" then
+    self:_save_tasks()
+  end
   if self._on_change and not self._closed then
     self._on_change(reason)
   end
@@ -1385,11 +1757,107 @@ function Group:add_notice(level, text)
   self:_emit("notice")
 end
 
+---Tell the user if another agent changes a file at the same time, also one of another channel of the directory.
+---@param task huddle.GroupTask
+---@param file string absolute path
+function Group:_check_conflict(task, file)
+  local groups = vim.list_extend({ self }, self._other_channels and self._other_channels() or {})
+  for _, group in ipairs(groups) do
+    for _, item in ipairs(group._items) do
+      local other = item.task
+      if
+        other
+        and other ~= task
+        and not (group == self and other.name == task.name)
+        and not other.resumed_by
+        and (other.edits or {})[file]
+        and (other.state == "running" or (other.ended_ns or 0) > task.turn_ns)
+      then
+        local function text(home)
+          local names = {}
+          for _, pair in ipairs({ { group, other }, { self, task } }) do
+            names[#names + 1] = pair[2].name .. (pair[1] ~= home and " (#" .. pair[1].channel .. ")" or "")
+          end
+          return string.format("%s is changed by %s at the same time. Check that neither undoes the work of the other", task.edits[file], table.concat(names, " and "))
+        end
+        self:add_notice("warn", text(self))
+        if group ~= self then
+          group:add_notice("warn", text(group))
+        end
+        util.notify(text(self), vim.log.levels.WARN)
+        return
+      end
+    end
+  end
+end
+
+---Remember the files that a running agent edits, from the time it asks for it. Changes by shell commands are not known.
+---@param name string
+---@param member huddle.Session
+function Group:_note_edits(name, member)
+  local task = self._running[name]
+  if not task or task.member ~= member or not task.sent then
+    return
+  end
+  task.edits = task.edits or {}
+  for i = task.first, #member.blocks do
+    local blk = member.blocks[i]
+    local content = blk.kind == "tool_call" and blk.status ~= "failed" and blk.status ~= "cancelled" and blk.content
+      or blk.kind == "permission" and blk.perm_state == "pending" and (blk.tool_call or {}).content
+    for _, item in ipairs(type(content) == "table" and content or {}) do
+      if type(item) == "table" and item.type == "diff" and item.file then
+        local file = changes.absolute_path(item, self.cwd)
+        if not task.edits[file] then
+          task.edits[file] = util.shorten_path(file, self.cwd)
+          self:_check_conflict(task, file)
+        end
+      end
+    end
+  end
+end
+
+---Tell the user if the CLI does not offer the options that were chosen for a topic.
+---@param name string
+---@param member huddle.Session
+function Group:_check_options(name, member)
+  local topic = self.topics[name]
+  local options = topic and member.chosen_options
+  if not options or topic.options_checked then
+    return
+  end
+  topic.options_checked = true
+  local current = (member.models or {}).currentModelId
+  -- For agy, the current model has the effort in its id, but the option does not.
+  local base = (member:find_config_option("model") or {}).currentValue
+  if options.model and current and current ~= options.model and base ~= options.model then
+    self:add_notice("warn", string.format("%s runs on the model %s, not on %s", name, current, options.model))
+  end
+  if options.effort then
+    local opt = member:find_config_option("thought_level")
+    local values = vim.tbl_map(function(choice)
+      return tostring(choice.value)
+    end, opt and util.flatten_select_options(opt.options) or {})
+    if not opt then
+      self:add_notice("warn", string.format("%s has no effort setting, so effort:%s does nothing; its models may have the effort in their name", name, options.effort))
+    elseif #values > 0 and not vim.list_contains(values, options.effort) then
+      self:add_notice("warn", string.format("%s does not list the effort %s, only %s", name, options.effort, table.concat(values, ", ")))
+    end
+  end
+end
+
 ---@param name string topic
 ---@param provider string
 ---@return huddle.Session?, string?
 function Group:_new_member(name, provider)
-  local resolved, err = providers.resolve(provider, config.options.providers[provider])
+  local cfg, options, err = config.options.providers[provider], (self.topics[name] or {}).options, nil
+  if type(cfg) == "table" and options then
+    cfg, err = roles.apply(provider, cfg, options)
+    if not cfg then
+      return nil, err
+    end
+  end
+  local resolved
+  resolved, err = providers.resolve(provider, cfg)
   if not resolved then
     return nil, err
   end
@@ -1405,7 +1873,11 @@ function Group:_new_member(name, provider)
       if self._on_member_change then
         self._on_member_change(member, reason)
       end
+      if reason == "tool" or reason == "permission" then
+        self:_note_edits(name, member)
+      end
       if reason == "ready" then
+        self:_check_options(name, member)
         self:_send(name)
         return
       end
@@ -1432,12 +1904,17 @@ function Group:_new_member(name, provider)
     end,
   })
   member.group, member.group_name = self, name
+  member.chosen_options = options and cfg.chosen_options
   local old = self.members[name]
   self.members[name] = member
   local session_id = old and old.session_id or self._session_ids[name]
   -- Nothing to resume if the session was never given a task.
   member.resume_id = (self._read[name] or 0) > 0 and session_id or nil
-  if member.resume_id then
+  local fork = self._forks[name]
+  if member.resume_id and fork and fork.id == session_id then
+    -- It gets an id of its own when it has started.
+    member.fork_at = fork.at
+  elseif member.resume_id then
     member.session_id = session_id
   else
     self._read[name] = 0
@@ -1494,7 +1971,15 @@ end
 ---@param outcome string
 ---@param detail string
 function Group:_finish(task, outcome, detail)
+  local member = self.members[task.name]
+  if task.state == "queued" and task.sent and member then
+    -- It has worked, and then waited for others.
+    self:_record_session(task.name, member.session_id)
+  end
   task.state, task.outcome, task.detail = "over", outcome, detail
+  task.ended_ns = vim.uv.hrtime()
+  self._over_seq = self._over_seq + 1
+  task.seq = self._over_seq
   notify_over(task)
   if outcome == "cancelled" then
     self._cancelled[task.name] = self._cancelled[task.name] or {}
@@ -1508,6 +1993,19 @@ function Group:_finish(task, outcome, detail)
   end
 end
 
+---Why a task was not run.
+---@param failed huddle.GroupTask[] tasks it waited for
+---@return string
+function Group:_dropped_detail(failed)
+  local gone = vim.tbl_filter(function(dep)
+    return dep.gone or not self.topics[dep.name]
+  end, failed)
+  if #gone > 0 then
+    return string.format("Not run: it waits for %s, which was removed. Send a new message to run it without that", task_names(gone))
+  end
+  return "Not run: " .. task_names(failed) .. " did not finish. /retry runs both, a new message only this one"
+end
+
 ---Start every queued task whose topic is free and whose dependencies are done, oldest first.
 ---A task is dropped if a dependency failed, and stays queued if one was cancelled or its message is being edited.
 function Group:_pump()
@@ -1519,7 +2017,9 @@ function Group:_pump()
     changed = false
     local held = {}
     for _, task in ipairs(vim.list_slice(self._tasks)) do
-      if is_held(task) then
+      if task.paused then
+        -- Later tasks of the topic go first: the user may never resume it.
+      elseif is_held(task) then
         -- Later tasks of the topic do not overtake it if it could start now.
         held[task.name] = held[task.name] or (#open_deps(task) == 0 and #cancelled_deps(task) == 0)
       elseif task.state == "queued" then
@@ -1527,15 +2027,131 @@ function Group:_pump()
           return dep.state == "over" and dep.outcome ~= "done" and dep.outcome ~= "cancelled"
         end, task.deps)
         if #failed > 0 then
-          self:_finish(task, "dropped", "Not run: " .. task_names(failed) .. " did not finish. Mention it again to run it anyway")
+          task.dropped_for = failed
+          self:_finish(task, "dropped", self:_dropped_detail(failed))
           changed = true
         elseif #open_deps(task) == 0 and #cancelled_deps(task) == 0 and not self._running[task.name] and not held[task.name] then
           self:_start(task)
           changed = changed or task.state == "over"
+        elseif task.can_join and self:can_send_now(task) then
+          self:_join(task)
         end
       end
     end
   end
+end
+
+---Whether a queued task can go into the running turn of its topic instead of waiting for the end.
+---@param task huddle.GroupTask
+---@return boolean, string? reason why not
+function Group:can_send_now(task)
+  local name = task.name
+  local old = self._running[name]
+  if task.state ~= "queued" then
+    return false, name .. " has this message already"
+  elseif is_held(task) then
+    return false, "the message is being edited"
+  elseif task.paused then
+    return false, "this message is paused; /resume continues it"
+  elseif #open_deps(task) > 0 or #cancelled_deps(task) > 0 then
+    return false, string.format("%s waits for %s", name, task_names(vim.list_extend(open_deps(task), cancelled_deps(task))))
+  elseif not old then
+    return false, name .. " has no running turn"
+  elseif M.raw_command(task.msg, name) or M.raw_command(old.msg, name) then
+    return false, "a command for " .. name .. " needs a turn of its own, so this message stays queued"
+  end
+  local driver = old.member.driver
+  -- Not all drivers have this: agy does not, so its topics finish one message before the next.
+  if not driver or not driver.joins_channel_turn or (old.sent and not driver:joins_channel_turn()) then
+    return false, name .. " takes no messages while it is working, so this one stays queued"
+  elseif old.on_over or task.on_over then
+    -- A command waits for it, and wants only the answer to its own message.
+    return false, name .. " is writing a handoff, so this message stays queued"
+  elseif old.recalled or self._stale[name] or old.member.state == "cancelling" then
+    return false, "the turn of " .. name .. " is ending or has a recalled message, so this one stays queued"
+  end
+  return true
+end
+
+---@return huddle.GroupTask[] queued tasks that can go into a running turn
+function Group:sendable_tasks()
+  return vim.tbl_filter(function(task)
+    return (self:can_send_now(task))
+  end, self._tasks)
+end
+
+---Do not let a queued task wait for the running turn of its topic: add it to that turn. If the CLI is still starting,
+---this happens once the turn has begun.
+---@param task huddle.GroupTask
+---@return boolean, string?
+function Group:send_now(task)
+  local ok, err = self:can_send_now(task)
+  if not ok then
+    return false, err
+  end
+  if self._running[task.name].sent then
+    ok, err = self:_join(task)
+    if not ok then
+      return false, "not sent, so it stays queued: " .. tostring(err)
+    end
+  else
+    task.can_join = true
+  end
+  self:_emit("prompt")
+  return true
+end
+
+---Give a queued task to its agent in the turn that is running; see can_send_now(). It takes over from the task of that turn, so the
+---output is shown below the new message, and what waited for the earlier task waits for this one.
+---@param task huddle.GroupTask
+---@return boolean joined, string? err
+function Group:_join(task)
+  local name = task.name
+  local old = self._running[name]
+  local member = old.member
+  local shown, omitted, pinned = self:_new_messages(task)
+  local parts = { JOIN_HINT, self:_omitted_hint(omitted) }
+  local known = self._got[name] or {}
+  if #pinned > 0 and not vim.iter(self:pins()):all(function(msg)
+    return known[msg]
+  end) then
+    parts[#parts + 1] = PIN_HINT
+    vim.list_extend(parts, pinned)
+  end
+  local count = #self.messages
+  local ok, err, block = member:steer(table.concat(vim.list_extend(parts, shown), "\n\n"), { shown = task.msg.text })
+  if not ok then
+    return false, err
+  end
+
+  local got, new = self._got[name] or {}, {}
+  for _, msg in ipairs(task.given) do
+    if not got[msg] then
+      got[msg], new[#new + 1] = true, msg
+    end
+  end
+  task.steers = vim.list_extend(old.steers or {}, { { block = block, read = self._read[name], given = new } })
+  self._got[name], self._read[name] = got, count
+
+  task.can_join = nil
+  task.joined = vim.list_extend(vim.list_slice(old.joined or {}), { old.msg })
+  task.state, task.member, task.sent, task.turn_outcome = "running", member, true, old.turn_outcome
+  task.first, task.first_id, task.started_ns = old.first, block.id, old.started_ns
+  task.waitable, task.edits, task.turn_ns = old.waitable, old.edits, old.turn_ns
+  self._running[name] = task
+  self:_finish(old, "done", "Continues below, with your next message")
+  old.resumed_by = task
+  for _, other in ipairs(self._tasks) do
+    local deps = {}
+    for _, dep in ipairs(other.deps) do
+      dep = dep == old and task or dep
+      if not vim.tbl_contains(deps, dep) then
+        deps[#deps + 1] = dep
+      end
+    end
+    other.deps = deps
+  end
+  return true
 end
 
 ---@param task huddle.GroupTask
@@ -1553,11 +2169,13 @@ function Group:_start(task)
   self._running[name] = task
   task.state, task.member, task.sent, task.turn_outcome = "running", member, false, nil
   task.first, task.first_id = #member.blocks + 1, nil
-  task.started_ns = task.started_ns or vim.uv.hrtime()
+  task.turn_ns = vim.uv.hrtime()
+  task.started_ns = task.started_ns or task.turn_ns
+  task.can_join, task.steers = nil, nil
   if member:is_started() then
     self:_send(name)
   else
-    member:start(member.resume_id)
+    member:start(member.resume_id, member.fork_at)
   end
 end
 
@@ -1598,33 +2216,49 @@ function Group:_send(name)
   local first = task.member.blocks[task.first]
   task.first_id = first and first.id
   if ok then
-    self._read[name] = count
+    if not M.raw_command(task.msg, name) then
+      self._read[name] = count
+    end
     self._got[name] = self._got[name] or {}
     for _, msg in ipairs(task.given) do
       self._got[name][msg] = true
     end
+    -- Messages that the user wanted in this turn while the CLI was starting.
+    self:_pump()
   else
     task.member:add_notice("error", "Message not sent: " .. tostring(err))
   end
 end
 
----The text an agent wrote after its last step, or nil if it ended with a tool call.
+---The text an agent wrote after its last step, or nil if it ended with a tool call. If messages were added to the turn,
+---also what it wrote right before it got each of them: that was its answer up to there.
 ---@param task huddle.GroupTask
 ---@return string?
 local function final_output(task)
   local parts = {}
+  local open, found = true, false -- in the part of the turn between two messages
   for i = #task.member.blocks, task.first, -1 do
     local blk = task.member.blocks[i]
-    if blk.kind == "assistant" and not blk.parent_id then
+    if blk.parent_id then
+      goto continue
+    elseif blk.kind == "user" and blk.steer then
+      if blk.steer == "applied" then
+        open, found = true, false
+      end
+    elseif not open then
+      goto continue
+    elseif blk.kind == "assistant" then
       if vim.trim(blk.text or "") ~= "" then
         table.insert(parts, 1, vim.trim(blk.text))
+        found = true
       end
-    elseif not blk.parent_id and (blk.kind == "tool_call" or blk.kind == "permission") then
+    elseif blk.kind == "tool_call" or blk.kind == "permission" then
       -- Text before it is progress, not the result.
-      break
-    elseif #parts > 0 and not blk.parent_id and blk.kind ~= "notice" and blk.kind ~= "changes" then
-      break
+      open = false
+    elseif found and blk.kind ~= "notice" and blk.kind ~= "changes" then
+      open = false
     end
+    ::continue::
   end
   return #parts > 0 and table.concat(parts, "\n\n") or nil
 end
@@ -1701,13 +2335,22 @@ function Group:_settle(name, member)
   end
   self._running[name] = nil
   self._used[name] = vim.uv.hrtime()
+  for _, steer in ipairs(task.steers or {}) do
+    if steer.block.steer == "dropped" then
+      -- The turn ended before the agent got it, so the next prompt has it again.
+      self._read[name] = math.min(self._read[name], steer.read)
+      for _, msg in ipairs(steer.given) do
+        self._got[name][msg] = nil
+      end
+    end
+  end
 
   if resume_failed(task) then
     -- The CLI may have deleted the session. The messages of the topic are still here.
     self:_forget_session(name)
     self:_start(task)
     if task.member ~= member then
-      task.member:add_notice("warn", "The earlier session could not be resumed. This is a new one, which gets the messages of the topic.")
+      task.member:add_notice("warn", string.format("The earlier session could not be %s. This is a new one, which gets the messages of the topic.", member.fork_at and "copied" or "resumed"))
     end
     self:_emit("state")
     return
@@ -1737,7 +2380,7 @@ function Group:_settle(name, member)
   end
   local deps = outcome == "done" and requested_deps(task, output) or nil
   if deps then
-    task.state, task.deps = "queued", deps
+    task.state, task.deps, task.retry = "queued", deps, nil
     self:_pump()
     self:_emit("state")
     return
@@ -1770,24 +2413,28 @@ function Group:_settle(name, member)
       provider = task.provider,
       session_id = member.session_id,
       reply_to = task.msg.uid,
+      thread = task.msg.thread,
+      also_reply_to = task.joined and vim.tbl_map(function(msg)
+        return msg.uid
+      end, task.joined) or nil,
       stale = stale,
+      took = task.took,
+      files = task.files and vim.tbl_map(function(file)
+        return { path = file.path, file = file.file, added = file.added, removed = file.removed, note = file.note }
+      end, task.files) or nil,
     }
     if not stale then
-      local got, refs = self._got[name] or {}, {}
-      for msg in pairs(got) do
-        if msg.id and msg.from ~= name then
-          refs[#refs + 1] = msg.id
-        end
-      end
-      table.sort(refs)
-      got[task.result], self._got[name] = true, got
-      task.result.refs = #refs > 0 and refs or nil
+      task.result.refs, task.result.read_msgs = self:_read_by(name)
+      self._got[name] = self._got[name] or {}
+      self._got[name][task.result] = true
     end
     self:_record(task.result)
+  elseif task.sent and not stale then
+    self:_record_session(name, member.session_id)
   end
   if not task.sent and outcome ~= "cancelled" then
     -- The CLI does not start; do not try again for each queued task.
-    self:_drop_queued("dropped", "Not run: " .. name .. " did not start", name)
+    self:_drop_queued("dropped", "Not run: " .. name .. " did not start", name, task)
   end
   self:_pump()
   self:_stop_idle()
@@ -1822,6 +2469,15 @@ local function format_message(msg, name, mark)
   return string.format("<message %s>\n%s\n</message>", attrs, (msg.text:gsub("</message>", "<\\/message>")))
 end
 
+---@param task huddle.GroupTask
+---@return string text for the end of a line; "" if no file is known
+local function edited_by(task)
+  local files = task.state == "running" and vim.tbl_values(task.edits or {}) or {}
+  table.sort(files)
+  local more = #files > 10 and string.format(" and %d more", #files - 10) or ""
+  return #files > 0 and string.format(" [has edited: %s%s]", table.concat(files, ", ", 1, math.min(#files, 10)), more) or ""
+end
+
 ---What the other agents are doing, for an agent that is about to start. Sets the tasks it can wait for.
 ---@param task huddle.GroupTask
 ---@return string?
@@ -1847,14 +2503,14 @@ function Group:_describe_others(task)
         end
         table.insert(task.waitable[other.name], other)
       end
-      lines[#lines + 1] = string.format("- %s (%s): %s", other.name, doing, one_line(other.msg.text, 300))
+      lines[#lines + 1] = string.format("- %s (%s): %s%s", other.name, doing, one_line(other.msg.text, 300), edited_by(other))
       table.insert(task.given, other.msg)
     end
   end
   for _, group in ipairs(self._other_channels and self._other_channels() or {}) do
     for _, other in ipairs(group._tasks) do
       if other.state == "running" then
-        lines[#lines + 1] = string.format("- %s of the channel %s (in progress): %s", other.name, group.channel, one_line(other.msg.text, 300))
+        lines[#lines + 1] = string.format("- %s of the channel %s (in progress): %s%s", other.name, group.channel, one_line(other.msg.text, 300), edited_by(other))
       end
     end
   end
@@ -1868,12 +2524,16 @@ function Group:_describe_others(task)
   return text
 end
 
+---The messages that the prompt of a task has. Sets `given` of the task.
 ---@param task huddle.GroupTask
----@return string
-function Group:_build_prompt(task)
+---@return string[] shown, integer omitted number of older messages left out for length, string[] pinned those that the user pinned, unless they are in `shown`
+function Group:_new_messages(task)
   local name = task.name
-  local read, since = self._read[name], self._since[name] or 0
+  local read, since = self._read[name] or 0, self:_context_start(name)
   local required, later = { [task.msg] = "needs_reply" }, {}
+  for _, msg in ipairs(task.joined or {}) do
+    required[msg] = "needs_reply"
+  end
   for _, dep in ipairs(task.deps) do
     -- What this session wrote itself is already in its context.
     if dep.result and (dep.name ~= name or read == 0) then
@@ -1888,19 +2548,36 @@ function Group:_build_prompt(task)
       later[other.msg] = true
     end
   end
-  local shown, size, omitted = {}, 0, 0
-  task.given = {}
+  -- The session may be newer than the message: a reset or a failed resume while it was queued. Then it lacks the thread.
+  local got, threads = self._got[name] or {}, {}
+  for _, msg in ipairs(vim.list_extend({ task.msg }, task.joined or {})) do
+    for _, other in ipairs(msg.thread and self.messages or {}) do
+      if other == msg then
+        break
+      elseif (other.id == msg.thread or other.thread == msg.thread) and not got[other] and not later[other] then
+        threads[other] = true
+      end
+    end
+  end
+  for msg in pairs(threads) do
+    required[msg] = required[msg] or "referenced"
+  end
+  local shown, size, omitted, pinned = {}, 0, 0, {}
+  task.given, task.left_out = {}, {}
   for i = #self.messages, 1, -1 do
     local msg = self.messages[i]
     local unread = i > read and not later[msg]
     if unread and msg.from == "user" then
       local is_note = #(msg.to or {}) == 0
-      unread = not msg.added and not msg.removed and not msg.reset and (is_note or (i > since and vim.tbl_contains(msg.to, name)))
+      unread = not M.is_control(msg) and not M.raw_command(msg, name) and (is_note or (i > since and vim.tbl_contains(msg.to, name)))
     elseif unread then
       -- Its own answers are needed only by a session that starts from nothing.
       unread = msg.from == name and read == 0 and i > since
     end
-    if (required[msg] or unread) and not msg.recalled then
+    if msg.pinned and not required[msg] and not msg.recalled then
+      table.insert(pinned, 1, format_message(msg, name))
+      table.insert(task.given, msg)
+    elseif (required[msg] or unread) and not msg.recalled then
       local text = format_message(msg, name, required[msg])
       if required[msg] or (omitted == 0 and size + #text <= M.MAX_UNREAD_BYTES) then
         size = size + #text
@@ -1908,22 +2585,70 @@ function Group:_build_prompt(task)
         table.insert(task.given, msg)
       else
         omitted = omitted + 1
+        table.insert(task.left_out, 1, msg)
       end
     end
   end
 
+  return shown, omitted, pinned
+end
+
+---@param omitted integer
+---@return string?
+function Group:_omitted_hint(omitted)
+  return omitted > 0
+      and string.format(
+        "(%d older messages are left out for length. The full chat is in %s, one JSON object per line; read it if you need them.)",
+        omitted,
+        self:path()
+      )
+    or nil
+end
+
+---@param task huddle.GroupTask
+---@param instead? string[] messages to use instead of those that the task has now
+---@return string
+function Group:_build_prompt(task, instead)
+  local name = task.name
+  local raw = M.raw_command(task.msg, name)
+  if raw then
+    -- What the agent has not read yet comes with its next message.
+    local parts = { raw }
+    task.given, task.left_out, task.waitable = { task.msg }, {}, nil
+    for _, msg in ipairs(task.refs or {}) do
+      if not msg.recalled then
+        parts[#parts + 1] = format_message(msg, name, "referenced")
+        table.insert(task.given, msg)
+      end
+    end
+    return table.concat(parts, "\n\n")
+  end
+  local shown, omitted, pinned = self:_new_messages(task)
+  shown = instead or shown
   local parts = {}
-  if read == 0 then
+  if (self._read[name] or 0) == 0 then
     parts[1] = INTRO:format(name, self.channel, table.concat(config.provider_names(), ", "), name, task.provider, self:path())
   end
-  parts[#parts + 1] = "Your task, and the messages that belong to it:"
-  if omitted > 0 then
-    parts[#parts + 1] = string.format(
-      "(%d older messages are left out for length. The full chat is in %s, one JSON object per line; read it if you need them.)",
-      omitted,
-      self:path()
-    )
+  for i = #parts == 0 and self._read[name] + 1 or math.huge, #self.messages do
+    if self.messages[i].renamed then
+      parts[1] = string.format("This channel is called %s now, and its messages are in %s.", self.channel, self:path())
+    elseif self.messages[i].forked then
+      parts[1] = FORK_HINT:format(self.channel, self.messages[i].forked.from, self:path())
+    end
   end
+  parts[#parts + 1] = roles.prompt(((self.topics[name] or {}).options or {}).role)
+  if #pinned > 0 then
+    parts[#parts + 1] = PIN_HINT
+    vim.list_extend(parts, pinned)
+  end
+  for msg in pairs(self._got[name] or {}) do
+    if msg.pinned == false and not msg.recalled then
+      parts[#parts + 1] = UNPIN_HINT
+      break
+    end
+  end
+  parts[#parts + 1] = "Your task, and the messages that belong to it:"
+  parts[#parts + 1] = self:_omitted_hint(omitted)
   vim.list_extend(parts, shown)
   if #task.deps > 0 then
     parts[#parts + 1] = string.format("The work this task waited for is finished (%s).", task_names(task.deps))
@@ -1932,16 +2657,61 @@ function Group:_build_prompt(task)
   if task.peers and #task.peers > 0 then
     parts[#parts + 1] = PEERS_HINT:format(table.concat(task.peers, ", "))
   end
+  if task.retry then
+    parts[#parts + 1] = RETRY_HINT:format(task.retry)
+  end
   parts[#parts + 1] = 'Respond now to what the user asks of you in the message marked needs_reply="true".'
   return table.concat(parts, "\n\n")
 end
 
 ---Post a message of the user. Every topic it mentions gets it as a task, and so does a new topic of every provider in
----an `/add`. `@all` mentions every topic, `/add all` every provider that is installed. Tasks blocked by a cancelled task of a topic wait for the new one.
+---an `/add`. `@all` mentions every topic whose provider is installed. Tasks blocked by a cancelled task of a topic wait for the new one.
 ---@param text string
 ---@return boolean, string?
 function Group:send_prompt(text)
   return self:_post(text)
+end
+
+---Give an agent a command of its CLI, such as `/compact`. It waits for its turn like any other message.
+---@param name string
+---@param command string with the slash
+---@return boolean, string?
+function Group:send_command(name, command)
+  return self:_post("@" .. name .. " " .. command, nil, nil, nil, true)
+end
+
+---Post a message in the thread of an answer. It goes to the agent that wrote the answer, unless it mentions others.
+---@param id integer
+---@param text string
+---@return boolean, string?
+function Group:reply(id, text)
+  local answer = self:_answer(id)
+  text = vim.trim(text)
+  if not answer then
+    return false, "there is no answer #r" .. id
+  elseif answer.recalled then
+    return false, string.format("the answer #r%d was recalled", id)
+  elseif text == "" then
+    return false, "message is empty"
+  end
+  local head = {}
+  if #M.parse_mentions(text, self:topic_names()) == 0 then
+    if not vim.tbl_contains(self:topic_names(), answer.from) then
+      return false, answer.from .. " is not in this channel any more; mention another agent"
+    end
+    head[1] = "@" .. answer.from
+  end
+  if not vim.tbl_contains(M.parse_refs(text), id) then
+    head[#head + 1] = "#r" .. id
+  end
+  if text:match("^/") then
+    -- An /add has to stay at the start of its line.
+    text = text .. "\n" .. table.concat(head, " ")
+  elseif #head > 0 then
+    -- So does a quote or a code block, or the names in it would count.
+    text = table.concat(head, " ") .. (text:match("^[>`~]") and "\n" or " ") .. text
+  end
+  return self:_post(text, nil, nil, answer.thread or id)
 end
 
 ---Post a message that mentions one agent, and get told when its task is over.
@@ -1959,20 +2729,21 @@ function Group:ask(text, on_over)
       if task.state == "over" then
         return nil, task.detail
       end
-      task.on_over = on_over
+      task.on_over, task.command = on_over, "/handoff"
+      self:_save_tasks()
       return task
     end
   end
   return nil, "no agent got the message"
 end
 
----The tasks that a message started, in the order they are shown.
+---The tasks that a message started, in the order they are shown, without those that were retried.
 ---@param msg huddle.GroupMessage
 ---@return huddle.GroupTask[]
 function Group:_tasks_of(msg)
   local out = {}
   for _, item in ipairs(self._items) do
-    if item.task and item.task.msg == msg then
+    if item.task and item.task.msg == msg and not item.task.retried then
       out[#out + 1] = item.task
     end
   end
@@ -2114,14 +2885,17 @@ function Group:_open_topics(names, add)
   local added = vim.tbl_map(function(name)
     return chosen[name] and name or topic_name(name, (self._numbers[name] or 0) + 1)
   end, names)
-  for _, name in ipairs(added) do
-    self:_add_topic(name, "", chosen[name])
+  local options = {}
+  for i, name in ipairs(added) do
+    options[name] = add.options[names[i]]
+    self:_add_topic(name, "", chosen[name], options[name])
   end
   local msg = {
     from = "user",
     text = "/add " .. table.concat(shown, ","),
     added = added,
     names = next(chosen) and chosen or nil,
+    options = next(options) and options or nil,
   }
   self:_show_message(msg)
   self:_record(msg)
@@ -2134,8 +2908,10 @@ end
 ---@param text string
 ---@param edited? huddle.GroupMessage
 ---@param before? table<huddle.GroupTask, table> tasks of the edited message, with their fields before the edit
+---@param thread? integer id of the answer whose thread a new message belongs to
+---@param raw? boolean see `raw` of a message
 ---@return boolean, string?
-function Group:_post(text, edited, before)
+function Group:_post(text, edited, before, thread, raw)
   before = before or {}
   local trimmed = vim.trim(text or "")
   if trimmed == "" then
@@ -2150,6 +2926,9 @@ function Group:_post(text, edited, before)
       or add.invalid[1] == "" and "say which provider to add"
       or ("no such provider: " .. table.concat(add.invalid, ", "))
     return false, string.format("%s. Use /add %s, with :name after it to name the agent, then the task if there is one", what, table.concat(config.provider_names(), "|"))
+  end
+  if add and add.bad_option then
+    return false, add.bad_option
   end
   if #names > 0 and #invalid > 0 then
     return false, "unknown agent in after: " .. table.concat(invalid, ", ") .. " (put a space before text that follows the names)"
@@ -2167,11 +2946,11 @@ function Group:_post(text, edited, before)
     return false, "none of the providers can be started: " .. table.concat(missing, ", ") .. " (see :checkhealth huddle)"
   end
   if #names == 0 and is_everyone(last_mention) then
-    return false, "there is no agent in this channel yet; use /add all to ask every provider"
+    return false, "there is no agent in this channel yet; use /add to open one"
   end
   for _, name in ipairs(names) do
     local provider, topic = self:_split_mention(name, add)
-    if not topic and not (add and (add.names[name] or broadcast[name])) then
+    if not topic and not (add and add.names[name]) then
       return false, self:_no_number(provider)
     end
   end
@@ -2184,10 +2963,11 @@ function Group:_post(text, edited, before)
   if edited and #names == 0 then
     return false, "the message has to mention an agent; cancel its tasks to withdraw it"
   end
-  local msg = edited or { from = "user" }
+  local msg = edited or { from = "user", thread = thread, raw = raw }
   msg.text = trimmed
   -- Nothing else is changed until the message is accepted; edit_message() restores the fields of an edited one.
   local tasks, list, numbers = {}, {}, {}
+  local options = {} -- by topic, for those that this message opens
   local fresh, open, kept = {}, {}, {} -- new tasks, tasks that can still change, and tasks that are still mentioned
   local earlier = edited and self:_tasks_of(edited) or {}
   local function claim(field, value)
@@ -2213,6 +2993,13 @@ function Group:_post(text, edited, before)
       return false, self:_name_taken(name)
     end
     if task then
+      if is_named or not topic then
+        local topic_options = (self.topics[task.name] or {}).options
+        options[task.name] = add and add.options[name] or {}
+        if self.members[task.name] and not vim.deep_equal(options[task.name], topic_options or {}) then
+          return false, string.format("%s has already started, so its role, model, and effort stay; /model and /effort in its log change the running session", task.name)
+        end
+      end
       list[#list + 1] = task
       if task.state == "queued" then
         open[#open + 1] = task
@@ -2232,6 +3019,9 @@ function Group:_post(text, edited, before)
     if not topic then
       numbers[provider] = (self._numbers[provider] or 0) + 1
       topic = topic_name(provider, numbers[provider])
+    end
+    if not self.topics[topic] then
+      options[topic] = add and add.options[name]
     end
     tasks[name] = {
       name = topic,
@@ -2280,6 +3070,16 @@ function Group:_post(text, edited, before)
       end
       for _, task in ipairs(open) do
         table.insert(task.refs, answer)
+      end
+    end
+  end
+  for _, other in ipairs(msg.thread and self.messages or {}) do
+    -- An agent that joins the thread gets the answer it is about, and what was said there.
+    local is_part = other.id == msg.thread or other.thread == msg.thread
+    for _, task in ipairs(is_part and other ~= msg and not other.recalled and open or {}) do
+      -- Also its own answers, if they are from before its session or from an earlier agent with its name.
+      if not (self._got[task.name] or {})[other] and not vim.tbl_contains(task.refs, other) then
+        table.insert(task.refs, other)
       end
     end
   end
@@ -2334,6 +3134,9 @@ function Group:_post(text, edited, before)
         local is_peer = task.peers and other.peers and other.msg == msg
         if other ~= task and not is_peer and other.provider == provider and (not topic or other.name == topic) then
           found = true
+          while other.outcome == "done" and other.resumed_by and other.resumed_by ~= task do
+            other = other.resumed_by
+          end
           if not vim.tbl_contains(task.deps, other) then
             table.insert(task.deps, other)
           end
@@ -2411,6 +3214,15 @@ function Group:_post(text, edited, before)
     self._cancelled[task.name] = nil
   end
 
+  for _, task in ipairs(open) do
+    -- An edited message is queued again.
+    task.can_join, task.paused = nil, nil
+  end
+  for _, item in ipairs(released) do
+    -- The user goes on with what it was blocked by.
+    item.task.paused = nil
+  end
+
   local chosen = {}
   for _, task in ipairs(list) do
     if not task.name:find("#", 1, true) then
@@ -2418,6 +3230,14 @@ function Group:_post(text, edited, before)
     end
   end
   msg.names = next(chosen) and chosen or nil
+  local given = {}
+  for name, value in pairs(options) do
+    given[name] = next(value) and value or nil
+    if self.topics[name] then
+      self.topics[name].options = given[name]
+    end
+  end
+  msg.options = next(given) and given or nil
 
   local last = nil -- where the new tasks are shown
   if edited then
@@ -2446,7 +3266,7 @@ function Group:_post(text, edited, before)
   end
   for i, task in ipairs(fresh) do
     task.id = self:_next_block_id()
-    self:_add_topic(task.name, trimmed, task.provider)
+    self:_add_topic(task.name, trimmed, task.provider, given[task.name])
     self._tasks[#self._tasks + 1] = task
     table.insert(self._items, last + i, { task = task })
   end
@@ -2499,7 +3319,7 @@ function Group:topic_list()
 end
 
 ---What every topic is doing, for `/bots`.
----@return { name: string, provider: string, status: string, title: string }[] in the order of topic_list()
+---@return { name: string, provider: string, status: string, title: string, options?: string }[] in the order of topic_list()
 function Group:bots()
   local doing, last = {}, {}
   for _, entry in ipairs(self:cancellable()) do
@@ -2512,7 +3332,13 @@ function Group:bots()
   end
   return vim.tbl_map(function(topic)
     local idle = last[topic.name] and ("idle, last answer #r" .. last[topic.name]) or "idle, no answer yet"
-    return { name = topic.name, provider = topic.provider, status = doing[topic.name] or idle, title = topic.title }
+    return {
+      name = topic.name,
+      provider = topic.provider,
+      status = doing[topic.name] or idle,
+      title = topic.title,
+      options = M.options_label(self.topics[topic.name].options),
+    }
   end, self:topic_list())
 end
 
@@ -2612,10 +3438,12 @@ end
 
 ---@param outcome string
 ---@param detail string
----@param topic? string only tasks of this topic, and not those on hold
-function Group:_drop_queued(outcome, detail, topic)
+---@param topic? string only tasks of this topic, and not those on hold or paused
+---@param cause? huddle.GroupTask task whose failure is the reason
+function Group:_drop_queued(outcome, detail, topic, cause)
   for _, task in ipairs(vim.list_slice(self._tasks)) do
-    if task.state == "queued" and (not topic or (task.name == topic and not is_held(task))) then
+    if task.state == "queued" and (not topic or (task.name == topic and not is_held(task) and not task.paused)) then
+      task.dropped_for = cause and { cause } or nil
       self:_finish(task, outcome, detail)
     end
   end
@@ -2670,22 +3498,19 @@ end
 
 ---Find what the names after `/cancel` or `/remove` stand for.
 ---@generic T: { name: string, provider: string }
----@param verb "cancel"|"remove"
+---@param verb "cancel"|"remove"|"retry"|"resume"|"reset"|"focus"|"context"
 ---@param text string names of topics or providers, or "all"
----@param own? string topic to use if there are no names
 ---@param open T[] what can be chosen
 ---@return T[]|"all"|nil found nil if one of the names is wrong, string? err
-function Group:_pick_named(verb, text, own, open)
+function Group:_pick_named(verb, text, open)
   local function choices(entries)
     return table.concat(vim.tbl_map(function(entry)
       return "@" .. entry.name
     end, entries), ", ")
   end
   local list = vim.trim(text):gsub("，", ","):gsub("[%s,]+", ",")
-  if list == "" and own then
-    list = own
-  elseif list == "" then
-    return nil, string.format("say what to %s: /%s %s%s", verb, verb, choices(open), is_everyone("all") and ", or all" or "")
+  if list == "" then
+    return nil, string.format("name the agent: /%s %s%s", verb, choices(open), is_everyone("all") and verb ~= "context" and ", or all" or "")
   end
   local parsed = M.parse_after_list(list, M.names_by_length(self:topic_names()))
   if #parsed.invalid > 0 or #parsed.names == 0 or parsed.len < #list then
@@ -2701,7 +3526,7 @@ function Group:_pick_named(verb, text, own, open)
       return entry.provider == provider and (not topic or entry.name == topic)
     end, open)
     if #found == 0 then
-      return nil, name .. (verb == "cancel" and " has no task to cancel" or " is not in this channel") .. "; there is " .. choices(open)
+      return nil, name .. ((verb == "cancel" or verb == "retry" or verb == "resume") and " has no task to " .. verb or " is not in this channel") .. "; there is " .. choices(open)
     elseif #found > 1 then
       return nil, name .. " works in several topics; choose from " .. choices(found)
     elseif not vim.tbl_contains(out, found[1]) then
@@ -2711,16 +3536,724 @@ function Group:_pick_named(verb, text, own, open)
   return out
 end
 
+---Tasks by topic, as `/retry` and `/resume` choose from them.
+---@param tasks huddle.GroupTask[]
+---@return { name: string, provider: string, status: string, text: string, tasks: huddle.GroupTask[] }[]
+local function by_topic(tasks)
+  local out, index = {}, {}
+  for _, task in ipairs(tasks) do
+    local entry = index[task.name]
+    if not entry then
+      entry = { name = task.name, provider = task.provider, status = one_line(status_block(task).text, 80), text = one_line(task.msg.text, 300), tasks = {} }
+      index[task.name], out[#out + 1] = entry, entry
+    end
+    table.insert(entry.tasks, task)
+  end
+  return out
+end
+
+---@param task huddle.GroupTask
+---@return huddle.GroupTask task the one that has taken its place, or itself
+local function latest(task)
+  while task.resumed_by do
+    task = task.resumed_by
+  end
+  return task
+end
+
+---Whether a task that did not finish can be given to its agent again.
+---@param task huddle.GroupTask
+---@return boolean, string? reason why not
+function Group:can_retry(task)
+  local name, msg = task.name, task.msg
+  if task.state ~= "over" then
+    return false, "the task of " .. name .. " is not over yet"
+  elseif task.outcome == "done" then
+    return false, "the task of " .. name .. " is done; send a new message to go on"
+  elseif task.resumed_by then
+    return false, name .. " has gone on with a later message or attempt"
+  elseif task.gone then
+    return false, "the task of " .. name .. " is gone, because the agent was removed or the message withdrawn"
+  elseif not msg then
+    return false, "this answer of " .. name .. " is from an earlier run; send a new message"
+  elseif msg.recalled or task.recalled then
+    return false, "the message for " .. name .. " was recalled"
+  elseif task.command then
+    return false, "run " .. task.command .. " again instead"
+  elseif not self.topics[name] then
+    return false, name .. " was removed from this channel"
+  elseif not vim.tbl_contains(msg.to or {}, name) then
+    return false, "the message does not mention " .. name .. " any more"
+  end
+  for i = 1, self._since[name] or 0 do
+    if self.messages[i] == msg then
+      return false, "the " .. name .. " that had this task was removed from this channel"
+    end
+  end
+  return true
+end
+
+---The tasks that did not finish, except those whose agent has worked on a later message since.
+---@return huddle.GroupTask[] oldest first
+function Group:retryable()
+  local out, went_on = {}, {}
+  for i = #self._items, 1, -1 do
+    local task = self._items[i].task
+    if task and not task.retried then
+      if not went_on[task.name] and self:can_retry(task) then
+        table.insert(out, 1, task)
+      end
+      if task.sent or task.reply_id or task.outcome == "done" then
+        went_on[task.name] = true
+      end
+    end
+  end
+  return out
+end
+
+---Give tasks that did not finish to their agents again, together with what they wait for if that did not finish either,
+---and with what was dropped because of them. Each gets a new entry below the old one.
+---@param list huddle.GroupTask[]
+---@return boolean, string? err nothing is retried then
+function Group:retry(list)
+  local chosen = {}
+  local function take(task)
+    if chosen[task] then
+      return true
+    end
+    local ok, err = self:can_retry(task)
+    if not ok then
+      return false, err
+    end
+    chosen[task] = true
+    for _, dep in ipairs(task.deps) do
+      dep = latest(dep)
+      if dep.state == "over" and dep.outcome ~= "done" then
+        ok, err = take(dep)
+        if not ok then
+          return false, string.format("%s waits for %s, but %s. Send %s a new message instead", task.name, dep.name, err, task.name)
+        end
+      end
+    end
+    return true
+  end
+  for _, task in ipairs(list) do
+    local ok, err = take(task)
+    if not ok then
+      return false, err
+    end
+  end
+  if next(chosen) == nil then
+    return false, "there is no task to retry"
+  end
+
+  local function will_run(dep)
+    dep = latest(dep)
+    return chosen[dep] or dep.state ~= "over" or dep.outcome == "done"
+  end
+  local dropped = vim.tbl_filter(function(task)
+    return task.outcome == "dropped" and #(task.dropped_for or {}) > 0
+  end, self:retryable())
+  local found = true
+  while found do
+    found = false
+    for _, task in ipairs(dropped) do
+      if not chosen[task] and vim.iter(task.dropped_for):all(will_run) and vim.iter(task.deps):all(will_run) then
+        chosen[task], found = true, true
+      end
+    end
+  end
+
+  local renewed, items = {}, {} -- renewed: old and new tasks, in the order they are shown
+  for _, item in ipairs(self._items) do
+    local old = item.task
+    if old and chosen[old] then
+      local new = {
+        id = self:_next_block_id(),
+        name = old.name,
+        provider = old.provider,
+        msg = old.msg,
+        state = "queued",
+        deps = old.deps,
+        refs = vim.tbl_filter(function(ref)
+          return not ref.recalled
+        end, old.refs or {}),
+        mention = old.mention,
+        after = old.after,
+        after_at = old.after_at,
+        peers = old.peers,
+        joined = old.joined,
+        retry = old.sent and old.outcome or old.retry,
+      }
+      renewed[#renewed + 1] = { old, new }
+      old.resumed_by, old.retried = new, true
+      if old.sent or old.output then
+        old.detail = old.detail .. " · tried again below"
+        items[#items + 1] = item
+      end
+      items[#items + 1] = { task = new }
+    else
+      items[#items + 1] = item
+    end
+  end
+  self._items = items
+  local function renew(task)
+    local deps, changed = {}, false
+    for _, dep in ipairs(task.deps) do
+      local now = latest(dep)
+      changed = changed or now ~= dep
+      if not vim.tbl_contains(deps, now) then
+        deps[#deps + 1] = now
+      end
+    end
+    task.deps = deps
+    return changed
+  end
+  for _, task in ipairs(self._tasks) do
+    if renew(task) then
+      -- It was blocked by one that is tried again.
+      task.paused = nil
+    end
+  end
+  for _, pair in ipairs(renewed) do
+    local old, new = pair[1], pair[2]
+    renew(new)
+    self._tasks[#self._tasks + 1] = new
+    self._cancelled[old.name] = vim.tbl_filter(function(task)
+      return task ~= old
+    end, self._cancelled[old.name] or {})
+  end
+  self:_pump()
+  self:_emit("prompt")
+  return true
+end
+
+---Run `/retry` with the names that follow it. Without names, everything is retried that the user did not cancel.
+---@param text string names of topics or providers, or "all"
+---@return boolean, string?
+function Group:retry_named(text)
+  local tasks = self:retryable()
+  if #tasks == 0 then
+    return false, "there is no task to retry"
+  end
+  local found, err = self:_pick_named("retry", vim.trim(text) == "" and "all" or text, by_topic(tasks))
+  if not found then
+    return false, err
+  elseif found == "all" then
+    -- What the user cancelled runs again only by name, also if others wait for it. These and those that wait for a
+    -- removed agent must not keep the rest from running.
+    local cancelled = {}
+    local function is_possible(task)
+      if task.outcome == "cancelled" then
+        cancelled[task.name] = true
+        return false
+      end
+      return self:can_retry(task) and vim.iter(task.deps):all(function(dep)
+        dep = latest(dep)
+        return dep.state ~= "over" or dep.outcome == "done" or is_possible(dep)
+      end)
+    end
+    local left = {}
+    tasks = vim.tbl_filter(function(task)
+      if is_possible(task) then
+        return true
+      elseif task.outcome ~= "cancelled" and not vim.tbl_contains(left, task.name) then
+        left[#left + 1] = task.name
+      end
+      return false
+    end, tasks)
+    if #tasks == 0 then
+      return false, "nothing can be retried except what you cancelled or what waits for a removed agent; name an agent"
+    end
+    local ok
+    ok, err = self:retry(tasks)
+    if ok and #left > 0 then
+      local names = vim.tbl_keys(cancelled)
+      table.sort(names)
+      util.notify(string.format("not retried: %s, waiting for %s", table.concat(left, ", "), #names > 0 and table.concat(names, ", ") .. ", which you cancelled; /retry " .. table.concat(names, ",") .. " runs it again" or "a removed agent"))
+    end
+    return ok, err
+  end
+  local list = {}
+  for _, entry in ipairs(found) do
+    vim.list_extend(list, entry.tasks)
+  end
+  return self:retry(list)
+end
+
+---@return huddle.GroupTask[] tasks of an earlier run that wait for the user
+function Group:paused_tasks()
+  return vim.tbl_filter(function(task)
+    return task.paused ~= nil
+  end, self._tasks)
+end
+
+---Go on with paused tasks, and with the paused ones that wait for them or that they wait for.
+---@param list huddle.GroupTask[]
+---@return boolean, string?
+function Group:resume(list)
+  local chosen, open = {}, {}
+  for _, task in ipairs(list) do
+    chosen[task] = task.paused ~= nil or nil
+  end
+  if next(chosen) == nil then
+    return false, "there is no paused task"
+  end
+  open = self:paused_tasks()
+  local found = true
+  while found do
+    found = false
+    for _, task in ipairs(open) do
+      for _, dep in ipairs(task.deps) do
+        if dep.paused and (chosen[task] ~= nil) ~= (chosen[dep] ~= nil) then
+          chosen[task], chosen[dep], found = true, true, true
+        end
+      end
+    end
+  end
+  for task in pairs(chosen) do
+    task.paused = nil
+  end
+  self:_pump()
+  self:_emit("prompt")
+  return true
+end
+
+---Run `/resume` with the names that follow it. Without names, all paused tasks go on.
+---@param text string names of topics or providers, or "all"
+---@return boolean, string?
+function Group:resume_named(text)
+  local tasks = self:paused_tasks()
+  if #tasks == 0 then
+    return false, "there is no paused task"
+  end
+  local found, err = self:_pick_named("resume", vim.trim(text) == "" and "all" or text, by_topic(tasks))
+  if not found then
+    return false, err
+  elseif found == "all" then
+    return self:resume(tasks)
+  end
+  local list = {}
+  for _, entry in ipairs(found) do
+    vim.list_extend(list, entry.tasks)
+  end
+  return self:resume(list)
+end
+
+---@param task huddle.GroupTask
+---@return boolean, string?
+function Group:retry_or_resume(task)
+  if task.paused then
+    return self:resume({ task })
+  end
+  return self:retry({ task })
+end
+
+---What the names after `/retry` and `/resume` can be.
+---@param verb "retry"|"resume"
+---@return { name: string, provider: string, status: string, text: string, tasks: huddle.GroupTask[] }[]
+function Group:choices_for(verb)
+  return by_topic(verb == "retry" and self:retryable() or self:paused_tasks())
+end
+
+local TASK_ORDER = { permission = 1, running = 2, blocked = 3, paused = 4, queued = 5 }
+
+---The tasks that are not over, and those that did not finish and can be retried, for the task panel.
+---@return { task: huddle.GroupTask, status: string, text: string, title: string, deps: string, retryable: boolean }[]
+function Group:task_list()
+  local out = {}
+  local function add(task, retryable)
+    local blk = status_block(task)
+    out[#out + 1] = {
+      task = task,
+      status = task.state == "running" and task.member.pending_permissions[1] and "permission" or blk.status,
+      text = one_line(blk.text, 200),
+      title = one_line(task.msg.text, 200),
+      deps = task_names(task.deps),
+      retryable = retryable,
+      index = #out,
+    }
+  end
+  for _, task in ipairs(self._tasks) do
+    add(task, false)
+  end
+  for _, task in ipairs(self:retryable()) do
+    add(task, true)
+  end
+  table.sort(out, function(a, b)
+    local left, right = TASK_ORDER[a.status] or 9, TASK_ORDER[b.status] or 9
+    if left ~= right then
+      return left < right
+    end
+    return a.index < b.index
+  end)
+  return out
+end
+
+---@param msg huddle.GroupMessage
+---@return integer|string? id that stays the same in the log
+local function message_key(msg)
+  return msg.id or msg.uid
+end
+
+---The tasks to save: those that are not over, those that can be retried, and what these depend on. Messages are not
+---copied, so that a recalled text is not left here.
+---@return table[]
+function Group:_tasks_to_save()
+  local list, index, out = {}, {}, {}
+  local function add(task)
+    if not index[task] then
+      list[#list + 1] = task
+      index[task] = #list
+    end
+    return index[task]
+  end
+  local function add_all(tasks)
+    local ids = {}
+    for _, task in ipairs(tasks or {}) do
+      ids[#ids + 1] = add(latest(task))
+    end
+    return ids
+  end
+  for _, task in ipairs(self._tasks) do
+    if not task.command then
+      add(task)
+    end
+  end
+  for _, task in ipairs(self:retryable()) do
+    if task.outcome ~= "cancelled" then
+      add(task)
+    end
+  end
+  local i = 1
+  while list[i] do
+    local task = list[i]
+    local open = task.state ~= "over"
+    local entry = {
+      name = task.name,
+      provider = task.provider,
+      msg = task.msg and task.msg.uid,
+      state = task.state,
+      outcome = task.outcome,
+      reply_id = task.reply_id,
+    }
+    if task.outcome ~= "done" and (task.command or task.gone) then
+      -- Only what waits for it is saved. The command that wanted its answer is not there after a restart.
+      entry = { name = task.name, provider = task.provider, state = "over", outcome = "dropped" }
+    elseif open or task.outcome ~= "done" then
+      entry.detail, entry.mention, entry.after, entry.after_at, entry.peers = task.detail, task.mention, task.after, task.after_at, task.peers
+      entry.sent, entry.retry, entry.paused, entry.took, entry.ended_at = task.sent, task.retry, task.paused, task.took, task.ended_at
+      entry.refs = vim.tbl_map(message_key, task.refs or {})
+      entry.joined = vim.tbl_map(message_key, task.joined or {})
+      entry.deps, entry.dropped_for = add_all(task.deps), add_all(task.dropped_for)
+      local member = task.member
+      if open and task.sent and member and member.session_id and self.members[task.name] == member and not self._stale[task.name] then
+        -- The log only knows the sessions of answers.
+        local refs, read_msgs = self:_read_by(task.name)
+        entry.session = { name = task.name, id = member.session_id, read = self._read[task.name], refs = refs, read_msgs = read_msgs }
+      end
+    end
+    out[i] = entry
+    i = i + 1
+  end
+  return out
+end
+
+---Save the tasks if they have changed. After close() the file stays as it was, so that they can be resumed.
+function Group:_save_tasks()
+  if self._closed or self._foreign_tasks or vim.v.exiting ~= vim.NIL then
+    return
+  end
+  local tasks = self:_tasks_to_save()
+  local text = #tasks > 0 and vim.json.encode(tasks) or ""
+  if text == self._saved_tasks then
+    return
+  end
+  local path = task_store.path(self:path())
+  local ok, foreign = task_store.save(path, tasks, self._last_id)
+  if ok then
+    self._saved_tasks = text
+  elseif not self._tasks_unsaved then
+    self._tasks_unsaved = true
+    self:add_notice("warn", foreign and "This channel is also open in another Neovim, which saves its tasks. Tasks of this one cannot be resumed after a restart"
+      or "Tasks are not being saved to " .. path .. ", so they cannot be resumed after a restart")
+  end
+end
+
+---Take over the tasks that an earlier run has saved. Those that were not over are paused.
+function Group:_restore_tasks()
+  local data, foreign = task_store.load(task_store.path(self:path()))
+  if not data then
+    return
+  elseif foreign then
+    self._items[#self._items + 1] = {
+      block = {
+        id = self:_next_block_id(),
+        kind = "notice",
+        level = "warn",
+        text = "This channel is also open in another Neovim, which is working on its tasks. Close it there before you use it here: answers could get the same id, and tasks of this one are not saved",
+      },
+    }
+    self._foreign_tasks = true
+    return
+  end
+  local by_key, shown = {}, {}
+  for _, msg in ipairs(self.messages) do
+    if message_key(msg) then
+      by_key[message_key(msg)] = msg
+    end
+  end
+  for _, item in ipairs(self._items) do
+    if item.task then
+      shown[item.task.reply_id] = item.task
+    end
+  end
+  local function messages_of(keys)
+    local out = {}
+    for _, key in ipairs(type(keys) == "table" and keys or {}) do
+      if by_key[key] and not by_key[key].recalled then
+        out[#out + 1] = by_key[key]
+      end
+    end
+    return out
+  end
+  -- The answer may have been saved just before Neovim ended.
+  local function answer_since(entry)
+    for _, msg in ipairs(self.messages) do
+      if msg.id and msg.id > (data.last_id or 0) and msg.from == entry.name and entry.msg and (msg.reply_to == entry.msg or vim.tbl_contains(msg.also_reply_to or {}, entry.msg)) then
+        return msg.id
+      end
+    end
+  end
+
+  local tasks, names, sessions = {}, {}, {}
+  for i, entry in ipairs(data.tasks) do
+    local msg, topic = by_key[entry.msg or ""], self.topics[entry.name]
+    local open = entry.state ~= "over"
+    local answered = open and answer_since(entry)
+    if answered then
+      tasks[i] = shown[answered]
+    elseif entry.state == "over" and entry.outcome == "done" then
+      tasks[i] = shown[entry.reply_id] or { name = entry.name, provider = entry.provider, state = "over", outcome = "done", deps = {} }
+    elseif msg and not msg.recalled and topic and topic.provider == entry.provider then
+      local known = entry.reply_id and shown[entry.reply_id]
+      local task = known or { id = self:_next_block_id(), name = entry.name, provider = entry.provider }
+      tasks[i] = task
+      task.msg, task.mention, task.peers, task.sent = msg, entry.mention, entry.peers, entry.sent
+      task.after, task.after_at = entry.after or {}, entry.after_at or {}
+      task.refs, task.joined = messages_of(entry.refs), entry.joined and #entry.joined > 0 and messages_of(entry.joined) or nil
+      task.retry = entry.retry
+      if open then
+        task.state = "queued"
+        task.paused = entry.paused or (entry.state == "running" and "running" or "queued")
+        if entry.state == "running" then
+          task.retry, task.sent = entry.sent and "interrupted" or entry.retry, nil
+        end
+        self._tasks[#self._tasks + 1] = task
+        if not vim.tbl_contains(names, task.name) then
+          names[#names + 1] = task.name
+        end
+        if entry.session then
+          sessions[#sessions + 1] = entry.session
+        end
+      else
+        task.state, task.outcome, task.detail = "over", entry.outcome, entry.detail
+        task.took, task.ended_at = entry.took, entry.ended_at
+      end
+      if not known then
+        local at = #self._items
+        for n, item in ipairs(self._items) do
+          if item.msg == msg or (item.task and item.task.msg == msg) then
+            at = n
+          end
+        end
+        table.insert(self._items, at + 1, { task = task })
+      end
+    else
+      -- Its agent was removed, or its message is gone. What waits for it must not run as if it had been done.
+      tasks[i] = { name = entry.name, provider = entry.provider, state = "over", outcome = "dropped", deps = {}, gone = true }
+    end
+  end
+  for i, entry in ipairs(data.tasks) do
+    local task = tasks[i]
+    if task and task.msg then
+      local function tasks_of(ids)
+        local out = {}
+        for _, id in ipairs(ids or {}) do
+          out[#out + 1] = tasks[id]
+        end
+        return out
+      end
+      task.deps, task.dropped_for = tasks_of(entry.deps), tasks_of(entry.dropped_for)
+      if task.outcome == "cancelled" then
+        self._cancelled[task.name] = self._cancelled[task.name] or {}
+        table.insert(self._cancelled[task.name], task)
+      end
+    end
+  end
+  for _, session in ipairs(sessions) do
+    self:_restore_session(session)
+    -- The tasks may be cancelled, or the channel closed again, before the session goes on.
+    self:_record_session(session.name, session.id)
+  end
+  if #names > 0 then
+    self._items[#self._items + 1] = {
+      for_paused = true,
+      block = {
+        id = self:_next_block_id(),
+        kind = "notice",
+        level = "warn",
+        text = string.format("Not finished when Neovim was closed: %s. /resume continues, /cancel all gives up, /tasks shows them", table.concat(names, ", ")),
+      },
+    }
+  end
+end
+
+---@return huddle.GroupMessage[] what the user has pinned, oldest first
+function Group:pins()
+  return vim.tbl_filter(function(msg)
+    return msg.pinned == true and not msg.recalled
+  end, self.messages)
+end
+
+---@param more string[] texts to pin
+---@return string? err
+function Group:_check_pin_size(more)
+  local size = 0
+  for _, msg in ipairs(self:pins()) do
+    size = size + #msg.text
+  end
+  for _, text in ipairs(more) do
+    size = size + #text
+  end
+  if size > M.MAX_PIN_BYTES then
+    return string.format("pinned messages are in every prompt, so together they can have only %d bytes; this would be %d. /unpin others, or pin a summary", M.MAX_PIN_BYTES, size)
+  end
+end
+
+---Pin or unpin messages. Nothing changes if it cannot be saved.
+---@param list huddle.GroupMessage[]
+---@param pinned boolean
+---@return boolean, string?
+function Group:set_pinned(list, pinned)
+  local todo = vim.tbl_filter(function(msg)
+    return not msg.recalled and (msg.pinned == true) ~= pinned
+  end, list)
+  if #todo == 0 then
+    return false, pinned and "this is pinned already" or "this is not pinned"
+  end
+  local err = pinned and self:_check_pin_size(vim.tbl_map(function(msg)
+    return msg.text
+  end, todo))
+  if err then
+    return false, err
+  end
+  for _, msg in ipairs(todo) do
+    local before = msg.pinned
+    msg.pinned = pinned
+    self:_record_edit(msg)
+    if self._saved[msg] ~= encode_message(msg) then
+      msg.pinned = before
+      self:_emit("state")
+      return false, "could not save this to " .. self:path()
+    end
+  end
+  self:_emit("state")
+  return true
+end
+
+---Add a note that is pinned. Names in it call nobody.
+---@param text string
+---@param kept? boolean it was pinned before the channel was cleared
+---@return boolean, string?
+function Group:pin_text(text, kept)
+  local err = self:_check_pin_size({ text })
+  if err then
+    return false, err
+  end
+  local msg = { from = "user", text = text, pinned = true, kept = kept }
+  self:_show_message(msg)
+  self:_record(msg)
+  self:_emit("prompt")
+  return true
+end
+
+---Pin the messages that were pinned before the channel was cleared.
+---@param pins huddle.GroupMessage[]
+function Group:keep_pins(pins)
+  for _, msg in ipairs(pins) do
+    local text = msg.from == "user" and msg.text or string.format("%s wrote before the chat was cleared:\n\n%s", msg.from, msg.text)
+    local ok, err = self:pin_text(text, true)
+    if not ok then
+      util.notify("not pinned any more: " .. tostring(err), vim.log.levels.WARN)
+    end
+  end
+end
+
+---@param text string
+---@return huddle.GroupMessage[]? list nil if there is something else than ids in it, or one is wrong, string? err
+function Group:_answers_named(text)
+  local list = {}
+  for word in text:gsub("，", ","):gmatch("[^%s,]+") do
+    local id = word:match("^#r(%d+)$")
+    if not id then
+      return nil
+    end
+    local msg = self:_answer(tonumber(id))
+    if not msg or msg.recalled then
+      return nil, msg and string.format("the answer #r%s was recalled", id) or "there is no answer #r" .. id
+    end
+    list[#list + 1] = msg
+  end
+  return list
+end
+
+---Run `/pin` with what follows it: ids of answers, or else the text of a new note.
+---@param text string
+---@return boolean, string?
+function Group:pin_named(text)
+  local list, err = self:_answers_named(text)
+  if err then
+    return false, err
+  elseif list then
+    return self:set_pinned(list, true)
+  end
+  return self:pin_text(vim.trim(text))
+end
+
+---Run `/unpin` with what follows it.
+---@param text string ids of answers, or "all"
+---@return boolean, string?
+function Group:unpin_named(text)
+  if #self:pins() == 0 then
+    return false, "nothing is pinned"
+  elseif vim.trim(text):lower() == "all" then
+    return self:set_pinned(self:pins(), false)
+  end
+  local list, err = self:_answers_named(text)
+  if not list then
+    return false, err or "/unpin takes ids of answers, such as #r3, or all; use it alone to choose"
+  end
+  return self:set_pinned(list, false)
+end
+
+---@param pinned boolean
+---@return { msg: huddle.GroupMessage, label: string }[] what `/unpin` offers, or else `/pin`; newest first
+function Group:pinnable(pinned)
+  return vim.tbl_filter(function(item)
+    return (item.msg.pinned == true) == pinned
+  end, self:recallable())
+end
+
 ---Run `/cancel` with the names that follow it. Nothing is cancelled if one of them is wrong.
 ---@param text string names of topics or providers, or "all"
----@param own? string topic to cancel if there are no names
 ---@return boolean, string?
-function Group:cancel_named(text, own)
+function Group:cancel_named(text)
   local open = self:cancellable()
   if #open == 0 then
     return false, "there is no task to cancel"
   end
-  local found, err = self:_pick_named("cancel", text, own, open)
+  local found, err = self:_pick_named("cancel", text, open)
   if not found then
     return false, err
   elseif found == "all" then
@@ -2736,14 +4269,13 @@ end
 ---Run `/remove` with the names that follow it: end the sessions of these topics, cancel their tasks, and take them out
 ---of the channel. Their messages stay. Nothing is removed if one of the names is wrong.
 ---@param text string names of topics or providers, or "all"
----@param own? string topic to remove if there are no names
 ---@return boolean, string?
-function Group:remove_named(text, own)
+function Group:remove_named(text)
   local roster = self:roster()
   if #roster == 0 then
     return false, "there is no agent in this channel to remove"
   end
-  local found, err = self:_pick_named("remove", text, own, roster)
+  local found, err = self:_pick_named("remove", text, roster)
   if not found then
     return false, err
   end
@@ -2773,8 +4305,217 @@ function Group:remove_named(text, own)
   for _, name in ipairs(names) do
     self:_forget_topic(name, #self.messages)
   end
+  -- Tasks that were dropped before cannot be retried any more.
+  for _, item in ipairs(self._items) do
+    local task = item.task
+    if task and task.outcome == "dropped" and task.dropped_for and self.topics[task.name] and not task.recalled then
+      local failed = vim.tbl_filter(function(dep)
+        dep = latest(dep)
+        return dep.state == "over" and dep.outcome ~= "done"
+      end, task.deps)
+      if vim.iter(failed):any(function(dep)
+        return vim.tbl_contains(names, dep.name)
+      end) then
+        task.detail = self:_dropped_detail(failed)
+      end
+    end
+  end
   self:_pump()
   self:_emit("state")
+  return true
+end
+
+---Run `/reset` with the names that follow it: these agents go on in new sessions that do not get their earlier messages.
+---Their roles and options stay, and so do their answers in the channel.
+---@param text string names of topics or providers, or "all"
+---@return boolean, string?
+function Group:reset_named(text)
+  local roster = self:roster()
+  if #roster == 0 then
+    return false, "there is no agent in this channel"
+  end
+  local found, err = self:_pick_named("reset", text, roster)
+  if not found then
+    return false, err
+  end
+  local names = vim.tbl_map(function(topic)
+    return topic.name
+  end, found == "all" and roster or found)
+  for _, name in ipairs(names) do
+    if self._running[name] then
+      return false, string.format("%s is working; wait, or stop it with /cancel %s", name, name)
+    end
+  end
+  for _, name in ipairs(names) do
+    self:_reset_session(name)
+  end
+  local msg = { from = "user", text = "/reset " .. table.concat(names, ","), fresh = names }
+  self:_show_message(msg)
+  self:_record(msg)
+  for _, name in ipairs(names) do
+    self._context_from[name] = #self.messages
+  end
+  self:_emit("state")
+  return true
+end
+
+---Find the one agent that a command is about.
+---@param verb "focus"|"context"
+---@param text string
+---@return string? name "all" if the user wrote that, string? err
+function Group:one_named(verb, text)
+  local roster = self:roster()
+  if #roster == 0 then
+    return nil, "there is no agent in this channel"
+  end
+  local found, err = self:_pick_named(verb, text, roster)
+  if not found or found == "all" then
+    return found, err
+  elseif #found > 1 then
+    return nil, "/" .. verb .. " takes one agent"
+  end
+  return found[1].name
+end
+
+---What the next prompt of an agent will have: that of its next queued task, or else of a message that is not written yet.
+---@param name string
+---@return { prompt: string, facts: string[] }
+function Group:preview_context(name)
+  local member, topic = self.members[name], self.topics[name]
+  if not member and not self._session_ids[name] then
+    self._read[name] = 0
+  end
+  local task
+  for _, other in ipairs(self._tasks) do
+    if other.name == name and other.state == "queued" then
+      task = task or other
+    end
+  end
+  local queued = task ~= nil
+  task = task or { name = name, provider = topic.provider, msg = { from = "user", to = { name }, text = "(your next message)" }, state = "queued", deps = {}, refs = {} }
+  local given, waitable = task.given, task.waitable
+  local shown, _, pinned = self:_new_messages(task)
+  if not queued then
+    -- It is not one of the messages of the channel.
+    shown[#shown + 1] = format_message(task.msg, name, "needs_reply")
+  end
+  local left_out = task.left_out
+  local prompt = self:_build_prompt(task, shown)
+  task.given, task.waitable = given, waitable
+
+  local function bytes(list)
+    return #table.concat(list, "\n\n")
+  end
+  local facts = {}
+  local function add(...)
+    facts[#facts + 1] = string.format(...)
+  end
+  add("For: %s", queued and "its next waiting task" or "the next message you send it")
+  if self._running[name] then
+    add("It is working now; what happens until it is done is not in here yet")
+  end
+  add("Session: %s", (self._read[name] or 0) == 0 and "new, so the prompt introduces the channel" or "goes on; what it has read before is not repeated below")
+  local usage = member and member.usage
+  if usage and usage.used and usage.size then
+    add("Context of the session so far: %s of %s tokens", util.format_tokens(usage.used), util.format_tokens(usage.size))
+  end
+  add("Settings: %s (%s)", M.options_label(topic.options) or "no role, model, or effort of its own", topic.provider)
+  add("Prompt: %d bytes; %d messages (%d bytes), %d pinned (%d bytes)", #prompt, #shown, bytes(shown), #pinned, bytes(pinned))
+  local refs = {}
+  for _, ref in ipairs(task.refs or {}) do
+    refs[#refs + 1] = ref.id and "#r" .. ref.id or "a message of yours"
+  end
+  if #refs > 0 then
+    add("Refers to: %s", table.concat(refs, ", "))
+  end
+  for _, dep in ipairs(task.deps) do
+    add("Waits for: %s, %s", dep.name, dep.state ~= "over" and "not finished, so its answer is not in here yet" or dep.result and "#r" .. dep.result.id or "over without an answer")
+  end
+  if #left_out > 0 then
+    add("Left out, because there is room for %d bytes of older messages: %d", M.MAX_UNREAD_BYTES, #left_out)
+    for _, msg in ipairs(left_out) do
+      add("  - %s: %s", msg.id and string.format("%s #r%d", msg.from, msg.id) or "you", one_line(msg.text, 80))
+    end
+  end
+  return { prompt = prompt, facts = facts }
+end
+
+---Give the channel another name. Its agents are told with their next task.
+---@param text string
+---@return boolean, string?
+function Group:rename(text)
+  local channel, err = M.channel_name(text)
+  if not channel or vim.trim(text) == "" then
+    return false, err or "say the new name: /rename parser"
+  elseif self.channel == M.MAIN or channel == M.MAIN then
+    return false, "main keeps its name"
+  elseif channel == self.channel then
+    return false, "this channel is called " .. channel .. " already"
+  elseif next(self._running) then
+    return false, "agents are working and know the channel by its name; wait, or stop them with /cancel all"
+  elseif self._foreign_tasks then
+    return false, "this channel is also open in another Neovim"
+  end
+  local from, to = self:path(), M.log_path(self.cwd, channel)
+  if vim.uv.fs_stat(to) then
+    return false, "there is a channel " .. channel .. " already"
+  end
+  local old = self.channel
+  if vim.uv.fs_stat(from) then
+    local ok, rename_err = vim.uv.fs_rename(from, to)
+    if not ok then
+      return false, "could not rename: " .. tostring(rename_err)
+    end
+  end
+  task_store.save(task_store.path(from), {}, 0)
+  self._saved_tasks = nil
+  self.channel, self.title = channel, vim.fn.fnamemodify(self.cwd, ":t") .. " #" .. channel
+  local msg = { from = "user", text = "/rename " .. channel, renamed = old }
+  self:_show_message(msg)
+  self:_record(msg)
+  self:_emit("state")
+  return true
+end
+
+---Copy the channel to a new one. Its agents go on there with copies of their sessions, and here as if nothing had happened.
+---Unfinished tasks stay here; an agent that is working is copied as it was before its turn.
+---@param channel string valid name that is not taken
+---@return boolean, string? err
+function Group:fork(channel)
+  if self._foreign_tasks then
+    return false, "this channel is also open in another Neovim"
+  elseif not vim.iter(self.messages):any(function(msg)
+    return not M.is_control(msg)
+  end) and next(self.topics) == nil then
+    return false, "there is nothing in this channel to fork"
+  end
+  local path = M.log_path(self.cwd, channel)
+  if vim.uv.fs_stat(path) then
+    return false, "there is a channel " .. channel .. " already"
+  end
+  local sec, usec = vim.uv.gettimeofday()
+  local now, at = sec + usec / 1e6, vim.empty_dict()
+  for name in pairs(self.topics) do
+    local task = self._running[name]
+    at[name] = task and task.turn_ns and now - (vim.uv.hrtime() - task.turn_ns) / 1e9 or now
+  end
+  local lost = vim.tbl_keys(self._stale)
+  local lines = vim.tbl_map(encode_message, self.messages)
+  lines[#lines + 1] = encode_message({
+    from = "user",
+    text = "/fork " .. channel,
+    time = sec,
+    forked = { from = self.channel, at = at, lost = #lost > 0 and lost or nil },
+  })
+  local ok, res = pcall(function()
+    vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p", tonumber("700", 8))
+    -- A channel that is only half there must not be opened.
+    return vim.fn.writefile(lines, path .. ".tmp") == 0 and vim.fn.rename(path .. ".tmp", path) == 0
+  end)
+  if not ok or not res then
+    pcall(vim.fn.delete, path .. ".tmp")
+    return false, "could not write " .. path
+  end
   return true
 end
 
@@ -2797,7 +4538,7 @@ function Group:recallable()
   local out = {}
   for i = #self.messages, 1, -1 do
     local msg = self.messages[i]
-    if not (msg.recalled or msg.added or msg.removed or msg.reset) then
+    if not msg.recalled and not M.is_control(msg) then
       local who = msg.id and string.format("%s #r%d", msg.from, msg.id) or "You"
       out[#out + 1] = { msg = msg, label = who .. " — " .. one_line(msg.text, 80) }
     end
@@ -2858,7 +4599,7 @@ function Group:recall(list)
   for _, msg in ipairs(list) do
     take(msg)
     for _, answer in ipairs(msg.uid and self.messages or {}) do
-      if answer.reply_to == msg.uid then
+      if answer.reply_to == msg.uid or vim.tbl_contains(answer.also_reply_to or {}, msg.uid) then
         take(answer)
       end
     end
@@ -2896,7 +4637,9 @@ function Group:recall(list)
       item.block.text, item.block.recalled = "", true
     elseif task and task.reply_id and gone[self:_answer(task.reply_id)] then
       task.output, task.detail = nil, "Recalled"
-    elseif task and task.msg and gone[task.msg] then
+    elseif task and task.msg and (gone[task.msg] or vim.iter(task.joined or {}):any(function(msg)
+      return gone[msg]
+    end)) then
       if task.state == "running" and task.sent then
         task.recalled = true
         cancel_running(task)
@@ -3037,7 +4780,7 @@ function Group:is_started()
 end
 
 ---@class huddle.ChannelInfo
----@field agents { name: string, provider: string, status: "running"|"permission"|"waiting"|"blocked"|"idle"|"stopped" }[] oldest first
+---@field agents { name: string, provider: string, status: "running"|"permission"|"waiting"|"blocked"|"paused"|"idle"|"stopped" }[] oldest first
 ---@field running integer
 ---@field others integer number of other open channels
 
@@ -3046,7 +4789,7 @@ function Group:channel_info()
   local queued = {}
   for _, task in ipairs(self._tasks) do
     if task.state == "queued" and not queued[task.name] then
-      queued[task.name] = #cancelled_deps(task) > 0 and "blocked" or "waiting"
+      queued[task.name] = task.paused and "paused" or #cancelled_deps(task) > 0 and "blocked" or "waiting"
     end
   end
   local agents = self:roster()

@@ -1,6 +1,7 @@
 local completion = require("huddle.completion")
 local config = require("huddle.config")
 local providers = require("huddle.providers")
+local roles = require("huddle.roles")
 
 local M = {}
 
@@ -16,6 +17,13 @@ function M.check()
   for _, name in ipairs(config.provider_names()) do
     local p = config.options.providers[name]
     providers.check_health(name, p)
+  end
+
+  for _, name in ipairs(roles.names()) do
+    local _, err = roles.get(name)
+    if err then
+      vim.health.error(err)
+    end
   end
 
   local ccfg = config.options.completion

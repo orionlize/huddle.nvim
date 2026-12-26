@@ -89,6 +89,9 @@ local function with_group(fn)
     -- Some CLIs are ready at once, so capture prompts from the moment a member exists.
     h.g._new_member = function(self, name, provider)
       local m, e = group._Group._new_member(self, name, provider)
+      if not m then
+        return nil, e
+      end
       m.driver.send_prompt = function(_, p, cb)
         h.prompts[name] = h.prompts[name] or {}
         table.insert(h.prompts[name], p)

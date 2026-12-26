@@ -434,6 +434,23 @@ run_test("agy acp lifecycle: streaming, diff, usage, permission, question, cance
   vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
 
+run_test("agy sets the effort after the model, which may bring its own", function()
+  local d = drivers.get("agy").new({
+    cmd = { "python3", "-u", root .. "/tests/mock_cli_servers.py", "agy" },
+    cwd = root,
+    provider_cfg = { cmd = { "python3", "-u", root .. "/tests/mock_cli_servers.py", "agy" }, model = "gemini-helium-medium", effort = "high" },
+  })
+  local err, info
+  d:start(nil, function(e, i) err, info = e or false, i end)
+  wait_for(function() return err ~= nil end, 5000, "agy start")
+  local options = {}
+  for _, opt in ipairs(info and info.config_options or {}) do
+    options[opt.id] = opt.currentValue
+  end
+  d:stop()
+  assert_true(err == false and options.model == "gemini-helium-medium" and options.thought_level == "high", vim.inspect({ err, options }))
+end)
+
 run_test("agy list_models parses TSV and space-separated models and preserves list across init", function()
   local agy_driver = drivers.get("agy")
   local tmp_dir = vim.fn.tempname()

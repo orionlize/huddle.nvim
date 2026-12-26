@@ -44,8 +44,9 @@ end
 
 ---@param cfg table
 ---@param resume_session_id? string
+---@param fork_args? string[] flags that make it a copy of that session
 ---@return string[]
-local function build_cmd(cfg, resume_session_id)
+local function build_cmd(cfg, resume_session_id, fork_args)
   local is_custom = type(cfg.cmd) == "table" and #cfg.cmd > 0
   local cmd = is_custom and vim.deepcopy(cfg.cmd)
     or {
@@ -88,12 +89,20 @@ local function build_cmd(cfg, resume_session_id)
     if type(resume_session_id) == "string" and resume_session_id ~= "" then
       cmd[#cmd + 1] = "--resume"
       cmd[#cmd + 1] = resume_session_id
+      vim.list_extend(cmd, fork_args or {})
     end
   end
 
   if type(cfg.args) == "table" then
     for _, arg in ipairs(cfg.args) do
       cmd[#cmd + 1] = tostring(arg)
+    end
+  end
+  -- A custom command has no flags of ours, except for what the user asked of this one agent.
+  for _, key in ipairs(is_custom and { "model", "effort", "permission_mode" } or {}) do
+    local value = (cfg.chosen_options or {})[key]
+    if value then
+      vim.list_extend(cmd, { "--" .. key:gsub("_", "-"), value })
     end
   end
   return cmd
@@ -504,6 +513,11 @@ end
 local ClaudeDriver = {}
 ClaudeDriver.__index = ClaudeDriver
 
+---@return { modelId: string, name: string }[] models to offer before a session has listed its own
+function M.known_models()
+  return DEFAULT_MODELS
+end
+
 ---@param opts table
 ---@return huddle.ClaudeDriver
 function M.new(opts)
@@ -574,13 +588,60 @@ function ClaudeDriver:_send_control(request, cb)
   end
 end
 
+---@param cfg table
+---@return boolean whether sessions can be copied; a custom command does not get our flags
+function M.can_fork(cfg)
+  return not (type(cfg.cmd) == "table" and #cfg.cmd > 0)
+end
+
+---The flags for a copy of a session as it was at a time.
+---@param session_id string
+---@param limit string time as in the transcript
+---@return string[]? args, string? err
+function ClaudeDriver:_fork_args(session_id, limit)
+  local path = self:_transcript_path(session_id)
+  local file = path and io.open(path, "r")
+  if not file then
+    return nil, "its transcript was not found"
+  end
+  local last, went_on = nil, false
+  for line in file:lines() do
+    local ok, obj = pcall(vim.json.decode, line, { luanil = { object = true, array = true } })
+    if ok and type(obj) == "table" and (obj.type == "user" or obj.type == "assistant") and not obj.isSidechain and type(obj.timestamp) == "string" then
+      if obj.timestamp >= limit then
+        went_on = true
+      elseif obj.type == "assistant" and type(obj.uuid) == "string" then
+        last = obj.uuid
+      end
+    end
+  end
+  file:close()
+  if not went_on then
+    return { "--fork-session" }
+  elseif not last then
+    return nil, "it had no answer yet"
+  end
+  return { "--fork-session", "--resume-session-at", last }
+end
+
 ---@param resume_session_id? string
 ---@param cb fun(err?: table, info?: table)
-function ClaudeDriver:start(resume_session_id, cb)
-  if resume_session_id and resume_session_id ~= "" then
+---@param fork_at? number go on in a copy of the session as it was at this time, in seconds
+function ClaudeDriver:start(resume_session_id, cb, fork_at)
+  local fork_args, limit
+  if resume_session_id and fork_at then
+    local ms = math.floor(fork_at * 1000)
+    limit = os.date("!%Y-%m-%dT%H:%M:%S", math.floor(ms / 1000)) .. string.format(".%03dZ", ms % 1000)
+    local fork_err
+    fork_args, fork_err = self:_fork_args(resume_session_id, limit)
+    if not fork_args then
+      cb({ message = "cannot copy the session: " .. fork_err }, nil)
+      return
+    end
+  elseif resume_session_id and resume_session_id ~= "" then
     self._session_id = resume_session_id
   end
-  local cmd = build_cmd(self._pcfg, resume_session_id)
+  local cmd = build_cmd(self._pcfg, resume_session_id, fork_args)
   util.log("spawn", cmd)
   -- Without the echo we could not tell which result ends the turn.
   self._can_steer = vim.tbl_contains(cmd, "--replay-user-messages")
@@ -614,7 +675,7 @@ function ClaudeDriver:start(resume_session_id, cb)
   end
 
   if resume_session_id and resume_session_id ~= "" then
-    self:_replay_transcript(resume_session_id)
+    self:_replay_transcript(resume_session_id, limit)
   end
 
   cb(nil, {
@@ -662,18 +723,24 @@ function ClaudeDriver:start(resume_session_id, cb)
 end
 
 ---@param session_id string
-function ClaudeDriver:_replay_transcript(session_id)
+---@return string?
+function ClaudeDriver:_transcript_path(session_id)
   if session_id:find("[/\\]") or session_id:find("..", 1, true) then
-    return
+    return nil
   end
-  local path = nil
   for _, dir in ipairs(candidate_project_dirs(self._opts.cwd or "")) do
     local candidate = dir .. "/" .. session_id .. ".jsonl"
     if vim.fn.filereadable(candidate) == 1 then
-      path = candidate
-      break
+      return candidate
     end
   end
+  return nil
+end
+
+---@param session_id string
+---@param limit? string leave out what is not older than this time
+function ClaudeDriver:_replay_transcript(session_id, limit)
+  local path = self:_transcript_path(session_id)
   if not path then
     return
   end
@@ -684,7 +751,8 @@ function ClaudeDriver:_replay_transcript(session_id)
   for line in f:lines() do
     if line ~= "" then
       local ok, obj = pcall(vim.json.decode, line, { luanil = { object = true, array = true } })
-      if ok and type(obj) == "table" and type(obj.message) == "table" then
+      local is_late = ok and limit and type(obj) == "table" and type(obj.timestamp) == "string" and obj.timestamp >= limit
+      if ok and not is_late and type(obj) == "table" and type(obj.message) == "table" then
         if obj.type == "user" then
           local c = obj.message.content
           -- Meta entries are context for the model, not something the user said.
@@ -1350,6 +1418,12 @@ end
 ---@return boolean
 function ClaudeDriver:can_steer()
   return self._can_steer and self._active_turn_cb ~= nil and self:is_running()
+end
+
+---Whether a message of a channel can go into the running turn. Otherwise it waits for a turn of its own.
+---@return boolean
+function ClaudeDriver:joins_channel_turn()
+  return self:can_steer()
 end
 
 ---@param text string

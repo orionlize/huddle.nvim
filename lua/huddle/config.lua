@@ -9,6 +9,7 @@ local M = {}
 ---@field auth_hint? string
 ---@field model? string
 ---@field effort? string
+---@field chosen_options? huddle.AgentOptions set for an agent of a channel whose `/add` has `model:`, `effort:`, or `role:`
 ---@field mode? string
 ---@field initial_mode? string
 ---@field permission_mode? string
@@ -18,6 +19,14 @@ local M = {}
 ---@field settings_path? string
 ---@field agent? string
 ---@field add_dirs? string[]
+
+---What an agent that is added with `role:` does in a channel.
+---@class huddle.RoleConfig
+---@field instructions? string part of every prompt of the agent
+---@field permission? "read-only"|"edit" what it may do without asking; the provider's settings apply without it
+---@field model? string only for roles that are used with one provider; see `providers`
+---@field effort? string
+---@field providers? table<string, huddle.ProviderConfig> settings by provider or adapter, which come before the fields above
 
 ---@class huddle.KeymapsConfig
 ---@field send string|false
@@ -37,6 +46,13 @@ local M = {}
 ---@field quote string|false
 ---@field changed_files string|false
 ---@field tool_output string|false
+---@field edit_message string|false
+---@field send_now string|false
+---@field recall string|false
+---@field retry string|false
+---@field tasks string|false
+---@field reply_thread string|false
+---@field focus_topic string|false
 ---@field mention_topic string|false
 ---@field refer_answer string|false
 ---@field next_prompt string|false
@@ -58,6 +74,7 @@ local M = {}
 ---@field default_provider string
 ---@field review_provider string|false provider for the `review` key; false asks each time
 ---@field providers table<string, huddle.ProviderConfig>
+---@field roles table<string, huddle.RoleConfig|false> by name; false takes out a default one
 ---@field request_timeout_ms integer
 ---@field render_throttle_ms integer
 ---@field max_tool_output_lines integer
@@ -86,6 +103,18 @@ M.defaults = {
     },
     codex = {
       adapter = "codex",
+    },
+  },
+  roles = {
+    reviewer = {
+      permission = "read-only",
+      instructions = "Review the work of the others against the code itself, not only their reports. List concrete problems first, most severe first, each with file:line and why it is wrong. Say what you could not verify. If you find no real problem, say so plainly.",
+    },
+    developer = {
+      instructions = "Implement what the user asks for, in the style of the code that is there. Run the tests that cover your change. End with what you changed, why, and what is still open.",
+    },
+    tester = {
+      instructions = "Test the work of the others: run the existing tests, and add tests for behavior that has none. Change only test code. If you find a bug, report how to reproduce it instead of fixing it.",
     },
   },
   request_timeout_ms = 60000,
@@ -133,7 +162,12 @@ M.defaults = {
     changed_files = "<localleader>f",
     tool_output = "<localleader>o",
     edit_message = "<localleader>e",
+    send_now = "<localleader>i",
     recall = "<localleader>u",
+    retry = "<localleader>r",
+    tasks = "<localleader>t",
+    reply_thread = "<localleader>a",
+    focus_topic = "<localleader>z",
     mention_topic = "@",
     refer_answer = "#",
     next_prompt = "]]",
