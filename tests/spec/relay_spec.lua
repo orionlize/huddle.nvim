@@ -154,6 +154,8 @@ run_test("messages sent mid-turn reach the agent and the turn ends once", functi
   for _, case in ipairs({
     { "mock_claude_steer", "HOLD_MERGE" },
     { "mock_claude_steer", "HOLD_SEPARATE" },
+    { "mock_codex", "HOLD_MERGE" },
+    { "mock_codex", "HOLD_SEPARATE" },
     { "mock_agy", "TRIGGER_HOLD" },
   }) do
     local v, ends = hold(case[1], case[2])
@@ -176,6 +178,7 @@ run_test("messages sent mid-turn reach the agent and the turn ends once", functi
   for _, case in ipairs({
     { "mock_claude_steer", "HOLD_QUEUE", "extra" },
     { "mock_claude_steer", "HOLD_BETWEEN", "extra" },
+    { "mock_codex", "HOLD_QUEUE", "extra" },
     { "mock_agy", "TRIGGER_HOLD", "STEER_CANCEL" },
   }) do
     local v, ends = hold(case[1], case[2])

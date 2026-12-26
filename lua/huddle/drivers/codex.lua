@@ -3,6 +3,8 @@ local util = require("huddle.util")
 
 local M = {}
 
+local CLIENT_INFO = { name = "huddle", title = "huddle.nvim", version = "0.2.0" }
+
 local MODE_PRESETS = {
   ["read-only"] = {
     sandbox = "read-only",
@@ -139,6 +141,56 @@ local function file_changes_to_locations(changes, cwd)
   return #locs > 0 and locs or nil
 end
 
+---@param models? table[] as in the answer to `model/list`
+---@return huddle.ModelChoice[]
+local function to_model_choices(models)
+  local out = {}
+  for _, m in ipairs(models or {}) do
+    if type(m) == "table" and m.hidden ~= true and (m.model or m.id) then
+      local efforts = {}
+      for _, e in ipairs(type(m.supportedReasoningEfforts) == "table" and m.supportedReasoningEfforts or {}) do
+        efforts[#efforts + 1] = type(e) == "table" and e.reasoningEffort or e
+      end
+      out[#out + 1] = {
+        value = tostring(m.model or m.id),
+        name = tostring(m.displayName or m.model or m.id),
+        efforts = efforts,
+        is_default = m.isDefault == true,
+      }
+    end
+  end
+  return out
+end
+
+---Ask a CLI that is started only for this, without a thread.
+---@param resolved huddle.ResolvedProvider
+---@param cwd string
+---@param cb fun(err?: table, choices?: huddle.ModelChoice[])
+function M.list_model_choices(resolved, cwd, cb)
+  local rpc = jsonrpc_mod.new({ cmd = resolved.cmd, cwd = resolved.cwd or cwd, env = resolved.env, request_timeout_ms = 15000 })
+  local finished = false
+  local function finish(err, choices)
+    if not finished then
+      finished = true
+      rpc:stop()
+      cb(err, choices)
+    end
+  end
+  local ok, err = rpc:start()
+  if not ok then
+    return finish({ message = "Failed to start codex CLI: " .. tostring(err) })
+  end
+  rpc:request("initialize", { clientInfo = CLIENT_INFO }, function(init_err)
+    if init_err then
+      return finish(init_err)
+    end
+    rpc:notify("initialized", vim.empty_dict())
+    rpc:request("model/list", { includeHidden = false }, function(list_err, res)
+      finish(list_err, not list_err and to_model_choices(type(res) == "table" and res.data or nil) or nil)
+    end)
+  end)
+end
+
 ---@param models? table[]
 ---@param current_model? string
 ---@return table[]
@@ -230,6 +282,9 @@ function M.new(opts)
     _thread_id = nil,
     _active_turn_id = nil,
     _active_turn_cb = nil,
+    _between_turns = false,
+    _cancelling = false,
+    _steers = {},
     _mode = MODE_PRESETS[initial_mode] and initial_mode or "workspace-write",
     _sandbox = pcfg.sandbox or preset.sandbox,
     _sandbox_policy = preset.sandbox_policy,
@@ -302,9 +357,20 @@ function CodexDriver:_build_config_payload()
   }
 end
 
+---@return boolean whether sessions can be copied
+function M.can_fork()
+  return true
+end
+
+---@return huddle.ModelChoice[] as listed by the running session
+function CodexDriver:model_choices()
+  return to_model_choices(self._raw_models)
+end
+
 ---@param resume_session_id? string
 ---@param cb fun(err?: table, info?: table)
-function CodexDriver:start(resume_session_id, cb)
+---@param fork_at? number go on in a copy of the session as it was at this time, in seconds
+function CodexDriver:start(resume_session_id, cb, fork_at)
   local cmd = build_cmd(self._pcfg)
   util.log("spawn", cmd)
 
@@ -344,11 +410,7 @@ function CodexDriver:start(resume_session_id, cb)
   end
 
   self._rpc:request("initialize", {
-    clientInfo = {
-      name = "huddle",
-      title = "huddle.nvim",
-      version = "0.2.0",
-    },
+    clientInfo = CLIENT_INFO,
     capabilities = {
       experimentalApi = true,
     },
@@ -359,7 +421,8 @@ function CodexDriver:start(resume_session_id, cb)
     end
     self._rpc:notify("initialized", vim.empty_dict())
 
-    local open_thread = function()
+    ---@param last_turn_id? string copy the thread up to this turn instead of resuming it
+    local open_thread = function(last_turn_id)
       local params = {
         cwd = self._opts.cwd,
         model = self._model,
@@ -368,8 +431,8 @@ function CodexDriver:start(resume_session_id, cb)
       }
       local method = "thread/start"
       if type(resume_session_id) == "string" and resume_session_id ~= "" then
-        method = "thread/resume"
-        params.threadId = resume_session_id
+        method = last_turn_id and "thread/fork" or "thread/resume"
+        params.threadId, params.lastTurnId = resume_session_id, last_turn_id
       end
       self._rpc:request(method, params, function(thread_err, res)
         if thread_err then
@@ -386,11 +449,14 @@ function CodexDriver:start(resume_session_id, cb)
           if res.model then
             self._model = res.model
           end
-          if res.reasoningEffort then
+          -- The thread reports the default of the CLI, but turns are started with the configured effort.
+          -- A resumed thread keeps its own, unless the user chose one for this agent.
+          local configured = method == "thread/start" and self._pcfg.effort or (self._pcfg.chosen_options or {}).effort
+          if res.reasoningEffort and not (type(configured) == "string" and configured ~= "") then
             self._effort = res.reasoningEffort
           end
         end
-        if method == "thread/resume" and type(thread) == "table" and type(thread.turns) == "table" then
+        if method ~= "thread/start" and type(thread) == "table" and type(thread.turns) == "table" then
           self:_replay_turns(thread.turns)
         end
         local cfg = self:_build_config_payload()
@@ -409,7 +475,24 @@ function CodexDriver:start(resume_session_id, cb)
       if not merr and type(mres) == "table" and type(mres.data) == "table" then
         self._raw_models = mres.data
       end
-      open_thread()
+      if not fork_at then
+        open_thread()
+        return
+      end
+      self._rpc:request("thread/read", { threadId = resume_session_id, includeTurns = true }, function(read_err, res)
+        local thread, last = type(res) == "table" and res.thread or nil, nil
+        for _, turn in ipairs(type(thread) == "table" and type(thread.turns) == "table" and thread.turns or {}) do
+          -- The times of turns are whole seconds.
+          if type(turn.startedAt) == "number" and turn.startedAt < math.floor(fork_at) then
+            last = turn.id
+          end
+        end
+        if read_err or not last then
+          cb(read_err or { message = "cannot copy the session: it had no turn yet" }, nil)
+          return
+        end
+        open_thread(last)
+      end)
     end)
   end)
 end
@@ -626,11 +709,15 @@ function CodexDriver:_on_notification(method, params)
       if type(turn.error) == "table" and turn.error.message then
         msg = tostring(turn.error.message)
       end
+      self._steers = {}
       cb({ message = msg or "Turn failed" }, nil)
     elseif turn.status == "interrupted" then
+      self._steers = {}
       cb(nil, { stop_reason = "cancelled" })
     else
-      cb(nil, { stop_reason = "end_turn" })
+      self._active_turn_cb = cb
+      self._between_turns = true
+      self:_end_turn()
     end
   end
 end
@@ -646,6 +733,8 @@ function CodexDriver:_handle_item(item, completed, replayed)
       if text ~= "" then
         self:_emit({ type = "user", text = text, replayed = true })
       end
+    elseif item.clientId then
+      self:_steer_applied(item.clientId)
     end
   elseif itype == "agentMessage" then
     if completed and not self._streamed_items[item.id] and type(item.text) == "string" and item.text ~= "" then
@@ -938,13 +1027,25 @@ function CodexDriver:send_prompt(text, cb)
     return
   end
   self._active_turn_cb = cb
+  self._steers = {}
+  self._cancelling = false
+  self:_start_turn(self:_build_input(text))
+end
+
+---@param text string
+---@return table[]
+function CodexDriver:_build_input(text)
+  local input = { { type = "text", text = text } }
+  return vim.list_extend(input, extract_skill_inputs(text, self._skills))
+end
+
+---@param input table[]
+function CodexDriver:_start_turn(input)
+  local cb = self._active_turn_cb
+  self._active_turn_id = nil
+  self._between_turns = false
   self._streamed_items = {}
   self._last_error_msg = nil
-
-  local input = { { type = "text", text = text } }
-  for _, skill_input in ipairs(extract_skill_inputs(text, self._skills)) do
-    input[#input + 1] = skill_input
-  end
 
   local params = {
     threadId = self._thread_id,
@@ -955,22 +1056,128 @@ function CodexDriver:send_prompt(text, cb)
     approvalPolicy = self._approval_policy,
   }
   self._rpc:request("turn/start", params, function(err, res)
+    if self._active_turn_cb ~= cb then
+      return
+    end
     if err then
-      if self._active_turn_cb == cb then
-        self._active_turn_cb = nil
-        self._active_turn_id = nil
-      end
+      self._active_turn_cb = nil
+      self._active_turn_id = nil
+      self._steers = {}
       cb(err, nil)
       return
     end
     if type(res) == "table" and type(res.turn) == "table" and res.turn.id then
       self._active_turn_id = res.turn.id
+      if self._cancelling then
+        self:cancel()
+        return
+      end
+      for _, steer in ipairs(vim.list_slice(self._steers)) do
+        if steer.state == "held" then
+          self:_send_steer(steer)
+        end
+      end
     end
   end, 0)
 end
 
+---@return boolean
+function CodexDriver:can_steer()
+  return self._active_turn_cb ~= nil and self._thread_id ~= nil and self:is_running()
+end
+
+---@return boolean
+function CodexDriver:joins_channel_turn()
+  return self:can_steer()
+end
+
+---@param text string
+---@param id string
+---@return boolean, string?
+function CodexDriver:steer(text, id)
+  local steer = { id = id, text = text, state = "held" }
+  self._steers[#self._steers + 1] = steer
+  -- The CLI wants the id of the turn, which is known once it has confirmed the start.
+  if self._active_turn_id then
+    self:_send_steer(steer)
+  end
+  return true
+end
+
+---@param steer { id: string, text: string, state: "held"|"sent"|"accepted"|"refused" }
+function CodexDriver:_send_steer(steer)
+  local cb = self._active_turn_cb
+  steer.state = "sent"
+  self._rpc:request("turn/steer", {
+    threadId = self._thread_id,
+    expectedTurnId = self._active_turn_id,
+    clientUserMessageId = steer.id,
+    input = self:_build_input(steer.text),
+  }, function(err)
+    if self._active_turn_cb ~= cb then
+      return
+    end
+    steer.state = err and "refused" or "accepted"
+    if self._between_turns then
+      self:_end_turn()
+    end
+  end, 0)
+end
+
+---The CLI reports a message as an item when it hands it to the model.
+---@param id string
+function CodexDriver:_steer_applied(id)
+  for i, steer in ipairs(self._steers) do
+    if steer.id == id then
+      table.remove(self._steers, i)
+      self:_emit({ type = "steer_applied", id = id })
+      return
+    end
+  end
+end
+
+---A turn takes no messages when it is about to end, or while it compacts the context. Those it has refused get a turn
+---of their own, which is still the same turn for the user.
+function CodexDriver:_end_turn()
+  local refused = {}
+  for _, steer in ipairs(self._steers) do
+    if steer.state == "sent" then
+      return
+    elseif steer.state ~= "accepted" then
+      refused[#refused + 1] = steer
+    end
+  end
+  self._steers = {}
+  if #refused > 0 and not self._cancelling then
+    local input = {}
+    for _, steer in ipairs(refused) do
+      vim.list_extend(input, self:_build_input(steer.text))
+      self:_emit({ type = "steer_applied", id = steer.id })
+    end
+    self:_start_turn(input)
+    return
+  end
+  local cb = self._active_turn_cb
+  self._active_turn_cb = nil
+  self._between_turns = false
+  cb(nil, { stop_reason = self._cancelling and "cancelled" or "end_turn" })
+end
+
 function CodexDriver:cancel()
-  if not self._rpc or not self._thread_id or not self._active_turn_id then
+  if not self._rpc or not self._thread_id or not self._active_turn_cb then
+    return
+  end
+  self._cancelling = true
+  if self._between_turns then
+    -- Nothing is running, so the CLI will not report an end.
+    local cb = self._active_turn_cb
+    self._active_turn_cb = nil
+    self._between_turns = false
+    self._steers = {}
+    cb(nil, { stop_reason = "cancelled" })
+    return
+  elseif not self._active_turn_id then
+    -- Interrupted as soon as the CLI has confirmed the start.
     return
   end
   self._rpc:request("turn/interrupt", {
@@ -983,6 +1190,8 @@ function CodexDriver:stop()
   local cb = self._active_turn_cb
   self._active_turn_cb = nil
   self._active_turn_id = nil
+  self._steers = {}
+  self._between_turns = false
   if self._rpc then
     local rpc = self._rpc
     self._rpc = nil
@@ -1063,11 +1272,7 @@ function M.list_sessions(resolved, cwd, cb)
     return
   end
   rpc:request("initialize", {
-    clientInfo = {
-      name = "huddle",
-      title = "huddle.nvim",
-      version = "0.2.0",
-    },
+    clientInfo = CLIENT_INFO,
     capabilities = { experimentalApi = true },
   }, function(init_err)
     if init_err then

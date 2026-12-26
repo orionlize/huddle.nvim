@@ -48,6 +48,7 @@ local M = {}
 ---@field group? huddle.Group the channel this session works for
 ---@field group_name? string name of this session in the group, such as "claude#02"
 ---@field resume_id? string CLI session that a session of a group continues
+---@field fork_at? number the session of a group is a copy of `resume_id` as it was at this time, in seconds
 ---@field options_changed? boolean the user has set an option; it is lost when the CLI is restarted
 ---@field log_url? string name of the buffer that shows this session, if it works for a group
 ---@field provider_name string
@@ -352,7 +353,8 @@ function Session:_fail_start(msg)
 end
 
 ---@param load_session_id? string
-function Session:start(load_session_id)
+---@param fork_at? number go on in a copy of that session as it was at this time, in seconds
+function Session:start(load_session_id, fork_at)
   if not self.driver then
     return
   end
@@ -401,7 +403,7 @@ function Session:start(load_session_id)
     self._started = true
     self:_set_state("idle")
     self:_emit("ready")
-  end)
+  end, fork_at)
 end
 
 ---@param text string
@@ -483,8 +485,10 @@ end
 
 ---Send a message to the turn that is already running. The agent sees it at its next step.
 ---@param text string
+---@param opts? { shown?: string } shown: text for the transcript, if not the message itself
 ---@return boolean, string?
-function Session:steer(text)
+---@return huddle.Block? block of the message; its `steer` tells whether the agent got it
+function Session:steer(text, opts)
   local trimmed = vim.trim(text or "")
   if trimmed == "" then
     return false, "prompt is empty"
@@ -506,12 +510,12 @@ function Session:steer(text)
   local blk = {
     id = self:_next_block_id(),
     kind = "user",
-    text = trimmed,
+    text = opts and opts.shown or trimmed,
     replayed = false,
     steer = "waiting",
   }
   if #self.pending_permissions > 0 and type(driver.steer_needs_answers) == "function" and driver:steer_needs_answers() then
-    self._held_steers[#self._held_steers + 1] = blk
+    self._held_steers[#self._held_steers + 1] = { id = blk.id, text = trimmed }
   else
     local ok, err = driver:steer(trimmed, blk.id)
     if not ok then
@@ -521,7 +525,7 @@ function Session:steer(text)
   self.input_history[#self.input_history + 1] = trimmed
   self.blocks[#self.blocks + 1] = blk
   self:_emit("prompt")
-  return true
+  return true, nil, blk
 end
 
 function Session:cancel()

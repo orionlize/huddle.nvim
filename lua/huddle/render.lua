@@ -59,6 +59,10 @@ local hl_autocmd_registered = false
 ---@class huddle.TranscriptOpts
 ---@field width? integer width of the text in the window
 ---@field channel? huddle.Group the channel that a log belongs to
+---@field blocks? huddle.Block[] the blocks to show instead of all
+---@field focus? string the only agent that is shown
+---@field folds? table<integer, boolean> threads that are folded, by id of their answer
+---@field unread? { id: string, count: integer } first task that was over while the channel was not visible
 
 ---@class huddle.TranscriptExtra
 ---@field titles huddle.Title[]
@@ -544,7 +548,7 @@ local function join_meta(parts, room)
   end
 end
 
-local TOKEN_GROUPS = { ref = "HuddleRef", dep = "HuddleDep", command = "HuddleCmd" }
+local TOKEN_GROUPS = { ref = "HuddleRef", dep = "HuddleDep", command = "HuddleCmd", option = "HuddleDep" }
 
 ---Highlight mentions, references to answers, `after:`, and commands in the text of a message.
 ---@param hls huddle.Highlight[]
@@ -552,7 +556,8 @@ local TOKEN_GROUPS = { ref = "HuddleRef", dep = "HuddleDep", command = "HuddleCm
 ---@param first_row integer
 ---@param channel huddle.Group
 ---@param agent_groups table<string, string>
-function M.add_token_hls(hls, lines, first_row, channel, agent_groups)
+---@param no_commands? boolean the text is for one agent, so the commands of the channel mean nothing in it
+function M.add_token_hls(hls, lines, first_row, channel, agent_groups, no_commands)
   local names = vim.tbl_keys(channel.topics or {})
   table.sort(names)
   for _, token in ipairs(require("huddle.group").tokens(lines, names)) do
@@ -562,11 +567,15 @@ function M.add_token_hls(hls, lines, first_row, channel, agent_groups)
     elseif token.kind == "mention" then
       group = agent_groups[token.name] and (agent_groups[token.name] .. "Mention") or "HuddleMention"
     end
-    hls[#hls + 1] = { row = first_row + token.line - 1, col_start = token.col_start, col_end = token.col_end, hl_group = group, priority = 205 }
+    if not (no_commands and (token.kind == "command" or token.kind == "option")) then
+      hls[#hls + 1] = { row = first_row + token.line - 1, col_start = token.col_start, col_end = token.col_end, hl_group = group, priority = 205 }
+    end
   end
 end
 
-local STATUS_ICONS = {
+M.STATUS_ICONS = {
+  paused = { "‖ ", "HuddlePermission" },
+  permission = { "▲ ", "HuddlePermission" },
   queued = { "◷ ", "HuddlePermission" },
   blocked = { "⊘ ", "HuddleError" },
   failed = { "✖ ", "HuddleError" },
@@ -597,14 +606,16 @@ local function channel_card(session)
   -- No brackets: Markdown hides them, and the frame would not fit.
   local provider = config.provider_names()[1] or "claude"
   local card = {
-    string.format("/add %s add an agent · /add %s:name · /add all · @name call it · #r1 refer", provider, provider),
-    "after:name wait for it · /bots · /channel · /handoff · without a mention: a note",
+    string.format("/add %s add an agent · /add %s:name model:x effort:y · @name call it · #r1 refer", provider, provider),
+    "after:name wait for it · /help all commands · /tasks · /search · /channel · /handoff · no mention: a note",
     "On a title: " .. keys({
       { km.send, "log" },
       { km.mention_topic, "reply" },
       { km.refer_answer, "refer" },
       { km.edit_message, "edit" },
+      { km.send_now, "send now" },
       { km.recall, "recall" },
+      { km.retry, "retry" },
     }),
   }
   return card, "#" .. (session.channel or "channel")
@@ -615,6 +626,7 @@ end
 ---@return string[], huddle.Highlight[], huddle.BlockRange[], huddle.AnimTarget[], huddle.Decoration[], huddle.TranscriptExtra
 function M.build_transcript(session, opts)
   local width = opts and opts.width or 80
+  local blocks = opts and opts.blocks or session.blocks
   local channel = session.is_group and session or opts and opts.channel or nil
   local lines = {}
   local hls = {}
@@ -628,20 +640,20 @@ function M.build_transcript(session, opts)
   local session_active = (session.state == "thinking" or session.state == "streaming")
 
   local last_user_idx = 0
-  for i = #session.blocks, 1, -1 do
-    if session.blocks[i].kind == "user" and not session.blocks[i].steer then
+  for i = #blocks, 1, -1 do
+    if blocks[i].kind == "user" and not blocks[i].steer then
       last_user_idx = i
       break
     end
   end
-  local tail_idx = #session.blocks
-  while tail_idx > 0 and session.blocks[tail_idx].steer == "waiting" do
+  local tail_idx = #blocks
+  while tail_idx > 0 and blocks[tail_idx].steer == "waiting" do
     tail_idx = tail_idx - 1
   end
   local has_running_tool = false
   if session_active then
-    for i = last_user_idx + 1, #session.blocks do
-      local blk = session.blocks[i]
+    for i = last_user_idx + 1, #blocks do
+      local blk = blocks[i]
       if blk.kind == "tool_call" and is_running_status(blk.status) then
         has_running_tool = true
         break
@@ -675,6 +687,9 @@ function M.build_transcript(session, opts)
   end
   -- A channel has its hints above the prompt.
   local hint_line = session.is_group and "" or table.concat(hints, " · ")
+  if opts and opts.focus then
+    hint_line = string.format("Only %s, your notes, and warnings · /focus shows all (%d hidden)", opts.focus, #session.blocks - #blocks)
+  end
   if hint_line ~= "" then
     local row = #lines
     push_line(lines, hint_line)
@@ -713,7 +728,11 @@ function M.build_transcript(session, opts)
       decor[#decor + 1] = { row = #lines - 1, col = 0, virt_lines = { { { "╰" .. ("─"):rep(inner + 2) .. "╯", "HuddleSeparator" } } } }
     end
     lines[#lines + 1] = ""
-  elseif #session.blocks == 0 then
+  elseif #blocks == 0 and session.is_group then
+    hls[#hls + 1] = { row = #lines, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
+    lines[#lines + 1] = "Nothing here for " .. tostring(opts and opts.focus)
+    lines[#lines + 1] = ""
+  elseif #blocks == 0 then
     local row = #lines
     local msg = session.state == "starting" and "Starting CLI session..." or "Session ready. Write a message below."
     lines[#lines + 1] = msg
@@ -768,7 +787,7 @@ function M.build_transcript(session, opts)
   end
 
   local prev_owner = nil
-  for blk_idx, blk in ipairs(session.blocks) do
+  for blk_idx, blk in ipairs(blocks) do
     local first_row = #lines
     local title_row = nil
     -- In a group, every task of an agent starts with the agent's name.
@@ -789,7 +808,23 @@ function M.build_transcript(session, opts)
       if #header > #assistant_header then
         replace_text(title_row, #assistant_header, #header, {})
       end
+      if opts and opts.unread and opts.unread.id == turn.id and title_row > 0 then
+        -- On the empty line above the title, so that no line is added when it comes and goes.
+        local label = string.format("── %d new ", opts.unread.count)
+        decor[#decor + 1] = {
+          row = title_row - 1,
+          col = 0,
+          virt_text = { { label .. ("─"):rep(math.max(0, width - vim.fn.strdisplaywidth(label) - 1)), "HuddleUnread" } },
+          virt_text_pos = "overlay",
+        }
+      end
       local parts = {}
+      if blk.replies then
+        local folded = opts and opts.folds and opts.folds[turn.reply_id]
+        parts[#parts + 1] = { string.format("%s %d in thread", folded and "▸" or "▾", blk.replies), "HuddleRef" }
+      elseif blk.thread then
+        parts[#parts + 1] = { "↳ #r" .. blk.thread, "HuddleRef" }
+      end
       if turn.reply_id then
         parts[#parts + 1] = { "#r" .. turn.reply_id }
       end
@@ -800,6 +835,9 @@ function M.build_transcript(session, opts)
       end
       if blk.hidden and blk.files then
         parts[#parts + 1] = { string.format("%d file%s", #blk.files, #blk.files == 1 and "" or "s"), drop = 1 }
+      end
+      if blk.pinned then
+        parts[#parts + 1] = { "pinned", "HuddlePermission" }
       end
       if turn.ended_at then
         parts[#parts + 1] = { clock(turn.ended_at), drop = 3 }
@@ -859,6 +897,12 @@ function M.build_transcript(session, opts)
         else
           parts[#parts + 1] = { "note", drop = 1 }
         end
+      end
+      if blk.thread then
+        parts[#parts + 1] = { "↳ #r" .. blk.thread, "HuddleRef" }
+      end
+      if blk.pinned and not blk.recalled then
+        parts[#parts + 1] = { "pinned", "HuddlePermission" }
       end
       if blk.time then
         parts[#parts + 1] = { clock(blk.time), drop = 2 }
@@ -1234,8 +1278,8 @@ function M.build_transcript(session, opts)
       if blk.text and not blk.active then
         texts[#texts + 1] = { row = start_row, lines = { blk.text } }
       end
-      if STATUS_ICONS[blk.status] then
-        decor[#decor + 1] = { row = start_row, col = 0, virt_text = { STATUS_ICONS[blk.status] }, virt_text_pos = "inline", priority = 150 }
+      if M.STATUS_ICONS[blk.status] then
+        decor[#decor + 1] = { row = start_row, col = 0, virt_text = { M.STATUS_ICONS[blk.status] }, virt_text_pos = "inline", priority = 150 }
       end
       local hl = blk.level == "error" and "HuddleError" or (blk.active and "HuddleThinking" or "HuddleMuted")
       hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #blk.text, hl_group = hl }
@@ -1359,7 +1403,7 @@ function M.build_transcript(session, opts)
     }
   end
 
-  if #session.blocks > 0 then
+  if #blocks > 0 then
     lines[#lines + 1] = ""
   end
 
@@ -1390,6 +1434,7 @@ local AGENT_DOTS = {
   permission = { "▲", "HuddlePermission" },
   waiting = { "◷", "HuddlePermission" },
   blocked = { "⊘", "HuddleError" },
+  paused = { "‖", "HuddlePermission" },
   idle = { "●" },
   stopped = { "○", "HuddleMuted" },
 }
@@ -1398,8 +1443,9 @@ local MAX_WINBAR_AGENTS = 4
 ---@param group huddle.Group
 ---@param frame? integer
 ---@param agent_groups table<string, string>
+---@param focus? string the only agent that is shown
 ---@return string
-local function channel_winbar(group, frame, agent_groups)
+local function channel_winbar(group, frame, agent_groups, focus)
   local info = group:channel_info()
   -- Agents that are doing something are never left out for idle ones.
   local shown, left = {}, MAX_WINBAR_AGENTS
@@ -1412,6 +1458,9 @@ local function channel_winbar(group, frame, agent_groups)
     end
   end
   local out = { winbar_item(" # " .. group.channel .. " ", "HuddleUserAvatar"), winbar_item(" ", "HuddleMeta") }
+  if focus then
+    out[#out + 1] = winbar_item(" only " .. focus .. " ", "HuddlePermission")
+  end
   for i, agent in ipairs(info.agents) do
     if shown[i] then
       local color = agent_groups[agent.name] or "HuddleMeta"
@@ -1437,10 +1486,11 @@ end
 ---@param session huddle.Session|huddle.Group
 ---@param frame? integer of the animation
 ---@param agent_groups? table<string, string>
+---@param focus? string
 ---@return string
-function M.build_winbar(session, frame, agent_groups)
+function M.build_winbar(session, frame, agent_groups, focus)
   if session.is_group then
-    return channel_winbar(session, frame, agent_groups or {})
+    return channel_winbar(session, frame, agent_groups or {}, focus)
   end
   local title = winbar_item(avatar(session.provider_name), "HuddleAgent1Avatar")
     .. winbar_item(" " .. (session.group_name or session.provider_name) .. "  ", "HuddleAgent1")
@@ -1722,7 +1772,7 @@ local function set_speaker_highlights()
     vim.api.nvim_set_hl(0, name .. "Line", { bg = fg and blend_rgb(bg, fg, tint) or nil, default = true })
   end
 
-  for name, source in pairs({ HuddleRef = "Directory", HuddleDep = "DiagnosticWarn", HuddleCmd = "Keyword" }) do
+  for name, source in pairs({ HuddleRef = "Directory", HuddleUnread = "DiagnosticInfo", HuddleDep = "DiagnosticWarn", HuddleCmd = "Keyword" }) do
     local fg = resolve_hl_fg(source)
     chip(name, fg and readable_rgb(fg, bg, text_fg), 0.12, false)
   end

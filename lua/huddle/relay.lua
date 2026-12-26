@@ -1,17 +1,11 @@
 local config = require("huddle.config")
 local group_mod = require("huddle.group")
 local providers = require("huddle.providers")
+local roles = require("huddle.roles")
 local util = require("huddle.util")
 local view_mod = require("huddle.view")
 
 local M = {}
-
--- Provider settings that keep a reviewer from editing files without the user's approval.
-local REVIEW_OVERRIDES = {
-  agy = { mode = "default", dangerously_skip_permissions = false },
-  claude = { permission_mode = "manual" },
-  codex = { initial_mode = "read-only", sandbox = "read-only", approval_policy = "on-request" },
-}
 
 local HANDOFF_PROMPT = [[
 We are handing this work off to a new session that cannot see this conversation. Its goal:
@@ -151,13 +145,11 @@ local function start_handoff(source, provider, goal)
 end
 
 ---Have an agent of a channel draft the first message of another channel, and open that one.
----A topic that the goal mentions (`@a#01`) writes the draft, or else the one of the log or title the cursor is in, or
----else the one that answered last. The draft adds the providers that it mentions (`@b`), or else the one of the writer.
----@param source huddle.View a channel, or the log of one of its agents
+---A topic that the goal mentions (`@a#01`) writes the draft, or else the one of the title the cursor is in, or else the one that answered last. The draft adds the providers that it mentions (`@b`), or else the one of the writer.
+---@param home huddle.View a channel
 ---@param args string "<channel> <goal>"
 ---@return boolean, string? err
-function M.channel_handoff(source, args)
-  local home = source._log_of or source
+function M.channel_handoff(home, args)
   local group = home.session
   local name, goal = vim.trim(args):match("^(%S+)%s+(.+)$")
   if not name or vim.trim((goal:gsub("@%S+", ""))) == "" then
@@ -176,17 +168,15 @@ function M.channel_handoff(source, args)
     if group.topics[mention] then
       writer = writer or mention
     elseif vim.tbl_contains(config.provider_names(), mention) then
-      if not broadcast[mention] then
+      -- `@all` stands for the providers that can be started.
+      if not broadcast[mention] or providers.resolve(mention, config.options.providers[mention]) then
         readers[#readers + 1] = mention
       end
     else
       return false, "there is no topic " .. mention
     end
   end
-  if next(broadcast) then
-    readers[#readers + 1] = "all"
-  end
-  writer = writer or source.session.group_name or source:topic_at_cursor()
+  writer = writer or home:topic_at_cursor()
   if not writer then
     for _, answer in ipairs(group:answers(math.huge)) do
       writer = writer or (group.topics[answer.from] and answer.from)
@@ -266,15 +256,53 @@ local function handoff_from_channel(source)
   end)
 end
 
----Have the agent of a chat draft the first prompt of a new chat, and open that one.
+---@param source huddle.View the log of an agent
+---@param provider string
+---@param goal string
+local function start_log_handoff(source, provider, goal)
+  local home, writer = source._log_of, source.session.group_name
+  local target
+  -- Through the channel, so that it waits until the agent is free. Mentions in quoted lines do not count.
+  local task, err = home.session:ask("@" .. writer .. " " .. HANDOFF_PROMPT:format(quote(goal)), function(task)
+    local draft = M._extract_draft(task.output or "")
+    if task.outcome ~= "done" or draft == "" then
+      util.notify("handoff failed: " .. writer .. " wrote no draft", vim.log.levels.ERROR)
+      return
+    elseif not target or target._closed then
+      util.notify("handoff chat was closed; the draft is in #" .. home._channel, vim.log.levels.WARN)
+      return
+    end
+    target:append_prompt_text(draft)
+    if vim.api.nvim_get_current_buf() == target.buf and vim.api.nvim_get_mode().mode == "n" then
+      target:focus_prompt(false)
+    end
+    util.notify("handoff draft ready: edit it, then send", vim.log.levels.INFO)
+  end)
+  if not task then
+    util.notify(err or "failed to request handoff", vim.log.levels.WARN)
+    return
+  end
+  target = view_mod.open({ provider = provider, cwd = source.session.cwd })
+  if target then
+    target.session:add_notice("info", string.format("Handoff draft is being written by %s in #%s", writer, home._channel))
+  end
+end
+
+---Have the agent of a chat, or of a log, draft the first prompt of a new chat, and open that one.
 ---@param source huddle.View a chat that is not a channel
 ---@param args string "[provider] [goal]"; asks for the goal if there is none
 ---@return boolean, string? err
 function M.chat_handoff(source, args)
-  local err = not_ready(source)
+  local err
+  if source._log_of then
+    err = source.session.removed and source.session.group_name .. " was removed from the channel" or nil
+  else
+    err = not_ready(source)
+  end
   if err then
     return false, err
   end
+  local start = source._log_of and start_log_handoff or start_handoff
   local provider, goal = M._parse_args(args)
   provider = provider or source.session.provider_name
   local resolved, resolve_err = providers.resolve(provider, config.options.providers[provider])
@@ -286,13 +314,13 @@ function M.chat_handoff(source, args)
     if source._closed then
       return
     elseif goal ~= "" then
-      start_handoff(source, provider, goal)
+      start(source, provider, goal)
       return
     end
     vim.ui.input({ prompt = "Handoff goal (" .. provider .. "): " }, function(input)
       input = vim.trim(input or "")
       if input ~= "" and not source._closed then
-        start_handoff(source, provider, input)
+        start(source, provider, input)
       end
     end)
   end)
@@ -304,7 +332,7 @@ function M.handoff()
   local source = view_mod.get(vim.api.nvim_get_current_buf())
   if not source then
     return
-  elseif source._group or source._log_of then
+  elseif source._group then
     handoff_from_channel(source)
     return
   end
@@ -328,7 +356,7 @@ local function start_review(source, provider)
   view_mod.open({
     provider = provider,
     cwd = source.session.cwd,
-    overrides = REVIEW_OVERRIDES[cfg.adapter or provider],
+    overrides = roles.PERMISSIONS["read-only"][cfg.adapter or provider],
     initial_prompt = table.concat(parts, "\n\n"),
   })
 end

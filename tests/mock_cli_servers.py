@@ -132,13 +132,15 @@ def run_agy():
                     "protocolVersion": 1,
                     "agentCapabilities": {
                         "loadSession": True,
-                        "sessionCapabilities": {"load": {}, "resume": {}, "list": {}, "close": {}},
+                        "sessionCapabilities": {"load": {}, "resume": {}, "list": {}, "close": {}, "fork": {}},
                     },
                     "agentInfo": {"name": "Mock Antigravity ACP", "version": "1.0.0"},
                 },
             })
         elif method == "session/new":
             send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
+        elif method == "session/fork":
+            send({"jsonrpc": "2.0", "id": mid, "result": session_state(params["sessionId"] + "-copy")})
         elif method == "session/load" or method == "session/resume":
             session_id = params.get("sessionId") or session_id
             if method == "session/load":
@@ -164,6 +166,8 @@ def run_agy():
             send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
         elif method == "session/set_model":
             current_model = params.get("modelId") or current_model
+            if current_model.rsplit("-", 1)[-1] in ("low", "medium", "high", "xhigh"):
+                current_effort = current_model.rsplit("-", 1)[-1]
             send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
         elif method == "session/set_config_option":
             cid = params.get("configId")
@@ -172,6 +176,9 @@ def run_agy():
                 current_mode = val
             elif cid == "model":
                 current_model = val
+                # As with the real CLI, a model id with an effort also sets the effort.
+                if val.rsplit("-", 1)[-1] in ("low", "medium", "high", "xhigh"):
+                    current_effort = val.rsplit("-", 1)[-1]
             elif cid == "thought_level":
                 current_effort = val
             send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
@@ -616,6 +623,7 @@ def run_codex():
     active_turn_id = None
     pending_perm = None
     turn_seq = 0
+    held = None
     skills_version = 1
 
     while True:
@@ -754,8 +762,14 @@ def run_codex():
                     "cwd": params.get("cwd", ""),
                 },
             })
-        elif method == "thread/resume":
+        elif method == "thread/read":
+            # The second turn is from after any fork.
+            turns = [{"id": "t0", "startedAt": 1700000000, "items": []}, {"id": "t1", "startedAt": 9900000000, "items": []}]
+            send({"id": msg_id, "result": {"thread": {"id": params["threadId"], "turns": turns}}})
+        elif method in ("thread/resume", "thread/fork"):
             tid = params.get("threadId", "codex-saved-1")
+            if method == "thread/fork":
+                tid += "-copy-" + params["lastTurnId"]
             thread_id = tid
             send({
                 "id": msg_id,
@@ -783,6 +797,41 @@ def run_codex():
                     "cwd": params.get("cwd", ""),
                 },
             })
+        elif method == "turn/steer":
+            text = "".join(i.get("text", "") for i in params.get("input") or [])
+            tid = params.get("expectedTurnId")
+
+            def say(item, delta):
+                send({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": tid, "itemId": item, "delta": delta}})
+
+            def complete():
+                send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": tid, "status": "completed", "items": []}}})
+
+            if tid != active_turn_id:
+                send({"id": msg_id, "error": {"code": -32600, "message": "no active turn to steer"}})
+            elif held == "HOLD_MERGE":
+                send({"id": msg_id, "result": {"turnId": tid}})
+                say("m1", "king.")
+                send({
+                    "method": "item/started",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": tid,
+                        "item": {"type": "userMessage", "id": "u1", "clientId": params.get("clientUserMessageId"), "content": params.get("input")},
+                    },
+                })
+                say("m2", "Got " + text)
+                active_turn_id = None
+                complete()
+            elif held == "HOLD_SEPARATE":
+                # The turn ends before the message can be added to it.
+                say("m1", "king.")
+                active_turn_id = None
+                complete()
+                time.sleep(0.05)
+                send({"id": msg_id, "error": {"code": -32600, "message": "no active turn to steer"}})
+            else:
+                send({"id": msg_id, "result": {"turnId": tid}})
         elif method == "turn/start":
             turn_seq += 1
             active_turn_id = f"turn-{turn_seq}"
@@ -793,6 +842,26 @@ def run_codex():
             inputs = params.get("input") or []
             text = "".join(i.get("text", "") for i in inputs if isinstance(i, dict) and i.get("type") == "text")
             skill_refs = [f"{i.get('name')}:{i.get('path')}" for i in inputs if isinstance(i, dict) and i.get("type") == "skill"]
+
+            if text in ("HOLD_MERGE", "HOLD_SEPARATE", "HOLD_QUEUE"):
+                held = text
+                send({
+                    "method": "item/agentMessage/delta",
+                    "params": {"threadId": thread_id, "turnId": active_turn_id, "itemId": "m1", "delta": "Wor"},
+                })
+                continue
+            if held:
+                held = None
+                send({
+                    "method": "item/agentMessage/delta",
+                    "params": {"threadId": thread_id, "turnId": active_turn_id, "itemId": "m3", "delta": "Got " + text},
+                })
+                send({
+                    "method": "turn/completed",
+                    "params": {"threadId": thread_id, "turn": {"id": active_turn_id, "status": "completed", "items": []}},
+                })
+                active_turn_id = None
+                continue
 
             if text == "TRIGGER_SKILLS_CHANGED":
                 skills_version += 1
