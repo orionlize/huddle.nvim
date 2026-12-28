@@ -140,62 +140,44 @@ run_test("channel: editing a blocked message, and cancelling during an edit", fu
     vim.wait(30)
     assert_true(not h.v._edit and h.v:get_prompt_text() == "@mock_codex#01 c\nmore", h.v:get_prompt_text())
     h.v:clear_prompt()
-
-    -- An agent that asked to wait still waits for the same task after an edit.
-    h.say("/add mock_claude d")
-    h.wait_prompt("mock_claude#02", 1)
-    h.say("/add mock_agy e")
-    h.wait_prompt("mock_agy#01", 1)
-    h.done("mock_agy#01", "WAIT_FOR: mock_claude#02")
-    h.has("Waiting for mock_claude#02")
-    edit("/add mock_agy e")
-    h.say("/add mock_agy e2")
-    h.has("Waiting for mock_claude#02")
-    h.done("mock_claude#02", "D_DONE")
-    p = h.wait_prompt("mock_agy#01", 2)
-    assert_true(p:find("/add mock_agy e2", 1, true) and p:find("D_DONE", 1, true), p)
   end)
 end)
 
-run_test("channel: an edit keeps the answers that its after: meant", function()
+run_test("channel: an edit keeps the tasks that its after: meant", function()
   with_group(function(h)
     local g = h.g
     local function edit(msg, text)
       assert_true(g:begin_edit(msg), "editable: " .. msg.text)
       return g:edit_message(msg, text)
     end
-    h.say("/add mock_codex a")
-    h.wait_prompt("mock_codex#01", 1)
-    h.done("mock_codex#01", "FIRST_ANSWER")
     h.say("/add mock_claude busy")
     h.wait_prompt("mock_claude#01", 1)
+    h.say("/add mock_codex a")
+    h.wait_prompt("mock_codex#01", 1)
     h.say("@mock_claude#01 after:mock_codex b")
     local kept = g.messages[#g.messages]
     h.say("@mock_claude#01 c")
     local added = g.messages[#g.messages]
-    h.say("@mock_claude#01 after:mock_codex d")
-    local rewritten = g.messages[#g.messages]
+    h.done("mock_codex#01", "FIRST_ANSWER")
     h.say("@mock_codex#01 again")
     h.wait_prompt("mock_codex#01", 2)
-    h.done("mock_codex#01", "SECOND_ANSWER")
 
-    -- A refused edit in between changes nothing.
+    -- A refused edit in between changes nothing. The first task is over, and it is still the one that is meant.
     assert_true(not edit(kept, "@mock_claude#01 after:mock_codex b #r99"), "refused")
     assert_true(edit(kept, "@mock_claude#01 after:mock_codex b2"), "edited")
-    -- An `after:` that an edit adds means the last answer at that time, also in later edits.
+    -- An `after:` that an edit adds is about what is unfinished then.
     assert_true(edit(added, "@mock_claude#01 after:mock_codex c2"), "after: added")
-    assert_true(edit(rewritten, "@mock_claude#01 d2"), "after: removed")
-    h.say("@mock_codex#01 once more")
-    h.wait_prompt("mock_codex#01", 3)
-    h.done("mock_codex#01", "THIRD_ANSWER")
-    assert_true(edit(kept, "@mock_claude#01 after:mock_codex b3"), "edited again")
-    assert_true(edit(added, "@mock_claude#01 after:mock_codex c3"), "edited again")
-    assert_true(edit(rewritten, "@mock_claude#01 after:mock_codex d3"), "after: written again")
+    h.done("mock_codex#01", "SECOND_ANSWER")
+    assert_true(edit(added, "@mock_claude#01 c3"), "after: removed")
+    local ok, err = edit(added, "@mock_claude#01 after:mock_codex c4")
+    assert_true(not ok and err:find("use #r2 instead of after:", 1, true) ~= nil and added.text == "@mock_claude#01 c3", tostring(err))
+    g:end_edit(added)
+    assert_true(edit(added, "@mock_claude#01 c4 #r2"), "with the id")
 
-    for i, answer in ipairs({ "FIRST_ANSWER", "SECOND_ANSWER", "THIRD_ANSWER" }) do
+    for i, answer in ipairs({ "FIRST_ANSWER", "SECOND_ANSWER" }) do
       h.done("mock_claude#01", "DONE")
       local p = h.wait_prompt("mock_claude#01", i + 1)
-      for _, other in ipairs({ "FIRST_ANSWER", "SECOND_ANSWER", "THIRD_ANSWER" }) do
+      for _, other in ipairs({ "FIRST_ANSWER", "SECOND_ANSWER" }) do
         assert_true((p:find(other, 1, true) ~= nil) == (other == answer), "expected only " .. answer .. ": " .. p)
       end
     end
@@ -321,11 +303,11 @@ run_test("channel: what a message waits for can end or go on during an edit", fu
     assert_true(not h.v._edit, "left")
     h.has("Blocked: mock_claude#01 cancelled.")
   end)
-  -- It was cancelled and continued: the message waits for the new task.
+  -- It was cancelled and retried: the message waits for the new attempt.
   case(function(h)
     h.g:cancel_topic("mock_claude#01")
     h.still_editing()
-    assert_true(h.g:send_prompt("@mock_claude#01 again"), "sent")
+    assert_true(h.g:retry_named("mock_claude#01"), "retried")
     h.wait_prompt("mock_claude#01", 2)
     h.still_editing()
     h.say("/add mock_codex after:mock_claude b2")

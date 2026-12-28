@@ -185,7 +185,7 @@ run_test("channel: channels are separate chats of one directory", function()
     local p = h.wait_prompt("mock_claude#01", 1)
     assert_true(p:find('the channel "需求"', 1, true) and p:find(group.log_path(h.cwd, "需求"), 1, true), p)
     assert_true(p:find("- mock_claude#01 of the channel main (in progress): /add mock_claude main job", 1, true) ~= nil, p)
-    assert_true(not p:find("MAIN_NOTE", 1, true) and not p:find("WAIT_FOR", 1, true), p)
+    assert_true(not p:find("MAIN_NOTE", 1, true), p)
 
     -- A channel goes on in the background.
     h.notes = {}
@@ -193,6 +193,9 @@ run_test("channel: channels are separate chats of one directory", function()
     main_finish(nil, { stop_reason = "end_turn" })
     wait_for(function() return main._unseen end, 1000, "unseen")
     local list = view_mod.channels(h.cwd)
+    for _, channel in ipairs(list) do
+      channel.used = nil
+    end
     assert_true(vim.deep_equal(list, { { name = "main", status = "new answers" }, { name = "需求", status = "1 running" } }), vim.inspect(list))
     h.lacks("MAIN_DONE")
     h.done("mock_claude#01", "SPEC")

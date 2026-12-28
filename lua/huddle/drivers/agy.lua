@@ -1,4 +1,5 @@
 local jsonrpc_mod = require("huddle.jsonrpc")
+local readonly = require("huddle.readonly")
 local util = require("huddle.util")
 
 local M = {}
@@ -245,13 +246,12 @@ local function find_config_option(config_options, id_or_cat)
 end
 
 ---@param usage any
----@param extra? table
+---@param is_turn? boolean it is what a turn has used, and not the state of the session
 ---@return table?
-local function normalize_usage(usage, extra)
+local function normalize_usage(usage, is_turn)
   if type(usage) ~= "table" then
     return nil
   end
-  extra = type(extra) == "table" and extra or {}
   local input_tokens = tonumber(usage.inputTokens or usage.input_tokens or usage.promptTokens or usage.prompt_tokens)
   local output_tokens = tonumber(usage.outputTokens or usage.output_tokens or usage.completionTokens or usage.completion_tokens)
   local total = tonumber(usage.used or usage.totalTokens or usage.total_tokens)
@@ -267,17 +267,15 @@ local function normalize_usage(usage, extra)
   elseif type(usage.total_cost_usd) == "number" then
     cost = usage.total_cost_usd
   end
-  local duration_ms = tonumber(extra.duration_ms or extra.durationMs or usage.duration_ms or usage.durationMs)
+  local cached = tonumber(usage.cachedReadTokens or usage.cache_read_tokens or usage.cacheReadInputTokens) or 0
+  local written = tonumber(usage.cachedWriteTokens or usage.cache_creation_tokens or usage.cacheCreationInputTokens) or 0
   return {
     type = "usage",
     used = total,
     size = size,
     cost = cost,
-    duration_ms = duration_ms,
-    input_tokens = input_tokens,
-    output_tokens = output_tokens,
-    cache_read_tokens = tonumber(usage.cachedReadTokens or usage.cache_read_tokens or usage.cacheReadInputTokens),
-    cache_creation_tokens = tonumber(usage.cachedWriteTokens or usage.cache_creation_tokens or usage.cacheCreationInputTokens),
+    -- `inputTokens` does not have those of the cache.
+    turn = is_turn and (input_tokens or output_tokens) and { input = (input_tokens or 0) + cached + written, cached = cached, output = output_tokens or 0 } or nil,
   }
 end
 
@@ -1326,8 +1324,9 @@ function AgyDriver:_on_notification(method, params)
       })
     end
   elseif kind == "usage_update" then
-    local ev = normalize_usage(update.usage or update, update)
+    local ev = normalize_usage(update.usage or update)
     if ev then
+      self._knows_context = self._knows_context or ev.used ~= nil
       self:_emit(ev)
     end
   elseif kind == "session_info_update" then
@@ -1400,7 +1399,8 @@ function AgyDriver:_on_request(method, params, respond)
     end
 
     local rule, session_key = derive_agy_permission_rule(tc, self._opts.cwd)
-    if allow_once_opt and session_key and self._always_allowed_rules[session_key] then
+    local reads = self._pcfg.auto_allow_reads and readonly.request(tc.name, tc.rawInput or tc.args)
+    if allow_once_opt and (reads or (session_key and self._always_allowed_rules[session_key])) then
       respond({
         outcome = {
           outcome = "selected",
@@ -1852,8 +1852,12 @@ function AgyDriver:_request_prompt(text, steer)
     end
     self._open_prompts = self._open_prompts - 1
     if not err and type(res) == "table" then
-      local usage_ev = normalize_usage(res.usage, res)
+      local usage_ev = normalize_usage(res.usage, true)
       if usage_ev then
+        if self._knows_context then
+          -- The total of all requests of the turn is not what is in the context.
+          usage_ev.used = nil
+        end
         self:_emit(usage_ev)
       end
     end

@@ -25,14 +25,17 @@ run_test("channel: tasks wait for other agents", function()
     assert_true(vim.deep_equal(after, { mock_claude = {}, mock_codex = { "mock_claude", "mock_agy" } }), vim.inspect(after))
     local names
     names, after = parse("after:mock_agy @mock_claude @mock_codex go hereafter:mock_claude")
-    assert_true(#names == 2 and vim.deep_equal(after, { mock_claude = { "mock_agy" }, mock_codex = { "mock_agy" } }), vim.inspect(after))
+    assert_true(#names == 2 and vim.deep_equal(after, { mock_claude = {}, mock_codex = {} }), vim.inspect(after))
+    h.say("/add mock_agy")
+    h.say("after:mock_agy#01 @mock_agy#01 go")
+    h.noted("put after: behind the agent")
+    assert_true(not g:is_busy(), "not sent")
 
     -- The user names the dependency.
     h.say("/add mock_claude,mock_codex @mock_claude fix, @mock_codex after:mock_claude review")
     h.wait_prompt("mock_claude#01", 1)
     h.has("## mock_codex#01\nWaiting for mock_claude#01\n")
     assert_true(h.prompts["mock_claude#01"][1]:find("- mock_codex#01 (waiting for you to finish)", 1, true) ~= nil, h.prompts["mock_claude#01"][1])
-    assert_true(not h.prompts["mock_claude#01"][1]:find("WAIT_FOR", 1, true), "waiting back would never end")
     -- Unrelated work does not have to wait, and leaves the waiting task alone.
     h.say("/add mock_codex what time is it?")
     local p = h.wait_prompt("mock_codex#02", 1)
@@ -44,21 +47,15 @@ run_test("channel: tasks wait for other agents", function()
     assert_true(p:find('needs_reply="true">\n/add mock_claude,mock_codex @mock_claude fix', 1, true) and p:find(">\nFIXED\n", 1, true), p)
     h.done("mock_codex#01", "looks good")
 
-    -- The agent decides to wait, and its status line is reused.
+    -- An agent is told what others do, but only the user decides who waits.
     h.say("@mock_claude#01 refactor")
     h.wait_prompt("mock_claude#01", 2)
     h.say("@mock_codex#01 document the refactoring")
     p = h.wait_prompt("mock_codex#01", 2)
-    assert_true(p:find("- mock_claude#01 (in progress): @mock_claude#01 refactor", 1, true) and p:find("WAIT_FOR: name", 1, true), p)
-    local items = #g._items
-    h.done("mock_codex#01", "I need the result.\nWAIT_FOR: mock_claude#1")
-    assert_true(h.text():find("## mock_codex#01 · %[log%]%b()\nWaiting for mock_claude#01\n") ~= nil and #g._items == items, h.text())
-    assert_true(not vim.iter(g.messages):any(function(m) return m.text:find("WAIT_FOR", 1, true) end), "waiting is not an answer")
+    assert_true(p:find("- mock_claude#01 (in progress): @mock_claude#01 refactor", 1, true) and not p:find("WAIT_FOR", 1, true), p)
+    h.done("mock_codex#01", "WAIT_FOR: mock_claude#01")
+    assert_true(not g._running["mock_codex#01"] and g.messages[#g.messages].text == "WAIT_FOR: mock_claude#01", "an answer like any other")
     h.done("mock_claude#01", "REFACTORED")
-    p = h.wait_prompt("mock_codex#01", 3)
-    assert_true(p:find(">\nREFACTORED\n", 1, true) and p:find('needs_reply="true">\n@mock_codex#01 document', 1, true), p)
-    h.done("mock_codex#01", "WAIT_FOR: mock_claude")
-    assert_true(not g:is_busy(), "there is nothing left to wait for")
 
     -- Circles are refused, and work is not built on something that failed.
     h.v:clear_prompt()
@@ -69,7 +66,7 @@ run_test("channel: tasks wait for other agents", function()
     h.finish["mock_claude#01"]({ message = "boom" }, nil)
     vim.wait(30)
     h.has("Not run: mock_claude#01 did not finish.")
-    assert_true(#h.prompts["mock_codex#01"] == 3 and not g:is_busy(), "dependent task should not run")
+    assert_true(#h.prompts["mock_codex#01"] == 2 and not g:is_busy(), "dependent task should not run")
   end)
 end)
 
@@ -106,8 +103,8 @@ run_test("channel: after: a topic waits for its tasks only, also of the same mes
     h.wait_prompt("mock_claude#02", 1)
     h.done("mock_claude#02", "Z")
 
-    -- Another topic of a provider is no circle; the same one is, and nothing is changed by the refusal.
-    h.say("@mock_claude#1 after:mock_codex#1 b @mock_codex#1 after:mock_claude#2 c")
+    -- A real circle is refused, and nothing is changed by the refusal.
+    h.say("@mock_claude#1 after:mock_codex#1 b @mock_codex#1 c")
     h.wait_prompt("mock_codex#01", 3)
     h.done("mock_codex#01", "c")
     h.wait_prompt("mock_claude#01", 3)
@@ -178,7 +175,7 @@ run_test("channel: after: names in a list never start agents", function()
     assert_true(accept("@mock_codex after:typo,@mock_c|", "mock_claude") == nil, "nothing to offer in a list that is refused")
     assert_true(accept("@mock_codex after:typo,@mock_c|", "@mock_claude") == nil, "and no mention")
 
-    h.say(accept("/add mock_codex after:mock_agy,,@mock_c|laude go", "mock_claude"))
+    h.say(accept("/add mock_codex after:,@mock_c|laude go", "mock_claude"))
     assert_true(vim.deep_equal(g.messages[#g.messages].to, { "mock_codex#01" }), "only codex gets a task")
     h.has("## mock_codex#01\nWaiting for mock_claude#01\n")
     assert_true(not g.members["mock_claude#02"] and not g.members["mock_codex#01"], "nobody should start")
@@ -389,7 +386,7 @@ run_test("channel: cancelling one agent leaves others running and blocks only it
     vim.wait(30)
 
     assert_true(not h.prompts["mock_agy#01"], "dependent of cancelled agent must not start")
-    h.has("Blocked: mock_claude#01 cancelled. Send a message to @mock_claude#01 to continue")
+    h.has("Blocked: mock_claude#01 cancelled. /retry mock_claude#01 runs it again")
     assert_true(g.members["mock_codex#01"]:is_busy(), "unrelated agent should keep running")
 
     h.done("mock_codex#01", "B_DONE")
@@ -402,7 +399,7 @@ run_test("channel: cancelling one agent leaves others running and blocks only it
   end)
 end)
 
-run_test("channel: a message to a cancelled topic releases the tasks blocked by it", function()
+run_test("channel: only /retry of a cancelled task releases the tasks blocked by it", function()
   with_group(function(h)
     local g = h.g
     -- Press <C-c> on the title of the last task of a topic.
@@ -433,44 +430,62 @@ run_test("channel: a message to a cancelled topic releases the tasks blocked by 
     cancel_at("mock_claude#01", "Blocked: mock_claude#01 cancelled.")
     assert_true(h.notes[#h.notes]:find("already over", 1, true) ~= nil, "a finished task's line must not cancel all")
 
-    -- A new topic of the same provider releases nothing, and a circle is refused without changes.
+    -- Other work releases nothing, neither in a new topic of the provider nor in the same one.
     h.say("/add mock_claude other")
     h.wait_prompt("mock_claude#02", 1)
     h.done("mock_claude#02", "OTHER")
-    h.has("Blocked: mock_claude#01 cancelled.")
-    local count = #g.messages
-    h.say("@mock_claude#01 after:mock_agy go")
-    vim.wait(30)
-    assert_true(#g.messages == count and h.notes[#h.notes]:find("has to unblock", 1, true) ~= nil, "circle should be refused: " .. vim.inspect(h.notes))
-    h.has("Blocked: mock_claude#01 cancelled.")
-
-    -- Continue, cancel again, continue again.
-    h.say("@mock_claude#01 go on")
+    h.say("@mock_claude#01 fix the README")
     h.wait_prompt("mock_claude#01", 2)
+    h.done("mock_claude#01", "README_DONE")
+    h.has("Blocked: mock_claude#01 cancelled.")
+    assert_true(not h.prompts["mock_codex#01"], "still blocked")
+
+    -- Retry, cancel again, retry again.
+    h.say("/retry mock_claude#01")
+    assert_true(h.wait_prompt("mock_claude#01", 3):find('needs_reply="true">\n/add mock_claude,mock_codex,mock_agy @mock_claude a', 1, true) ~= nil, "the cancelled task")
     h.has("Waiting for mock_claude#01")
     h.lacks("Blocked:")
-    cancel_at("mock_claude#01", "Blocked: mock_claude#01 cancelled.")
-    h.say("@mock_claude#01 really go on")
-    h.wait_prompt("mock_claude#01", 3)
+    g:cancel_topic("mock_claude#01")
+    wait_for(function() return not g._running["mock_claude#01"] end, 5000, "cancelled again")
+    h.has("Blocked: mock_claude#01 cancelled.")
+    h.say("/retry mock_claude#01")
+    h.wait_prompt("mock_claude#01", 4)
     assert_true(not h.prompts["mock_codex#01"], "still waiting")
     h.done("mock_claude#01", "A_DONE")
     local p = h.wait_prompt("mock_codex#01", 1)
-    assert_true(p:find("A_DONE", 1, true) ~= nil, "output of the new task: " .. p)
+    assert_true(p:find("A_DONE", 1, true) and not p:find("README_DONE", 1, true), "output of the new attempt: " .. p)
     h.done("mock_codex#01", "B_DONE")
     h.wait_prompt("mock_agy#01", 1)
     h.done("mock_agy#01", "C_DONE")
     assert_true(not g:is_busy() and #g._tasks == 0, "all done")
 
-    -- A queued task can be cancelled alone; its agent gets the text when it is continued.
+    -- A queued task can be cancelled alone. When it is retried, it still waits for what it waited for.
     h.say("/add mock_codex,mock_agy @mock_claude#01 d @mock_codex after:mock_claude#01 e @mock_agy after:mock_codex f")
-    h.wait_prompt("mock_claude#01", 4)
+    h.wait_prompt("mock_claude#01", 5)
     cancel_at("mock_codex#02", "Blocked: mock_codex#02 cancelled.")
     assert_true(g.members["mock_claude#01"]:is_busy(), "the running task goes on")
-    h.say("@mock_codex#02 now")
+    h.say("/retry mock_codex#02")
+    assert_true(not h.prompts["mock_codex#02"], "waits again")
+    h.done("mock_claude#01", "D_DONE")
     p = h.wait_prompt("mock_codex#02", 1)
-    assert_true(p:find('referenced="true">\n/add mock_codex,mock_agy @mock_claude#01 d', 1, true) ~= nil, p)
+    assert_true(p:find("D_DONE", 1, true) ~= nil, p)
     h.done("mock_codex#02", "E_DONE")
     h.wait_prompt("mock_agy#02", 1)
+
+    -- A task that an edit took out of its message cannot be retried, so the blocked one says what else to do.
+    h.say("@mock_agy#02 g")
+    local msg = g.messages[#g.messages]
+    h.say("@mock_codex#02 after:mock_agy#02 h")
+    local blocked = g._tasks[#g._tasks]
+    assert_true(g:begin_edit(msg) and g:edit_message(msg, "@mock_claude#01 g"), "edited")
+    h.wait_prompt("mock_claude#01", 6)
+    h.done("mock_claude#01", "G_DONE")
+    assert_true(#blocked.deps == 2, "both tasks of agy")
+    h.done("mock_agy#02", "F_DONE")
+    h.has("Blocked: mock_agy#02 cancelled. Edit this message to go on without it")
+    g:cancel_task(blocked)
+    h.say("@mock_agy#02 more")
+    h.wait_prompt("mock_agy#02", 2)
 
     -- Elsewhere, everything is cancelled, blocked tasks too.
     h.say("@mock_codex#02 after:mock_agy#02 g")
@@ -561,8 +576,8 @@ run_test("channel: cancelling a task whose CLI is still starting", function()
     h.wait_prompt("mock_claude#01", 1)
     h.has("Blocked: mock_claude#01 cancelled.")
     h.done("mock_claude#01", "C_DONE")
-    assert_true(not h.prompts["mock_codex#01"], "only a new message releases it")
-    h.say("@mock_claude#01 a again")
+    assert_true(not h.prompts["mock_codex#01"], "only a retry releases it")
+    h.say("/retry mock_claude#01")
     h.wait_prompt("mock_claude#01", 2)
     h.done("mock_claude#01", "A_DONE")
     assert_true(h.wait_prompt("mock_codex#01", 1):find("A_DONE", 1, true) ~= nil, "released")
@@ -853,7 +868,12 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     p = h.wait_prompt("dev", 3)
     assert_true(p:find("FOURTH", 1, true) and p:find("FIFTH", 1, true) and not p:find("THIRD", 1, true), p)
     h.done("dev", "ANSWER_FIVE")
-    h.wait_prompt("dev", 4)
+    assert_true(#h.prompts.dev == 3, "LATER is blocked by the cancelled turn")
+    h.say("/retry dev")
+    p = h.wait_prompt("dev", 4)
+    assert_true(p:find("THIRD", 1, true) and p:find("FOURTH", 1, true), p)
+    h.done("dev", "ANSWER_FOUR")
+    h.wait_prompt("dev", 5)
 
     -- Recalling the first message of a turn also withdraws the shared answer.
     h.say("@dev SIXTH")
@@ -877,7 +897,7 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     for _, msg in ipairs(h.g.messages) do
       first = msg.text == "@dev after:dev LATER" and msg or first
     end
-    assert_true(h.wait_prompt("dev", 5):find("SIXTH", 1, true), "the other one runs next")
+    assert_true(h.wait_prompt("dev", 6):find("SIXTH", 1, true), "the other one runs next")
     h.done("dev", "ANSWER_SIX")
     assert_true(h.g:recall({ first }), "recalled")
     h.lacks("SHARED")

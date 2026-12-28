@@ -1,6 +1,7 @@
 local config = require("huddle.config")
 local drivers = require("huddle.drivers")
 local providers = require("huddle.providers")
+local skills = require("huddle.skills")
 local util = require("huddle.util")
 local view_mod = require("huddle.view")
 
@@ -363,20 +364,123 @@ local function chat_cwd()
   return view and view.session.cwd or nil
 end
 
+---@param action string
+---@param raw_args string[]
+local function run_skill_action(action, raw_args)
+  local fn = action == "install" and skills.install
+    or action == "uninstall" and skills.uninstall
+    or action == "status" and skills.status
+  if not fn then
+    util.notify("unknown skill action '" .. tostring(action) .. "'; use install, uninstall, or status", vim.log.levels.WARN)
+    return
+  end
+
+  local opts = { scope = "user", cwd = chat_cwd() or vim.fn.getcwd(), adapters = {} }
+  for _, arg in ipairs(raw_args) do
+    if arg == "project" or arg == "--project" then
+      opts.scope = "project"
+    elseif arg == "user" or arg == "--user" then
+      opts.scope = "user"
+    elseif (arg == "force" or arg == "--force") and action == "install" then
+      opts.force = true
+    else
+      local _, err = skills.resolve_adapter(arg)
+      if err then
+        util.notify(err, vim.log.levels.WARN)
+        return
+      end
+      opts.adapters[#opts.adapters + 1] = arg
+    end
+  end
+  if #opts.adapters == 0 then
+    opts.adapters = nil
+  end
+
+  local results, err = fn(opts)
+  if not results then
+    util.notify(err or "skill action failed", vim.log.levels.ERROR)
+    return
+  end
+  local text, level = skills.format_results(results)
+  util.notify(text, level)
+end
+
+---@param args string[]
+local function handle_skill(args)
+  if #args == 0 then
+    local choices = {
+      { label = "Install bundled skills for agents (user)", action = "install", args = {} },
+      { label = "Install bundled skills for current project", action = "install", args = { "project" } },
+      { label = "Show bundled skills status", action = "status", args = {} },
+      { label = "Uninstall bundled skills (user)", action = "uninstall", args = {} },
+      { label = "Uninstall bundled skills (project)", action = "uninstall", args = { "project" } },
+    }
+    vim.ui.select(choices, {
+      prompt = "Huddle bundled skills",
+      format_item = function(item)
+        return item.label
+      end,
+    }, function(choice)
+      if choice then
+        run_skill_action(choice.action, choice.args)
+      end
+    end)
+    return
+  end
+  run_skill_action(args[1], vim.list_slice(args, 2))
+end
+
+---@param lead string
+---@param args string[]
+---@return string[]
+local function complete_skill(lead, args)
+  if #args == 1 then
+    return vim.tbl_filter(function(name)
+      return vim.startswith(name, lead)
+    end, { "install", "status", "uninstall" })
+  end
+  local action = args[2]
+  if action ~= "install" and action ~= "uninstall" and action ~= "status" then
+    return {}
+  end
+  local used = {}
+  for i = 3, #args do
+    used[args[i]] = true
+  end
+  local candidates = { "project" }
+  if action == "install" then
+    candidates[#candidates + 1] = "force"
+  end
+  local seen = { project = true, force = true }
+  for _, name in ipairs(vim.list_extend(vim.list_slice(config.provider_names()), { "agy", "claude", "codex" })) do
+    if not seen[name] then
+      seen[name] = true
+      candidates[#candidates + 1] = name
+    end
+  end
+  return vim.tbl_filter(function(name)
+    return not used[name] and vim.startswith(name, lead)
+  end, candidates)
+end
+
 ---Every other first argument is the name of a channel.
----@type table<string, { run: fun(args: string[], opts: table), complete?: fun(lead: string): string[] }>
+---@type table<string, { run: fun(args: string[], opts: table), complete?: fun(lead: string, args: string[]): string[] }>
 local SUBCOMMANDS = {
   chat = {
     run = function(args)
       view_mod.open({ provider = args[1] })
     end,
-    complete = complete_providers,
+    complete = function(lead, args)
+      return #args == 1 and complete_providers(lead) or {}
+    end,
   },
   resume = {
     run = function(args)
       resume_session(args[1], args[2])
     end,
-    complete = complete_providers,
+    complete = function(lead, args)
+      return #args == 1 and complete_providers(lead) or {}
+    end,
   },
   next = {
     run = function()
@@ -398,6 +502,12 @@ local SUBCOMMANDS = {
       vim.cmd.edit(vim.fn.fnameescape(path))
     end,
   },
+  skill = {
+    run = function(args)
+      handle_skill(args)
+    end,
+    complete = complete_skill,
+  },
 }
 
 ---@param lead string
@@ -407,11 +517,9 @@ local SUBCOMMANDS = {
 local function complete(lead, cmdline, pos)
   local before = cmdline:sub(1, pos):match("%a+%s+(.*)$") or ""
   local args = vim.split(before:sub(1, #before - #lead), "%s+", { trimempty = true })
-  if #args == 1 then
+  if #args >= 1 then
     local sub = SUBCOMMANDS[args[1]]
-    return sub and sub.complete and sub.complete(lead) or {}
-  elseif #args > 1 then
-    return {}
+    return sub and sub.complete and sub.complete(lead, args) or {}
   end
   local names = vim.tbl_keys(SUBCOMMANDS)
   table.sort(names)
@@ -439,7 +547,7 @@ function M.register()
     nargs = "*",
     range = true,
     complete = complete,
-    desc = "Open or choose a channel (:Huddle [channel]), or run chat, resume, next, ref, or log",
+    desc = "Open or choose a channel (:Huddle [channel]), or run chat, resume, next, ref, log, or skill",
   })
 end
 

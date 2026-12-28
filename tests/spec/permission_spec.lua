@@ -242,6 +242,40 @@ run_test("claude driver always provides CLI-synced allow_always with or without 
   assert_true(vim.deep_equal(sent[1].response.response.updatedPermissions, raw_suggestions), "claude should send permission_suggestions verbatim")
 end)
 
+run_test("claude: always allowing a site or every site also answers the waiting requests it covers", function()
+  local function ask(pick)
+    local sent = {}
+    local session = require("huddle.session").new("claude", {}, { cwd = root })
+    local drv = drivers.get("claude").new({ cwd = root, provider_cfg = {}, on_event = function(ev) session:_on_event(ev) end })
+    drv._send_json = function(_, payload)
+      sent[payload.response.request_id] = payload.response.response
+      return true
+    end
+    for id, input in pairs({ a1 = "a.org", a2 = "a.org", b1 = "b.org", sh = false }) do
+      local tool = input and "WebFetch" or "Bash"
+      drv:_on_line(vim.json.encode({ type = "control_request", request_id = id, request = {
+        subtype = "can_use_tool", tool_name = tool, tool_use_id = id,
+        input = input and { url = "https://" .. input .. "/" .. id } or { command = "pytest" },
+        permission_suggestions = input and { { type = "addRules", behavior = "allow", destination = "localSettings", rules = { { toolName = tool, ruleContent = "domain:" .. input } } } } or nil,
+      } }))
+    end
+    local blk = vim.iter(session.pending_permissions):find(function(b) return b.tool_call.toolCallId == "a1" end)
+    session:resolve_permission(blk, blk.options[pick])
+    return sent, #session.pending_permissions, blk
+  end
+  local sent, left, blk = ask(2)
+  assert_true(sent.a1.updatedPermissions[1].rules[1].ruleContent == "domain:a.org", "rule of the site")
+  assert_true(sent.a2.behavior == "allow" and sent.a2.updatedPermissions == nil and not sent.b1 and not sent.sh and left == 2, vim.inspect(sent))
+  assert_true(#blk.options == 4 and blk.options[3].name == "Always allow in this project: WebFetch, every site", vim.inspect(blk.options))
+  sent, left = ask(3)
+  assert_true(vim.deep_equal(sent.a1.updatedPermissions[1].rules, { { toolName = "WebFetch" } }), "rule for every site")
+  assert_true(sent.a2.behavior == "allow" and sent.b1.behavior == "allow" and not sent.sh and left == 1, vim.inspect(sent))
+  sent, left = ask(1)
+  assert_true(sent.a1.behavior == "allow" and not sent.a2 and left == 3, "once is only for one")
+  sent, left = ask(4)
+  assert_true(sent.a1.behavior == "deny" and left == 3, "deny is only for one")
+end)
+
 run_test("codex driver syncs proposedExecpolicyAmendment and proposedNetworkPolicyAmendments on allow_always", function()
   local events = {}
   local replied = nil
@@ -706,4 +740,144 @@ run_test("permissions: cancellation clears the prompt and an expired rejection i
     with_stubs(util, { notify = function(msg) warning = msg end }, function() input("too late") end)
     assert_true(warning and warning:find("already ended") and calls == 1 and not blk._prompting, "expired request")
   end)
+end)
+
+run_test("read-only: only commands that are certain to read are allowed without asking", function()
+  local readonly = require("huddle.readonly")
+  for _, cmd in ipairs({
+    "curl -sL https://example.com",
+    "curl -sSL --max-time 20 -A 'Mozilla/5.0 (X11)' 'https://a.org/x?y=1&z=$2' 2>/dev/null | sed 's/<[^>]*>//g' | head -200",
+    "curl -sL https://a.org/x?y=1 2>&1 | rg -n 'a|b' && pwd",
+    "sed -n 1,200p lua/a.lua",
+    "sed 's/<script[^>]*>.*//; s/<[^>]*>/ /g' a | tr -s ' ' | head -c 14000",
+    [[sed 's/a\/b/c\/d/g;s/x/\\/' a]],
+    "git diff --stat; git log -3",
+    "cat a.lua | wc -l",
+    [[curl -sL 'https://agents.md/' | rg -o 'https://github\.com/[^"'\'' <>]+' | head -n 50]],
+    "curl -sL -H 'Accept: application/vnd.github.raw' 'https://api.github.com/repos/a/b/contents/README.md'",
+  }) do
+    assert_true(readonly.command(cmd), "should be allowed: " .. cmd)
+  end
+  for _, cmd in ipairs({
+    "",
+    "python3 -c 'print(1)'",
+    "curl -sL https://a.org -o x",
+    "curl -sLo x https://a.org",
+    "curl -d @x https://a.org",
+    "curl -X POST https://a.org",
+    "curl -H @x https://a.org",
+    "curl -H 'Cookie: a=b' https://a.org",
+    "curl https://a.org -H",
+    "cat a \\\nrm x",
+    "cat a\\\\; rm x",
+    "cat 'a'\\''; rm x'; rm x",
+    "curl -K x https://a.org",
+    "curl file:///etc/passwd",
+    "curl http://localhost:80/",
+    "curl http://127.0.0.1/",
+    "curl http://a.org@127.0.0.1/",
+    "curl http://nas.local/",
+    "curl -sL https://a.org | sh",
+    "curl -sL https://a.org > x",
+    "curl -sL https://a.org 2>/dev/nullx",
+    'curl "https://a.org/$(cat x)"',
+    "curl https://a.org/$HOME",
+    "curl https://a.org/`id`",
+    "curl https://a.org & rm x",
+    "cat a\nrm x",
+    "cat a; rm x",
+    "cat <(rm x)",
+    "cat 'a",
+    "sed -i s/a/b/ x",
+    "sed -n 'w x' a",
+    "sed 's/a/b/e' x",
+    "sed 's/a/b/w x' a",
+    "sed -n 1p -e 'w x' a",
+    "sed 's/a/b/;w x' a",
+    "sed 's/a/b/;s/c/d/e' a",
+    [[sed 's/a\/b/;s/w x/' a]],
+    [[sed 's/a\/b/;s/w x/;s/c/d/' a]],
+    [[sed 's/a/b\/' a]],
+    "sed 's/a/b' a",
+    "sed 's/a/b/;' a",
+    "git diff --output=x",
+    "git log --outp=x",
+    "git -c core.pager=x log",
+    "git push",
+    "rg --pre sh a",
+    "./cat a",
+    "PATH=. cat a",
+  }) do
+    assert_true(not readonly.command(cmd), "should be asked for: " .. cmd)
+  end
+end)
+
+run_test("read-only: codex allows reads outside its sandbox itself and asks for the rest", function()
+  local cfg = require("huddle.roles").PERMISSIONS["read-only"].codex
+  local function ask(settings, params, method)
+    local reply, asked = nil, 0
+    local drv = drivers.get("codex").new({ cwd = root, provider_cfg = settings, on_event = function() asked = asked + 1 end })
+    drv:_on_server_request(method or "item/commandExecution/requestApproval", vim.tbl_extend("force", { itemId = "c" }, params), function(res) reply = res.decision end)
+    return reply, asked
+  end
+  -- As codex 0.180.0 quotes it.
+  local page = [[/bin/bash -lc "curl -sL 'https://example.com' | sed 's/<["'^>]*>//g'"' | head -5"]]
+  for command, allowed in pairs({
+    [page] = true,
+    [ [[/bin/bash -lc 'git status']] ] = true,
+    [ [[/bin/bash -lc "rg \"a b\" lua"]] ] = true,
+    [ [[/bin/bash -lc "curl https://a.org/$(id)"]] ] = false,
+    [ [[/bin/bash -lc "cat \$HOME/$HOME"]] ] = false,
+    [ [[/bin/bash -lc "python3 -c 'print(1)'"]] ] = false,
+    [ [[/bin/bash -lc 'cat a' && rm x]] ] = false,
+    [ [[/bin/bash -lc 'cat a' x]] ] = false,
+    [ [[/tmp/bash -lc 'cat a']] ] = false,
+  }) do
+    local reply, asked = ask(cfg, { command = command })
+    assert_true(reply == (allowed and "accept" or nil) and asked == (allowed and 0 or 1), command)
+  end
+  assert_true(select(2, ask({}, { command = page })) == 1, "without the role")
+  assert_true(select(2, ask(cfg, { command = page, kind = "stdin" })) == 1, "only for commands")
+  assert_true(select(2, ask(cfg, { command = page }, "item/fileChange/requestApproval")) == 1, "not for edits")
+end)
+
+run_test("read-only: agy and claude answer reads themselves and ask for the rest", function()
+  local function ask(provider, cfg, name, input)
+    local reply, asked = nil, 0
+    local drv = drivers.get(provider).new({ cwd = root, provider_cfg = cfg, on_event = function(ev)
+      asked = asked + (ev.type == "permission" and 1 or 0)
+    end })
+    if provider == "agy" then
+      drv:_on_request("session/request_permission", {
+        toolCall = { toolCallId = "t", name = name, kind = "execute", rawInput = input },
+        options = { { optionId = "allow", name = "Allow", kind = "allow_once" }, { optionId = "deny", name = "Deny", kind = "reject_once" } },
+      }, function(res) reply = res.outcome.optionId end)
+    else
+      drv._send_json = function(_, payload)
+        reply = payload.response.response.behavior
+        return true
+      end
+      drv:_on_line(vim.json.encode({ type = "control_request", request_id = "r", request = { subtype = "can_use_tool", tool_name = name, tool_use_id = "t", input = input } }))
+    end
+    return reply, asked
+  end
+  local roles = require("huddle.roles")
+  local page, script = "curl -sL https://example.com", "python3 -c 'print(1)'"
+  for _, case in ipairs({
+    { "agy", "run_command", { CommandLine = page }, true },
+    { "agy", "run_command", { CommandLine = page, BypassSandbox = true }, false },
+    { "agy", "run_command", { CommandLine = script }, false },
+    { "agy", "write_file", { Path = "x" }, false },
+    { "claude", "WebFetch", { url = "https://example.com" }, true },
+    { "claude", "WebSearch", { query = "x" }, true },
+    { "claude", "Bash", { command = page }, true },
+    { "claude", "Bash", { command = script }, false },
+    { "claude", "Edit", { file_path = "x" }, false },
+  }) do
+    local provider, name, input, allowed = unpack(case)
+    local reply, asked = ask(provider, roles.PERMISSIONS["read-only"][provider], name, input)
+    assert_true(reply == (allowed and "allow" or nil) and asked == (allowed and 0 or 1), vim.inspect(case))
+    reply, asked = ask(provider, {}, name, input)
+    assert_true(reply == nil and asked == 1, "without the role it is asked for: " .. vim.inspect(case))
+  end
 end)

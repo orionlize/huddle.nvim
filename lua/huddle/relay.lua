@@ -179,7 +179,7 @@ function M.channel_handoff(home, args)
   writer = writer or home:topic_at_cursor()
   if not writer then
     for _, answer in ipairs(group:answers(math.huge)) do
-      writer = writer or (group.topics[answer.from] and answer.from)
+      writer = writer or (not answer.internal and group.topics[answer.from] and answer.from)
     end
   end
   if not writer then
@@ -295,7 +295,9 @@ end
 function M.chat_handoff(source, args)
   local err
   if source._log_of then
-    err = source.session.removed and source.session.group_name .. " was removed from the channel" or nil
+    err = source.session.removed and source.session.group_name .. " was removed from the channel"
+      or source.session.workflow_bot and source.session.group_name .. " is an internal workflow agent"
+      or nil
   else
     err = not_ready(source)
   end

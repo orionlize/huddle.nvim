@@ -22,6 +22,7 @@ local BUILTIN_COMMANDS = {
     { name = "mode", description = "Switch execution mode", scope = "builtin", source = "builtin" },
     { name = "help", description = "Show available commands and help", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Clear conversation context", scope = "builtin", source = "builtin" },
+    { name = "retry", description = "Send the last prompt again, if its turn did not finish", scope = "builtin", source = "builtin", chat_only = true },
     { name = "handoff", description = "Continue in a new chat, with a prompt drafted here", argument_hint = "[provider] goal", scope = "builtin", source = "builtin" },
     { name = "compact", description = "Compact conversation history", scope = "builtin", source = "builtin" },
     { name = "plan", description = "Switch to or create a plan", scope = "builtin", source = "builtin" },
@@ -36,6 +37,7 @@ local BUILTIN_COMMANDS = {
     { name = "mode", description = "Switch permission mode", scope = "builtin", source = "builtin" },
     { name = "help", description = "Show help and available commands", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Clear conversation history", scope = "builtin", source = "builtin" },
+    { name = "retry", description = "Send the last prompt again, if its turn did not finish", scope = "builtin", source = "builtin", chat_only = true },
     { name = "handoff", description = "Continue in a new chat, with a prompt drafted here", argument_hint = "[provider] goal", scope = "builtin", source = "builtin" },
     { name = "compact", description = "Compact conversation to save context", scope = "builtin", source = "builtin" },
     { name = "context", description = "Visualize current context usage", scope = "builtin", source = "builtin" },
@@ -51,7 +53,6 @@ local BUILTIN_COMMANDS = {
   },
   group = {
     { name = "add", description = "Add an agent in a new topic, with or without a task", argument_hint = "provider[:name] [task]", scope = "builtin", source = "builtin" },
-    { name = "bots", description = "List the agents of this channel and what they are doing", scope = "builtin", source = "builtin" },
     { name = "cancel", description = "Cancel the task of a topic, or all tasks", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "channel", description = "Open or create a channel, or list them", argument_hint = "[name]", scope = "builtin", source = "builtin" },
     { name = "fork", description = "Copy this channel, with its agents and what they know, to a new one", argument_hint = "[name]", scope = "builtin", source = "builtin" },
@@ -61,18 +62,17 @@ local BUILTIN_COMMANDS = {
     { name = "context", description = "Show what the next prompt of an agent will have", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "focus", description = "Show only one agent, or all again", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
     { name = "rename", description = "Give this channel another name", argument_hint = "name", scope = "builtin", source = "builtin" },
-    { name = "reply", description = "Reply in the thread of an answer", argument_hint = "#r1 text", scope = "builtin", source = "builtin" },
+    { name = "reply", description = "Reply to the agent of an answer, with a reference to it", argument_hint = "#r1 text", scope = "builtin", source = "builtin" },
     { name = "reset", description = "Give an agent a new session without its earlier messages", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "restore", description = "Bring back an archived channel", scope = "builtin", source = "builtin" },
     { name = "search", description = "Search all channels, also archived ones", argument_hint = "words from:agent in:channel since:3d until:2026-12-25", scope = "builtin", source = "builtin" },
-    { name = "star", description = "Keep this channel first in the list, or not any more", scope = "builtin", source = "builtin" },
     { name = "pin", description = "Put a text, an answer, or one of your messages in every prompt", argument_hint = "[#r1 | text]", scope = "builtin", source = "builtin" },
     { name = "unpin", description = "Take a pinned message out of the prompts", argument_hint = "[#r1 | all]", scope = "builtin", source = "builtin" },
-    { name = "resume", description = "Go on with tasks that were not finished when Neovim was closed", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
-    { name = "retry", description = "Try failed tasks again, with what waited for them", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
-    { name = "tasks", description = "Show running, waiting, and failed tasks", scope = "builtin", source = "builtin" },
+    { name = "retry", description = "Continue paused tasks, and try failed ones again", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
+    { name = "tasks", description = "Show the agents, and running, waiting, and failed tasks", scope = "builtin", source = "builtin" },
     { name = "recall", description = "Withdraw an answer or one of your messages, also from the agents' context", argument_hint = "[#r1]", scope = "builtin", source = "builtin" },
     { name = "remove", description = "End the session of an agent and take it out of the channel", argument_hint = "@topic", scope = "builtin", source = "builtin" },
+    { name = "workflow", description = "Give a goal to several agents, step by step as configured", argument_hint = "[name] [provider:agent] goal | stats [name]", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Archive the messages of this channel and give its agents new sessions", scope = "builtin", source = "builtin" },
   },
   codex = {
@@ -81,6 +81,7 @@ local BUILTIN_COMMANDS = {
     { name = "mode", description = "Switch sandbox/approval mode", scope = "builtin", source = "builtin" },
     { name = "help", description = "Show available commands and help", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Clear conversation context", scope = "builtin", source = "builtin" },
+    { name = "retry", description = "Send the last prompt again, if its turn did not finish", scope = "builtin", source = "builtin", chat_only = true },
     { name = "handoff", description = "Continue in a new chat, with a prompt drafted here", argument_hint = "[provider] goal", scope = "builtin", source = "builtin" },
     { name = "compact", description = "Summarize conversation to save context", scope = "builtin", source = "builtin" },
     { name = "diff", description = "Show git diff", scope = "builtin", source = "builtin" },
@@ -651,7 +652,9 @@ function M.get_command_entries(session)
   end
 
   for _, c in ipairs(M.get_builtin_commands(adapter)) do
-    add(c)
+    if not (c.chat_only and session.group) then
+      add(c)
+    end
   end
 
   if adapter == "agy" or adapter == "claude" then
@@ -1322,8 +1325,9 @@ local function complete_add_options(group, line, row0, col0, cb)
   if key == "role" then
     local items = {}
     for i, name in ipairs(given.role and {} or roles.names()) do
-      local permission = roles.get(name)
-      items[i] = item(name, col0 - #value, permission and permission.permission, i)
+      local role = roles.get(name)
+      local desc = role and type(role.permission) == "string" and role.permission or nil
+      items[i] = item(name, col0 - #value, desc, i)
     end
     cb(items)
     return true
@@ -1359,9 +1363,9 @@ local function complete_add_options(group, line, row0, col0, cb)
   return true
 end
 
-local NAMED_COMMANDS = { cancel = "every task", remove = "every agent", retry = "every failed task", resume = "every paused task", reset = "every agent", focus = "every agent", context = false }
+local NAMED_COMMANDS = { cancel = "every task", remove = "every agent", retry = "every paused or failed task", reset = "every agent", focus = "every agent", context = false }
 
----Topics to choose from, if the cursor is in the names after `/cancel`, `/remove`, `/retry`, or `/resume`.
+---Topics to choose from, if the cursor is in the names after `/cancel`, `/remove`, or `/retry`.
 ---@param group huddle.Group
 ---@param line string
 ---@param row0 integer
@@ -1395,7 +1399,7 @@ local function build_cancel_items(group, line, row0, col0, around)
       },
     }
   end
-  local open = cmd == "cancel" and group:cancellable() or (cmd == "retry" or cmd == "resume") and group:choices_for(cmd) or group:bots()
+  local open = cmd == "cancel" and group:cancellable() or cmd == "retry" and group:retry_choices() or group:agent_list()
   for _, entry in ipairs(open) do
     add(entry.name, entry.status, entry.text or entry.title)
   end
@@ -1502,10 +1506,49 @@ local function build_channel_items(group, line, row0, col0, around)
       label = channel.name,
       filterText = line:sub(start, start) == "#" and ("#" .. channel.name) or channel.name,
       kind = get_kinds().Reference,
-      labelDetails = { description = (channel.starred and "★ " or "") .. (channel.name == group.channel and "this channel" or channel.status) },
+      labelDetails = { description = channel.name == group.channel and "this channel" or channel.status },
       sortText = string.format("!%04d", i),
       textEdit = {
         newText = channel.name,
+        range = {
+          start = { line = row0, character = start - 1 },
+          ["end"] = { line = row0, character = col0 },
+        },
+      },
+    }
+  end
+  return items
+end
+
+---The workflows for a `/workflow name` that the cursor is in.
+---@param line string
+---@param row0 integer
+---@param col0 integer
+---@param around? { above: string[], below: string[] }
+---@return table[]? nil if the cursor is not in one
+local function build_workflow_items(line, row0, col0, around)
+  local start = line:sub(1, col0):match("^%s*/workflow%s+()%S*$")
+  if not start or vim.trim(table.concat(around and around.above or {})) ~= "" then
+    return nil
+  end
+  local workflows = require("huddle.workflows")
+  local items = {}
+  local names = workflows.names()
+  local has_stats = not vim.tbl_contains(names, "stats")
+  if has_stats then
+    names[#names + 1] = "stats"
+  end
+  for i, name in ipairs(names) do
+    local is_stats = has_stats and name == "stats"
+    items[i] = {
+      label = name,
+      filterText = name,
+      kind = get_kinds().Reference,
+      labelDetails = { description = is_stats and "Time, tokens and verdicts of the runs in this channel" or (workflows.get(name) or {}).description },
+      documentation = not is_stats and { kind = "plaintext", value = workflows.summary(name) } or nil,
+      sortText = string.format("!%04d", i),
+      textEdit = {
+        newText = name .. " ",
         range = {
           start = { line = row0, character = start - 1 },
           ["end"] = { line = row0, character = col0 },
@@ -1604,6 +1647,11 @@ function M.get_completions(session, line, row0, col0, callback, around)
   local channels = home and build_channel_items(group, line, row0, col0, around)
   if channels then
     callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = channels })
+    return nil
+  end
+  local workflows = home and build_workflow_items(line, row0, col0, around)
+  if workflows then
+    callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = workflows })
     return nil
   end
   local add = home and build_add_items(line, row0, col0)

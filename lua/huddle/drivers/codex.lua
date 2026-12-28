@@ -1,4 +1,5 @@
 local jsonrpc_mod = require("huddle.jsonrpc")
+local readonly = require("huddle.readonly")
 local util = require("huddle.util")
 
 local M = {}
@@ -676,11 +677,24 @@ function CodexDriver:_on_notification(method, params)
     self:_refresh_skills(true)
   elseif method == "thread/tokenUsage/updated" and type(params.tokenUsage) == "table" then
     local tu = params.tokenUsage
-    local used = type(tu.total) == "table" and tu.total.totalTokens or (type(tu.last) == "table" and tu.last.totalTokens or nil)
+    local last, total = type(tu.last) == "table" and tu.last or {}, type(tu.total) == "table" and tu.total or nil
+    local turn = nil
+    if total and self._active_turn_cb then
+      -- `total` is for the whole thread. The first one of a turn already has a request of the turn in it.
+      local before = self._usage_total or {}
+      local function since(key)
+        local base = before[key] or ((total[key] or 0) - (last[key] or 0))
+        return math.max(0, (total[key] or 0) - base)
+      end
+      turn = { input = since("inputTokens"), cached = since("cachedInputTokens"), output = since("outputTokens") }
+    end
+    -- Outside of a turn, such as after a resume, it is about earlier ones.
+    self._usage_total = total or self._usage_total
     self:_emit({
       type = "usage",
-      used = used,
+      used = last.totalTokens or (total and total.totalTokens),
       size = tu.modelContextWindow,
+      turn = turn,
     })
   elseif method == "error" and type(params.error) == "table" then
     local msg = tostring(params.error.message or "codex error")
@@ -853,6 +867,10 @@ end
 function CodexDriver:_on_server_request(method, params, respond)
   if method == "item/commandExecution/requestApproval" or method == "item/fileChange/requestApproval" then
     local is_cmd = method == "item/commandExecution/requestApproval"
+    if is_cmd and self._pcfg.auto_allow_reads and (params.kind or "command") == "command" and readonly.shell_command(params.command) then
+      respond({ decision = "accept" })
+      return
+    end
     local title = is_cmd and ("Command: " .. tostring(params.command or params.itemId))
       or ("File change: " .. tostring(params.reason or params.itemId))
     local options = {

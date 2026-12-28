@@ -1,4 +1,4 @@
----/focus, threads, unread answers, /context, /search, /reset, file conflicts, and /rename, /archive, /restore, /star.
+---/focus, /reply, unread answers, /context, /search, /reset, file conflicts, and /rename, /archive, /restore.
 local t = require("helpers")
 local bc = require("huddle")
 
@@ -8,7 +8,6 @@ local run_test = t.run_test
 local with_group = t.with_group
 local with_stubs = t.with_stubs
 
-local channels = require("huddle.channels")
 local search = require("huddle.search")
 local view_mod = require("huddle.view")
 
@@ -131,36 +130,21 @@ run_test("focus: the window starts at the top", function()
   end)
 end)
 
-run_test("threads: replies stand below their answer, fold, and give newcomers the discussion", function()
+run_test("reply: a message to the agent of an answer, with a reference to it", function()
   with_group(function(h)
     ask(h, "/add mock_claude:a one", "a", "ROOT")
     ask(h, "/add mock_codex:b two", "b", "LATER")
-    local p = ask(h, "/reply #r1 why?", "a", "BECAUSE")
-    has(p, "@a #r1 why?")
+    has(ask(h, "/reply #r1 why?", "a", "BECAUSE"), "@a #r1 why?")
     local text = h.text()
-    assert_true(text:find("BECAUSE", 1, true) < text:find("LATER", 1, true), "below the root: " .. text)
-    wait_for(function() return not h.v:is_cursor_in_prompt() end, 1000, "went to the thread")
+    assert_true(text:find("BECAUSE", 1, true) > text:find("LATER", 1, true), "in the order of time: " .. text)
 
-    -- A reply to a reply is in the same thread; b has not seen it so far.
-    p = ask(h, "/reply #r3 @b do you agree?", "b", "AGREED")
+    -- Others get only the answer that it is about.
+    local p = ask(h, "/reply #r3 @b do you agree?", "b", "AGREED")
     has(p, "BECAUSE")
-    has(p, "@a #r1 why?")
-    assert_true(h.g.messages[#h.g.messages].thread == 1, vim.inspect(h.g.messages[#h.g.messages]))
+    lacks(p, "ROOT")
     p = ask(h, "/reply #r1 /add mock_agy:c sum up", "c", "SUM")
     has(p, "ROOT")
-    has(p, "AGREED")
-    has(virt_text(h.v), "▾ 6 in thread")
-
-    h.v:goto_message(h.g:_answer(3))
-    press("za")
-    h.lacks("BECAUSE")
-    h.has("LATER")
-    assert_true(h.v:topic_at_cursor() == "a" and h.v._folds[1], "on the root")
-    h.v:focus_prompt(false)
-    h.v:_update_hint()
-    has(virt_text(h.v), "▸ 6 in thread")
-    h.v:goto_message(h.g:_answer(4))
-    h.has("AGREED")
+    lacks(p, "AGREED")
 
     -- With the key, in a window.
     h.v:goto_message(h.g:_answer(5))
@@ -169,11 +153,7 @@ run_test("threads: replies stand below their answer, fold, and give newcomers th
     press("<CR>")
     has(h.wait_prompt("c", 2), "@c #r5 thanks")
     h.done("c", "WELCOME")
-    assert_true(h.g:_answer(6).thread == 1, "same thread")
 
-    reopen(h)
-    text = h.text()
-    assert_true(text:find("WELCOME", 1, true) < text:find("LATER", 1, true), "after a restart: " .. text)
     refused(h, "/reply #r9 x", "there is no answer #r9")
     refused(h, "/reply x", "name the answer")
     h.say("/remove a")
@@ -181,55 +161,46 @@ run_test("threads: replies stand below their answer, fold, and give newcomers th
   end)
 end)
 
-run_test("threads: a newcomer gets the root, and recalling after a restart reaches all readers", function()
+run_test("reply: channels saved with threads are shown in the order of time", function()
+  with_group(function(h)
+    local path = h.g:path()
+    vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+    vim.fn.writefile(vim.tbl_map(vim.json.encode, {
+      { from = "user", text = "/add mock_claude:a one", to = { "a" }, names = { a = "mock_claude" }, uid = "1" },
+      { from = "a", id = 1, text = "ROOT", provider = "mock_claude", reply_to = "1" },
+      { from = "user", text = "LATER", uid = "2" },
+      { from = "user", text = "@a #r1 why?", to = { "a" }, names = { a = "mock_claude" }, uid = "3", thread = 1 },
+      { from = "a", id = 2, text = "BECAUSE", provider = "mock_claude", reply_to = "3", thread = 1 },
+    }), path)
+    reopen(h)
+    local text = h.text()
+    local root, later, because = text:find("ROOT", 1, true), text:find("LATER", 1, true), text:find("BECAUSE", 1, true)
+    assert_true(root and later and because and root < later and later < because, text)
+  end)
+end)
+
+run_test("recall: after a restart it reaches the agents that have read the message", function()
   with_group(function(h)
     local function reset_by_recall(text)
       local msg = vim.iter(h.g.messages):find(function(m) return m.text:find(text, 1, true) end)
       assert_true(msg and h.g:recall({ msg }), "recalled: " .. text)
-      local last = h.g.messages[#h.g.messages]
-      return last.reset or {}
+      return h.g.messages[#h.g.messages].reset or {}
     end
-    local function session(name)
-      h.g.members[name]:_on_event({ type = "session", session_id = "s-" .. name })
-    end
-    ask(h, "/add mock_claude:a one", "a", "ROOT")
-    ask(h, "/reply #r1 why?", "a", "SUB")
-    h.say("/add mock_agy:other")
-    h.say("/reply #r2 @b what do you think?")
-    h.v:clear_prompt()
-    h.say("/add mock_codex:b")
-    h.say("/reply #r2 @b what do you think?")
-    local p = h.wait_prompt("b", 1)
-    local root, asked, sub = p:find("ROOT", 1, true), p:find("why?", 1, true), p:find("SUB", 1, true)
-    assert_true(root and asked and sub and root < asked and asked < sub, p)
-    assert_true(select(2, p:gsub("SUB", "")) == 1, "only once: " .. p)
-    session("b")
-    h.done("b", "OPINION")
-
-    -- a gets a message but gives no answer; b reads it in the thread.
-    h.say("/reply #r1 @a WRONG")
-    h.wait_prompt("a", 3)
-    session("a")
-    h.g:cancel_task(h.g._running.a)
-    h.finish.a(nil, { stop_reason = "cancelled" })
-    vim.wait(40)
-    ask(h, "/reply #r1 @b go on", "b", "READ IT")
-    reopen(h)
-    assert_true(h.g._session_ids.a == "s-a" and h.g._session_ids.b == "s-b", vim.inspect(h.g._session_ids))
-    local names = reset_by_recall("WRONG")
-    assert_true(vim.deep_equal(names, { "a", "b" }), vim.inspect(names))
-    assert_true(not h.g._session_ids.a and not h.g._session_ids.b, "not resumed")
-
-    -- b has read this one in a turn that gave no answer, or that Neovim interrupted.
-    for i, how in ipairs({ "cancelled", "interrupted" }) do
+    ask(h, "/add mock_claude:other,mock_codex:b @b one", "b", "ROOT")
+    for i, how in ipairs({ "answered", "cancelled", "interrupted" }) do
       ask(h, "@b fresh" .. i, "b", "OK" .. i)
-      session("b")
-      h.say("/reply #r1 @other SECRET" .. i)
+      h.g.members.b:_on_event({ type = "session", session_id = "s-b" })
+      -- b is told what the other one is doing while it works.
+      h.say("@other SECRET" .. i)
       h.wait_prompt("other", 1)
+      h.say("@b and now" .. i)
+      local p = h.prompts.b[#h.prompts.b]
+      wait_for(function() p = h.prompts.b[#h.prompts.b] return p:find("and now" .. i, 1, true) end, 1000, "prompt")
+      has(p, "SECRET" .. i)
       h.done("other", "x")
-      h.say("/reply #r1 @b and now" .. i)
-      h.wait_prompt("b", 2)
-      if how == "cancelled" then
+      if how == "answered" then
+        h.done("b", "READ IT")
+      elseif how == "cancelled" then
         h.g:cancel_task(h.g._running.b)
         h.finish.b(nil, { stop_reason = "cancelled" })
         vim.wait(40)
@@ -240,6 +211,7 @@ run_test("threads: a newcomer gets the root, and recalling after a restart reach
       reopen(h)
       assert_true(h.g._session_ids.b == "s-b", how)
       assert_true(vim.tbl_contains(reset_by_recall("SECRET" .. i), "b"), how)
+      assert_true(not h.g._session_ids.b, "not resumed")
     end
   end)
 end)
@@ -360,6 +332,33 @@ run_test("reset: an agent starts again without its messages, but keeps its role 
   end)
 end)
 
+run_test("reset: nothing is reset if one of the agents cannot start a new session", function()
+  local providers = require("huddle.config").options.providers
+  for _, broken in ipairs({ { adapter = "codex", cmd = { "/no/such/cli" } }, false }) do
+    with_group(function(h)
+      ask(h, "/add mock_claude:a one", "a", "FIRST")
+      ask(h, "/add mock_codex:b two", "b", "SECOND")
+      local a, b, count = h.g.members.a, h.g.members.b, #h.g.messages
+      local states = { a.state, b.state }
+      local saved = providers.mock_codex
+      providers.mock_codex = broken or nil
+      local ok, err = pcall(function()
+        refused(h, "/reset all", "b cannot start a new session, so nothing was reset")
+        assert_true(h.g.members.a == a and h.g.members.b == b, "the sessions are kept")
+        assert_true(a.state == states[1] and b.state == states[2], "and not stopped")
+        assert_true(#h.g.messages == count, "no /reset in the channel")
+        assert_true(h.g:has_context("a") and h.g:has_context("b"), "the context is kept")
+        h.say("/reset a")
+        assert_true(h.g.members.a ~= a and not h.g:has_context("a"), "the other one can be reset")
+      end)
+      providers.mock_codex = saved
+      assert_true(ok, tostring(err))
+      h.say("/reset b")
+      assert_true(h.g.members.b ~= b and #h.g.members.b.blocks == 0, "works again with the CLI")
+    end)
+  end
+end)
+
 run_test("conflicts: two agents that edit one file at the same time", function()
   with_group(function(h)
     local file = h.cwd .. "/x.lua"
@@ -438,7 +437,7 @@ run_test("search: words, agents, times, and channels, also in the archive", func
   end)
 end)
 
-run_test("channels: rename, star, archive, and restore", function()
+run_test("channels: rename, order, archive, and restore", function()
   with_group(function(h)
     refused(h, "/rename x", "main keeps its name")
     refused(h, "/archive", "main cannot be archived")
@@ -457,13 +456,11 @@ run_test("channels: rename, star, archive, and restore", function()
     refused(h, "/rename new", "agents are working")
     refused(h, "/archive", "unfinished tasks")
     h.done("a", "TWO")
-    h.say("/star")
     refused(h, "/rename main", "already")
     h.say("/rename 新的")
     assert_true(h.g.channel == "新的" and h.v._channel == "新的", h.g.channel)
     has(vim.api.nvim_buf_get_name(h.v.buf), "huddle://channel-新的/")
     assert_true(vim.deep_equal(vim.tbl_map(function(c) return c.name end, view_mod.channels(h.cwd)), { "main", "新的" }), vim.inspect(view_mod.channels(h.cwd)))
-    assert_true(channels.starred(h.cwd)["新的"] and not channels.starred(h.cwd).old, "the star moves too")
     local p = ask(h, "@a three", "a", "THREE")
     has(p, "This channel is called 新的 now")
     lacks(ask(h, "@a four", "a", "FOUR"), "is called")
@@ -471,10 +468,19 @@ run_test("channels: rename, star, archive, and restore", function()
     bc.open_channel({ cwd = h.cwd, channel = "aaa" })
     table.insert(h.views, view_mod.get(vim.api.nvim_get_current_buf()))
     vim.api.nvim_set_current_buf(h.v.buf)
-    assert_true(view_mod.channels(h.cwd)[2].name == "新的", "starred first")
+    -- After main, the one that was used last comes first.
+    local function names()
+      return vim.tbl_map(function(c) return c.name end, view_mod.channels(h.cwd))
+    end
+    view_mod.get(h.views[#h.views].buf).session:send_prompt("a note")
+    vim.uv.fs_utime(h.group.log_path(h.cwd, "aaa"), 1000, 1000)
+    assert_true(vim.deep_equal(names(), { "main", "新的", "aaa" }), vim.inspect(names()))
+    vim.uv.fs_utime(h.group.log_path(h.cwd, "aaa"), 4e9, 4e9)
+    assert_true(vim.deep_equal(names(), { "main", "aaa", "新的" }), vim.inspect(names()))
+    vim.uv.fs_utime(h.group.log_path(h.cwd, "aaa"), 1000, 1000)
     local labels
     with_stubs(vim.ui, { select = function(items, opts) labels = vim.tbl_map(opts.format_item, items) end }, function() view_mod.select_channel(h.cwd) end)
-    has(labels[2], "★ #新的 — ")
+    has(labels[2], "#新的 — ")
     has(labels[2], "a: FOUR")
 
     h.say("/archive")
@@ -513,18 +519,18 @@ run_test("channels: rename, star, archive, and restore", function()
   end)
 end)
 
-run_test("threads: a new session with an old name gets the root that the name wrote", function()
+run_test("reply: a new session with an old name gets the answer that the name wrote", function()
   for _, how in ipairs({ "reset", "remove", "reset while queued" }) do
     with_group(function(h)
       local function count(text, part)
         return select(2, text:gsub(part, ""))
       end
       ask(h, "/add mock_claude:a one", "a", "ROOT")
-      ask(h, "/reply #r1 /add mock_codex:b explain", "b", "SUB")
+      h.say("/add mock_codex:b")
       if how == "reset while queued" then
         h.say("@b work")
-        h.wait_prompt("b", 2)
-        h.say("/reply #r2 @a after:b go on")
+        h.wait_prompt("b", 1)
+        h.say("/reply #r1 @a after:b go on")
         h.say("/reset a")
         h.done("b", "WORKED")
       else
@@ -534,20 +540,19 @@ run_test("threads: a new session with an old name gets the root that the name wr
           h.say("/remove a")
           h.say("/add mock_agy:a")
         end
-        h.say("/reply #r2 @a go on")
+        h.say("/reply #r1 @a go on")
       end
       local p = h.wait_prompt("a", 2)
-      assert_true(count(p, "ROOT") == 1 and count(p, "SUB") == 1, how .. ": " .. p)
-      assert_true(p:find("ROOT", 1, true) < p:find("SUB", 1, true), how .. ": " .. p)
+      assert_true(count(p, "ROOT") == 1, how .. ": " .. p)
       h.g.members.a:_on_event({ type = "session", session_id = "s-a" })
       h.done("a", "MORE")
 
       -- The session knows it now, also after a restart, so it is not sent again but a recall reaches it.
-      p = ask(h, "/reply #r2 @a and then?", "a", "THEN")
+      p = ask(h, "@a and then?", "a", "THEN")
       lacks(p, "ROOT")
       reopen(h)
       assert_true(h.g._session_ids.a == "s-a", how)
-      p = ask(h, "/reply #r2 @a at last?", "a", "LAST")
+      p = ask(h, "@a at last?", "a", "LAST")
       lacks(p, "ROOT")
       assert_true(h.g:recall({ h.g:_answer(1) }), how)
       assert_true(vim.tbl_contains(h.g.messages[#h.g.messages].reset or {}, "a"), how .. ": recall reaches a")

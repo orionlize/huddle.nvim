@@ -62,8 +62,8 @@ local view_seq = 0
 ---@field private _unloaded_prompt? string[] the unsent prompt, from when the buffer is unloaded until it is set up again
 ---@field private _relist? boolean the buffer was unloaded, and is listed again when it is shown
 ---@field private _tasks_panel? { win: integer, close: fun(), refresh: fun() } the window of `/tasks`
+---@field private _open table<string, true> channel: runs of workflows, and their messages and tasks, that are not folded
 ---@field private _focus? string channel: the only agent that is shown
----@field private _folds table<integer, boolean> channel: folded threads, by id of the answer they are about
 ---@field private _read_seq integer channel: `seq` of the last task that was over while the channel was visible
 ---@field private _unread? { id: string, count: integer } channel: where the unread answers start
 ---@field private _unseen? boolean a turn ended while the chat was not visible
@@ -178,6 +178,7 @@ local function attach_view(buf, buf_name, fields, warm_client)
     _restore_pending = false,
     _restore_snap = false,
     _ranges = {},
+    _open = {},
     _anim_targets = {},
     _titles = {},
     _title_marks = {},
@@ -191,7 +192,6 @@ local function attach_view(buf, buf_name, fields, warm_client)
     _closed = false,
     _logs = {},
     _saved_logs = {},
-    _folds = {},
     _read_seq = 0,
   }, View)
   for key, value in pairs(fields) do
@@ -334,7 +334,7 @@ end
 
 ---The channels of a directory: the main one, those with messages, and those that are open.
 ---@param cwd? string
----@return { name: string, status: string, starred?: boolean }[] main one first, then those with a star
+---@return { name: string, status: string, used: number }[] main one first, then the last used
 function M.channels(cwd)
   cwd = vim.fs.normalize(cwd or vim.fn.getcwd())
   local views, names = {}, { group_mod.MAIN }
@@ -350,12 +350,17 @@ function M.channels(cwd)
     end
   end
   vim.iter(group_mod.saved_channels(cwd)):each(add)
-  local starred = channels_mod.starred(cwd)
+  local used = {}
+  for _, name in ipairs(names) do
+    -- The log is written with each message. A channel without one was only opened, in this Neovim.
+    local stat = vim.uv.fs_stat(group_mod.log_path(cwd, name))
+    used[name] = stat and stat.mtime.sec + stat.mtime.nsec / 1e9 or math.huge
+  end
   table.sort(names, function(a, b)
     if (a == group_mod.MAIN) ~= (b == group_mod.MAIN) then
       return a == group_mod.MAIN
-    elseif starred[a] ~= starred[b] then
-      return starred[a] == true
+    elseif used[a] ~= used[b] then
+      return used[a] > used[b]
     end
     return a < b
   end)
@@ -376,7 +381,7 @@ function M.channels(cwd)
         status[#status + 1] = "new answers"
       end
     end
-    return { name = name, status = table.concat(status, ", "), starred = starred[name] }
+    return { name = name, status = table.concat(status, ", "), used = used[name] }
   end, names)
 end
 
@@ -408,7 +413,7 @@ function M.select_channel(cwd)
       if not item.name then
         return item.archived and "Archived channels..." or "New channel..."
       end
-      local parts = { (item.starred and "★ " or "") .. "#" .. item.name }
+      local parts = { "#" .. item.name }
       if item.status ~= "" then
         parts[#parts + 1] = item.status
       end
@@ -589,7 +594,7 @@ function View:_task_range_at(row0)
   end
   for _, r in ipairs(self._ranges) do
     local owner = self.session.turn_of[r.block_id]
-    if owner and owner.id == r.block_id and (row0 == r.anchor_row or row0 == r.title_row) then
+    if owner and (r.step or owner.id == r.block_id) and (row0 == r.anchor_row or row0 == r.title_row) then
       return r
     end
   end
@@ -603,7 +608,8 @@ function View:topic_at_cursor()
     return nil
   end
   local range = self:_task_range_at(vim.api.nvim_win_get_cursor(0)[1] - 1)
-  return range and self.session.turn_of[range.block_id].name
+  local task = range and self.session.turn_of[range.block_id]
+  return task and not task.bot and task.name or nil
 end
 
 ---Put the cursor where the agent started to work on an answer.
@@ -850,7 +856,7 @@ end
 function View:cancel_at_cursor()
   if self._log_of then
     if not self.session.removed then
-      self._log_of.session:cancel_topic(self.session.group_name)
+      self._log_of.session:cancel_topic(self.session.group_key or self.session.group_name)
     end
     return
   end
@@ -881,6 +887,8 @@ end
 ---Open the log of the agent of a task, where it started to work on it.
 ---@param task huddle.GroupTask
 function View:open_log(task)
+  -- The summary of a workflow has the log of the step that wrote it.
+  task = task.source or task
   if not task.member then
     if task.log_url then
       self:_open_saved_log(task)
@@ -920,47 +928,129 @@ function View:show()
   end
 end
 
----In a channel, the blocks that are shown: not those in folded threads, and with a focus only what is about that agent.
+---What a block of a run is opened by: the message, or the task with all its blocks.
+---@param block_id string
+---@return string
+function View:_open_key(block_id)
+  local task = self.session.turn_of[block_id]
+  return task and task.id or block_id
+end
+
+---Whether only the line of its step stands for a block of a run.
+---@param block_id string
+---@return boolean
+function View:_is_folded(block_id)
+  local card, task = self.session.card_of[block_id], self.session.turn_of[block_id]
+  if not card or self._open[card.id] or self._open[self:_open_key(block_id)] then
+    return false
+  end
+  -- The user has to see what waits for an answer.
+  return not task or not (task == card.answer or (task.state == "running" and task.member.pending_permissions[1]))
+end
+
+---The blocks of a channel, with a card for each run of a workflow instead of the messages and answers of its steps.
+---@return huddle.Block[]? nil for all
+function View:_blocks_with_cards()
+  if next(self.session.card_of) == nil then
+    return nil
+  end
+  local out, shown = {}, {}
+  for _, blk in ipairs(self.session.blocks) do
+    local card = self.session.card_of[blk.id]
+    if card and not shown[card] then
+      shown[card] = true
+      card.title.expanded = self._open[card.id]
+      vim.list_extend(out, { card.goal, card.title })
+      for _, step in ipairs(self._open[card.id] and {} or card.steps) do
+        out[#out + 1] = step.block
+      end
+    end
+    if not self:_is_folded(blk.id) then
+      out[#out + 1] = blk
+    end
+  end
+  return out
+end
+
+---In a channel, the blocks that are shown: with a focus only what is about that agent.
 ---@return huddle.Block[]? nil for all
 function View:_visible_blocks()
-  local focus, folds = self._focus, self._folds
-  if not self._group or (not focus and next(folds) == nil) then
+  local focus = self._focus
+  if not self._group then
     return nil
+  elseif not focus then
+    return self:_blocks_with_cards()
   end
   return vim.tbl_filter(function(blk)
     local task = self.session.turn_of[blk.id]
     if task and task.state == "running" and task.member.pending_permissions[1] then
       -- The user has to see what waits for an answer.
       return true
-    elseif blk.thread and folds[blk.thread] then
-      return false
-    elseif not focus then
-      return true
     elseif task then
-      return task.name == focus
+      return not task.bot and task.name == focus
     elseif blk.kind == "user" then
-      return #(blk.to or {}) == 0 or vim.list_contains(blk.to, focus)
+      return not self.session.card_of[blk.id] and (#(blk.to or {}) == 0 or vim.list_contains(blk.to, focus))
     end
     return blk.level ~= "info"
   end, self.session.blocks)
 end
 
----Make sure that a block is shown: unfold its thread, and leave the focus if it hides the block.
+---Make sure that a block is shown: leave the focus if it hides the block, and open it if it is folded.
 ---@param block_id string
+---@return string block_id the line of its step if there is nothing more to see yet
 function View:_reveal(block_id)
   local function is_visible()
     return vim.iter(self:_visible_blocks() or self.session.blocks):any(function(blk)
       return blk.id == block_id
     end)
   end
-  for _, blk in ipairs(self.session.blocks) do
-    if blk.id == block_id and blk.thread then
-      self._folds[blk.thread] = nil
-    end
-  end
   if self._focus and not is_visible() then
     self._focus = nil
   end
+  if not self._focus and self:_is_folded(block_id) then
+    local task = self.session.turn_of[block_id]
+    if task and not task.output then
+      return "step_" .. task.id
+    end
+    self._open[self:_open_key(block_id)] = true
+  end
+  return block_id
+end
+
+---In a channel, open or close the run or the step of a workflow at the cursor.
+---@return boolean
+function View:_toggle_card_at_cursor()
+  if not self._group or self._focus then
+    return false
+  end
+  local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local range
+  for _, r in ipairs(self._ranges) do
+    if row0 >= (r.title_row or r.start_row) and row0 <= r.end_row then
+      range = r
+    end
+  end
+  if not range then
+    return false
+  end
+  local id, key = range.block_id, nil
+  if range.step then
+    local task = self.session.turn_of[id]
+    if not task or not task.output then
+      util.notify("this step has no answer", vim.log.levels.INFO)
+      return true
+    end
+    key = task.id
+  else
+    local run = id:match("^run_(.*)") or id:match("^fold_(.*)")
+    key = run or self:_open_key(id)
+    if not run and not self._open[key] then
+      return false
+    end
+  end
+  self._open[key] = not self._open[key] or nil
+  self:render_now()
+  return true
 end
 
 ---In a channel, show only one agent from the top, or all.
@@ -1018,46 +1108,12 @@ function View:toggle_focus_at_cursor()
   end
 end
 
----In a channel, fold or unfold the thread of the title at the cursor.
----@return boolean
-function View:toggle_thread_at_cursor()
-  if not self._group then
-    return false
-  end
-  local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
-  local found
-  for _, title in ipairs(self._titles) do
-    if row0 >= title.row and row0 <= title.last_row then
-      found = title.block_id
-    end
-  end
-  for _, blk in ipairs(self.session.blocks) do
-    if blk.id == found then
-      local task = self.session.turn_of[blk.id]
-      local root = blk.thread or (blk.replies and task and task.reply_id)
-      if not root then
-        return false
-      end
-      self._folds[root] = not self._folds[root] or nil
-      for _, other in pairs(self.session.turn_of) do
-        if self._folds[root] and other.reply_id == root then
-          self:goto_block(other.id)
-          return true
-        end
-      end
-      self:render_now(nil, false, true)
-      return true
-    end
-  end
-  return false
-end
-
 ---When the channel is shown again: put the cursor on the first answer that came meanwhile.
 function View:_show_unread()
   local tasks = {}
   for _, blk in ipairs(self.session.blocks) do
     local task = self.session.turn_of[blk.id]
-    if task and task.id == blk.id and (task.seq or 0) > self._read_seq and not task.resumed_by and task.outcome ~= "cancelled" then
+    if task and task.id == blk.id and (task.seq or 0) > self._read_seq and not task.resumed_by and task.outcome ~= "cancelled" and task.outcome ~= "skipped" and not self:_is_folded(blk.id) then
       tasks[#tasks + 1] = task
     end
   end
@@ -1146,7 +1202,7 @@ end
 ---@param block_id string
 function View:goto_block(block_id)
   self:show()
-  self:_reveal(block_id)
+  block_id = self:_reveal(block_id)
   -- The rows have to be those of the current text.
   self:render_now()
   for _, r in ipairs(self._ranges) do
@@ -1205,21 +1261,29 @@ end
 
 ---In a channel, reply to the topic of the title at the cursor in a small window. The prompt is not used.
 ---Text that is not sent is there again the next time.
----@param in_thread? boolean reply to the answer of the title, in its thread
-function View:reply_at_cursor(in_thread)
+---@param to_answer? boolean refer to the answer of the title
+function View:reply_at_cursor(to_answer)
   local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
   local range = self:_task_range_at(row0)
   if not range then
     return
   end
   local session = self.session
-  local name, answer = session.turn_of[range.block_id].name, session.turn_of[range.block_id].reply_id
+  local task = session.turn_of[range.block_id]
+  local name, answer = task.name, task.reply_id
   local mention = "@" .. name
-  if in_thread and not answer then
+  if to_answer and not answer then
     util.notify("this task has no answer to reply to yet", vim.log.levels.INFO)
     return
   end
-  local draft_key = in_thread and "#r" .. answer or name
+  local draft_key = to_answer and "#r" .. answer or name
+  if task.summary_of then
+    util.notify(string.format("#r%d is the result of the workflow %s; refer to it in a message to an agent of this channel", answer, name), vim.log.levels.INFO)
+    return
+  elseif task.bot then
+    util.notify(name .. " is an internal workflow agent; mention an agent of this channel", vim.log.levels.INFO)
+    return
+  end
   if not session.topics[name] then
     util.notify(name .. " was removed from this channel", vim.log.levels.INFO)
     return
@@ -1247,7 +1311,7 @@ function View:reply_at_cursor(in_thread)
     height = 1,
     style = "minimal",
     border = "rounded",
-    title = in_thread and string.format(" %s · thread of #r%d ", name, answer) or string.format(" %s · quick reply ", name),
+    title = to_answer and string.format(" %s · reply to #r%d ", name, answer) or string.format(" %s · quick reply ", name),
     footer = " ↵ send · <C-j> new line · <Esc><Esc> keep ",
   })
   local color = self._agent_groups[name]
@@ -1286,7 +1350,7 @@ function View:reply_at_cursor(in_thread)
       -- The text would be a note.
       ok, err = false, name .. " was removed from this channel"
     end
-    if ok and in_thread then
+    if ok and to_answer then
       ok, err = session:reply(answer, text)
     elseif ok then
       ok, err = session:send_prompt(with_mention(mention, text))
@@ -1387,12 +1451,28 @@ function View:_create_session(warm_client)
     end,
     auth_hint = self._auth_hint,
     warm_client = warm_client,
-    on_member = function(member, old)
+    on_member = function(member, old, continued)
       local log = old and self._logs[old]
       if log and not log._closed and vim.api.nvim_buf_is_valid(log.buf) then
         self._logs[old], self._logs[member] = nil, log
+        if not continued then
+          member.log_url = old.log_url
+          if old.log_url and #old.blocks > 0 then
+            view_seq = view_seq + 1
+            old.log_url = string.format("huddle://%s/%d", (old.group_name:gsub("[^%w_.\128-\255-]", "-")), view_seq)
+          end
+        end
         log.session = member
         log:render_now()
+        if not continued and #member.blocks == 0 then
+          for _, win in ipairs(vim.fn.win_findbuf(log.buf)) do
+            if vim.api.nvim_win_is_valid(win) then
+              pcall(vim.api.nvim_win_call, win, function()
+                vim.fn.winrestview({ topline = 1, topfill = 0, leftcol = 0, skipcol = 0 })
+              end)
+            end
+          end
+        end
       else
         self:_create_log(member)
       end
@@ -1460,7 +1540,10 @@ function View:load_session(opts)
     util.notify("unknown provider: " .. tostring(provider_name), vim.log.levels.ERROR)
     return false
   end
-  local resolved, resolve_err = providers.resolve(provider_name, provider_cfg)
+  local resolved, resolve_err = opts.resolved, nil
+  if not resolved then
+    resolved, resolve_err = providers.resolve(provider_name, provider_cfg)
+  end
   if not resolved then
     discard_warm()
     util.notify(resolve_err or ("failed to resolve provider: " .. tostring(provider_name)), vim.log.levels.ERROR)
@@ -1507,6 +1590,112 @@ function View:load_session(opts)
   return true
 end
 
+---@return boolean whether this is a single chat whose CLI is gone, because it crashed, did not start, or was stopped
+function View:_is_disconnected()
+  return not self._group and not self._log_of and (self.session.state == "stopped" or self.session.state == "error")
+end
+
+---Start the CLI of a single chat again, in the same session if it has one.
+---@param text string prompt to send then; it stays in the prompt area if the CLI does not start
+---@return boolean, string? err
+function View:_reconnect(text)
+  local old = self.session
+  local has_turns = vim.iter(old.blocks):any(function(blk)
+    return blk.kind == "user"
+  end)
+  -- With the settings it was opened with: a review must not get more rights.
+  local ok = self:load_session({ provider = self._provider_name, resolved = self._resolved, cwd = self._cwd, load_session_id = has_turns and old.session_id or nil })
+  if not ok then
+    return false, "could not start " .. self._provider_name
+  end
+  self:_set_prompt(text)
+  if old.options_changed then
+    -- The mode may have been a stricter one.
+    self.session:add_notice("warn", "The CLI was started again, with the model, effort, and mode that the chat was opened with. Check them, then send your message")
+  else
+    self._initial_prompt = text
+    if self.session:is_started() then
+      self:_send_initial_prompt()
+    end
+  end
+  return true
+end
+
+---Send the last prompt of a single chat again, if its turn did not finish.
+---@return boolean, string? err
+function View:_retry_last()
+  local session = self.session
+  local text
+  for i = #session.blocks, 1, -1 do
+    if session.blocks[i].kind == "user" and not session.blocks[i].steer then
+      text = session.blocks[i].text
+      break
+    end
+  end
+  if session:is_busy() then
+    return false, "the turn is still running"
+  elseif not text then
+    return false, "there is no prompt to retry"
+  elseif session.last_outcome ~= "failed" and session.last_outcome ~= "cancelled" then
+    return false, "the last turn is done; send a new message to go on"
+  end
+  if self:_is_disconnected() then
+    -- After submit() is done with this buffer.
+    vim.schedule(function()
+      if not self._closed and self.session == session then
+        self:_reconnect(text)
+      end
+    end)
+    return true
+  end
+  return session:send_prompt(text)
+end
+
+---What the user has sent here, oldest first.
+---@return string[]
+function View:_sent_texts()
+  local out = {}
+  local function add(text)
+    if text and vim.trim(text) ~= "" and text ~= out[#out] then
+      out[#out + 1] = text
+    end
+  end
+  if self._group then
+    for _, msg in ipairs(self.session.messages) do
+      if msg.from == "user" and not group_mod.is_control(msg) and not msg.recalled then
+        add(msg.text)
+      end
+    end
+  else
+    for _, blk in ipairs(self.session.blocks) do
+      add(blk.kind == "user" and blk.text or nil)
+    end
+  end
+  return out
+end
+
+---Put an older or newer message of the user in the prompt. What was typed there comes back after the newest.
+---@param dir -1|1
+function View:browse_input(dir)
+  if self._edit then
+    return
+  end
+  local text, state = self:get_prompt_text(), self._browsing
+  if not state or state.shown ~= text then
+    local texts = self:_sent_texts()
+    state = { texts = texts, at = #texts + 1, draft = text }
+  end
+  local at = state.at + dir
+  if at < 1 or at > #state.texts + 1 then
+    return
+  end
+  state.at = at
+  self:_set_prompt(state.texts[at] or state.draft)
+  state.shown = self:get_prompt_text()
+  self._browsing = state
+  self:focus_prompt(false)
+end
+
 ---Start a fresh CLI session and clear the chat transcript in the Neovim buffer.
 ---In a channel this also archives the saved messages and ends all agent sessions. The agents stay, with new sessions.
 function View:clear()
@@ -1531,7 +1720,7 @@ function View:clear()
   end
   self._initial_prompt = nil
   self._edit = nil
-  self._folds, self._read_seq, self._unread = {}, 0, nil
+  self._read_seq, self._unread, self._open = 0, nil, {}
   if self._timer then
     pcall(function()
       self._timer:stop()
@@ -1796,15 +1985,21 @@ function View:_action_hints(title)
   end
   local task = session.turn_of[title.block_id]
   if task then
-    if task.member or task.log_url then
+    local writer = task.source or task
+    if writer.member or writer.log_url then
       add(km.send, "log")
     end
-    if session.topics[task.name] then
+    if not task.bot and session.topics[task.name] then
       add(km.mention_topic, "reply")
+    end
+    if vim.startswith(title.block_id, "step_") and task.output then
+      add(km.toggle_block, self._open[task.id] and "fold" or "answer")
     end
     if task.reply_id and task.detail ~= "Recalled" then
       add(km.refer_answer, "ref")
-      add(km.reply_thread, "thread")
+      if not task.bot and session.topics[task.name] then
+        add(km.reply_answer, "reply to it")
+      end
     end
     if task.paused then
       add(km.retry, "resume")
@@ -1930,6 +2125,8 @@ function View:_composer_header()
   local send_hint = send and (" · " .. send .. " send") or ""
   if self._group then
     return { { "#" .. self._channel, "HuddlePromptHeader" }, { " · @ mention · # ref · /add bot" .. send_hint, meta } }, right
+  elseif self._log_of and self.session.workflow_bot then
+    return { { "Log of " .. (self.session.group_name or self.session.provider_name), "HuddlePromptHeader" }, { " · internal workflow agent", meta } }, right
   end
   return { { "Message " .. (self.session.group_name or self.session.provider_name), "HuddlePromptHeader" }, { send_hint, meta } }, right
 end
@@ -2053,6 +2250,22 @@ function View:schedule_render()
   end)
 end
 
+---Scroll back if the text got shorter and leaves empty rows below it, for example when a long permission request is
+---answered. Neovim keeps the first row of the window, so the transcript would be out of sight.
+---@param win integer
+local function fill_window(win)
+  vim.api.nvim_win_call(win, function()
+    local view = vim.fn.winsaveview()
+    if view.topline == 1 or vim.api.nvim_win_text_height(win, { start_row = view.topline - 1 }).all >= vim.api.nvim_win_get_height(win) then
+      return
+    end
+    local cursor = vim.api.nvim_win_get_cursor(win)
+    vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(0), 0 })
+    vim.cmd("normal! zb")
+    vim.api.nvim_win_set_cursor(win, cursor)
+  end)
+end
+
 ---@param override_prompt_lines? string[]
 ---@param snap_to_prompt? boolean
 ---@param preserve_cursor? boolean
@@ -2113,7 +2326,6 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
       channel = self:_channel_session(),
       blocks = self:_visible_blocks(),
       focus = self._focus,
-      folds = self._folds,
       unread = self._unread,
     })
   local same_rows = 0 -- lines at the start that are not replaced
@@ -2291,6 +2503,9 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
         local target_row = math.min(total_lines, math.max(new_sep_row + 3, st.row0 + delta + 1))
         local line_len = #(vim.api.nvim_buf_get_lines(self.buf, target_row - 1, target_row, false)[1] or "")
         pcall(vim.api.nvim_win_set_cursor, st.win, { target_row, math.min(st.col, line_len) })
+        if delta < 0 then
+          fill_window(st.win)
+        end
       elseif task_rows[st.win] then
         for _, r in ipairs(ranges) do
           if r.block_id == task_rows[st.win].id then
@@ -2438,7 +2653,7 @@ end
 ---@param dir 1|-1
 function View:jump(target, dir)
   local blocks = {}
-  for _, blk in ipairs(self.session.blocks) do
+  for _, blk in ipairs(self:_visible_blocks() or self.session.blocks) do
     blocks[blk.id] = blk
   end
   local rows = {}
@@ -2553,6 +2768,9 @@ end
 
 ---@return boolean
 function View:toggle_block_at_cursor()
+  if self:_toggle_card_at_cursor() then
+    return true
+  end
   local r = self:_collapsible_at()
   if not r then
     return false
@@ -2611,24 +2829,12 @@ function View:is_cursor_in_prompt()
   return self:is_row_in_prompt(row0)
 end
 
----List the agents of a channel with what they are doing. The chosen one is mentioned in the prompt of the channel.
-function View:select_bot()
-  local session = self.session
-  vim.ui.select(session:bots(), {
-    prompt = "Agents in #" .. self._channel,
-    format_item = function(bot)
-      local name = bot.name:find("#", 1, true) and bot.name or string.format("%s (%s)", bot.name, bot.provider)
-      name = bot.options and string.format("%s [%s]", name, bot.options) or name
-      return name .. " — " .. bot.status .. (bot.title ~= "" and (" — " .. bot.title) or "")
-    end,
-  }, function(bot)
-    if not bot or self._closed or self.session ~= session then
-      return
-    end
-    show_buf(self.buf)
-    self:append_prompt_text("@" .. bot.name .. " ")
-    self:focus_prompt(false)
-  end)
+---Mention an agent in the prompt of the channel.
+---@param name string
+function View:mention(name)
+  show_buf(self.buf)
+  self:append_prompt_text("@" .. name .. " ")
+  self:focus_prompt(false)
 end
 
 ---In the log of an agent, give the agent a command of its CLI.
@@ -2662,15 +2868,43 @@ function View:_handle_slash_command(trimmed)
   cmd = cmd:lower()
   if self._log_of and self.session.removed then
     return true, self.session.group_name .. " was removed from the channel"
+  elseif self._log_of and self.session.workflow_bot then
+    return true, self.session.group_name .. " is an internal workflow agent"
   end
   if cmd == "clear" and rest == "" then
     if self._log_of then
       -- To the agent it is the same, and the channel keeps its messages.
       local ok, err = self._log_of.session:reset_named(self.session.group_name)
+      if ok then
+        local fresh = self._log_of.session.members[self.session.group_name]
+        local log = fresh and self._log_of._logs[fresh]
+        if log and log ~= self then
+          -- After submit() is done with this buffer.
+          vim.schedule(function()
+            if not log._closed and vim.api.nvim_buf_is_valid(log.buf) then
+              show_buf(log.buf)
+              log:render_now()
+              log:focus_prompt(false)
+            end
+          end)
+        end
+      end
       return true, not ok and err or nil
     end
     self:clear()
     return true
+  end
+  if cmd == "retry" and not self._group and not self._log_of then
+    local is_own = vim.iter(self.session.commands or {}):any(function(entry)
+      return entry.name == "retry"
+    end)
+    if not is_own then
+      if rest ~= "" then
+        return true, "/retry takes no arguments; it sends the last prompt again"
+      end
+      local ok, err = self:_retry_last()
+      return true, not ok and err or nil
+    end
   end
   if cmd == "channel" and self._group then
     local channel, err = group_mod.channel_name(rest)
@@ -2701,19 +2935,8 @@ function View:_handle_slash_command(trimmed)
     local ok, err = self.session:send_prompt(trimmed)
     return true, not ok and err or nil
   end
-  if cmd == "bots" and self._group then
-    if rest ~= "" then
-      return true, "/bots takes no arguments"
-    elseif #self.session:bots() == 0 then
-      return true, "there is no agent in this channel yet; use /add to open one"
-    end
-    -- After submit() is done with this buffer.
-    vim.schedule(function()
-      if not self._closed then
-        self:select_bot()
-      end
-    end)
-    return true
+  if channel_commands.REPLACED[cmd] and self._group then
+    return true, string.format("there is no /%s any more; %s", cmd, channel_commands.REPLACED[cmd])
   end
   if cmd == "recall" and self._group then
     if rest ~= "" then
@@ -2767,7 +2990,7 @@ function View:_handle_slash_command(trimmed)
     end)
     return true
   end
-  if (cmd == "cancel" or cmd == "remove" or cmd == "retry" or cmd == "resume") and self._group then
+  if (cmd == "cancel" or cmd == "remove" or cmd == "retry") and self._group then
     local ok, err = self.session[cmd .. "_named"](self.session, rest)
     return true, not ok and err or nil
   end
@@ -2837,9 +3060,19 @@ function View:submit()
     ok, err = trimmed ~= "", "message is empty"
     if self.session.removed then
       ok, err = false, self.session.group_name .. " was removed from the channel"
+    elseif self.session.workflow_bot then
+      ok, err = false, self.session.group_name .. " is an internal workflow agent"
     end
     if ok then
       ok, err = self._log_of.session:send_prompt(with_mention(self._log_of.session:mention_of(self.session), trimmed))
+    end
+  elseif self:_is_disconnected() and trimmed ~= "" then
+    ok, err = self:_reconnect(text)
+    if ok then
+      if vim.api.nvim_get_mode().mode:sub(1, 1) == "i" then
+        vim.cmd("stopinsert")
+      end
+      return
     end
   elseif self.session:is_busy() then
     ok, err = self.session:steer(text)
@@ -3064,13 +3297,13 @@ function View:_setup_keymaps()
     map("n", km.tasks, function()
       require("huddle.tasks").open(self)
     end, "list the tasks of the channel")
-    map("n", km.reply_thread, function()
+    map("n", km.reply_answer, function()
       if not self:_task_range_at(vim.api.nvim_win_get_cursor(0)[1] - 1) then
-        util.notify("move the cursor to the title of an answer to reply in its thread", vim.log.levels.INFO)
+        util.notify("move the cursor to the title of an answer to reply to it", vim.log.levels.INFO)
         return
       end
       self:reply_at_cursor(true)
-    end, "reply in the thread of the answer at the cursor")
+    end, "reply to the answer at the cursor")
     map("n", km.focus_topic, function()
       self:toggle_focus_at_cursor()
     end, "show only the agent at the cursor, or all")
@@ -3102,11 +3335,23 @@ function View:_setup_keymaps()
     end
   end, "focus prompt")
 
+  if not self._log_of then
+    for lhs, dir in pairs({ [km.older_input or ""] = -1, [km.newer_input or ""] = 1 }) do
+      map("n", lhs ~= "" and lhs, function()
+        if self:is_cursor_in_prompt() then
+          self:browse_input(dir)
+        else
+          vim.cmd("normal! " .. vim.v.count1 .. vim.api.nvim_replace_termcodes(lhs, true, false, true))
+        end
+      end, (dir < 0 and "older" or "newer") .. " message of yours")
+    end
+  end
+
   map("n", km.toggle_block, function()
-    if not self:toggle_block_at_cursor() and not self:toggle_thread_at_cursor() then
+    if not self:toggle_block_at_cursor() then
       pcall(vim.cmd, "normal! za")
     end
-  end, "toggle thought/tool block or thread")
+  end, "toggle thought/tool block")
 
   map("n", km.cancel, function()
     self:cancel_at_cursor()

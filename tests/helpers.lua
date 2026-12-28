@@ -1,7 +1,11 @@
 ---Setup and helpers shared by the specs.
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 
+-- The tests must not read or change what the user has saved, such as the last model of a provider.
+vim.env.XDG_STATE_HOME = vim.fn.tempname()
+
 local bc = require("huddle")
+local state = require("huddle.state")
 
 local mock_cli = root .. "/tests/mock_cli_servers.py"
 local log_file = vim.fn.tempname() .. ".log"
@@ -80,24 +84,43 @@ local function with_group(fn)
   vim.fn.stdpath = function(what)
     return what == "state" and tmp .. "/state" or orig_stdpath(what)
   end
-  local h = { cwd = cwd, group = group, views = {}, prompts = {}, finish = {}, notes = {} }
+  state._reset_cache() -- it is of another state directory
+  local h = { cwd = cwd, group = group, views = {}, prompts = {}, finish = {}, members = {}, prompts_by_key = {}, finish_by_key = {}, notes = {} }
   vim.notify = function(m) table.insert(h.notes, m) end
   function h.open()
     h.v = bc.open_channel({ cwd = cwd })
     h.g = h.v.session
     table.insert(h.views, h.v)
     -- Some CLIs are ready at once, so capture prompts from the moment a member exists.
-    h.g._new_member = function(self, name, provider)
-      local m, e = group._Group._new_member(self, name, provider)
+    h.g._new_member = function(self, key, provider)
+      local m, e = group._Group._new_member(self, key, provider)
       if not m then
         return nil, e
       end
+      local label = m.group_name
+      h.members[label] = m
       m.driver.send_prompt = function(_, p, cb)
-        h.prompts[name] = h.prompts[name] or {}
-        table.insert(h.prompts[name], p)
-        h.finish[name] = cb
+        h.prompts[label] = h.prompts[label] or {}
+        table.insert(h.prompts[label], p)
+        h.finish[label] = cb
+        h.prompts_by_key[key] = h.prompts_by_key[key] or {}
+        table.insert(h.prompts_by_key[key], p)
+        h.finish_by_key[key] = cb
       end
       return m, e
+    end
+  end
+  function h.member(name)
+    return h.g.members[name] or h.members[name]
+  end
+  function h.running(name)
+    if h.g._running[name] then
+      return h.g._running[name]
+    end
+    for _, task in pairs(h.g._running) do
+      if task.name == name then
+        return task
+      end
     end
   end
   function h.say(text)
@@ -109,9 +132,14 @@ local function with_group(fn)
     wait_for(function() return h.prompts[name] and #h.prompts[name] == n end, 5000, name .. " prompt " .. n)
     return h.prompts[name][n]
   end
+  -- The user is told something. Notifications come a moment later.
+  function h.noted(why)
+    local ok = vim.wait(1000, function() return table.concat(h.notes, "\n"):find(why, 1, true) ~= nil end, 10)
+    assert_true(ok, "not told: " .. why .. "\n" .. vim.inspect(h.notes))
+  end
   function h.done(name, text)
     if text then
-      h.g.members[name]:_on_event({ type = "assistant_delta", text = text })
+      h.member(name):_on_event({ type = "assistant_delta", text = text })
     end
     h.finish[name](nil, { stop_reason = "end_turn" })
     vim.wait(30)
@@ -137,6 +165,7 @@ local function with_group(fn)
   end
   vim.wait(20)
   vim.fn.stdpath, vim.notify = orig_stdpath, orig_notify
+  state._reset_cache()
   vim.fn.delete(tmp, "rf")
   assert_true(ok, tostring(err))
 end

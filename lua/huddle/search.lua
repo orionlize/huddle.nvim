@@ -78,7 +78,7 @@ local function matches(msg, query)
   elseif (query.since and msg.time < query.since) or (query.until_ and msg.time > query.until_) then
     return false
   end
-  local text = #query.words > 0 and vim.fn.tolower(msg.text) or ""
+  local text = #query.words > 0 and vim.fn.tolower(group_mod.public_text(msg)) or ""
   return vim.iter(query.words):all(function(word)
     return text:find(word, 1, true) ~= nil
   end)
@@ -132,7 +132,7 @@ function M.run(cwd, query)
           archived = archived,
           msg = msg,
           index = i,
-          label = table.concat({ where, time, who, snippet(msg.text, query.words) }, " · "),
+          label = table.concat({ where, time, who, snippet(group_mod.public_text(msg), query.words) }, " · "),
         }
       end
     end
@@ -168,7 +168,7 @@ function M.show_archived(result)
       end
       local who = msg.id and string.format("%s · #r%d", msg.from, msg.id) or "You"
       lines[#lines + 1] = "## " .. who .. (msg.time and os.date(" · %Y-%m-%d %H:%M", msg.time) or "")
-      vim.list_extend(lines, vim.split(msg.text, "\n", { plain = true }))
+      vim.list_extend(lines, vim.split(group_mod.public_text(msg), "\n", { plain = true }))
       lines[#lines + 1] = ""
     end
   end

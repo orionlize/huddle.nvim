@@ -37,6 +37,7 @@ end
 
 ---@param path string
 ---@return huddle.SavedTasks? data, boolean foreign another Neovim has the channel open and works on these tasks
+---@return string? kept where the file is now, if it could not be read
 function M.load(path)
   if vim.fn.filereadable(path) ~= 1 then
     return nil, false
@@ -46,7 +47,9 @@ function M.load(path)
   end)
   if not ok or type(data) ~= "table" or data.version ~= VERSION or type(data.tasks) ~= "table" then
     util.log("tasks_unreadable", { path = path })
-    return nil, false
+    -- Out of the way of the next save.
+    local kept = path .. ".broken"
+    return nil, false, vim.uv.fs_rename(path, kept) and kept or path
   end
   return data, is_foreign(data)
 end

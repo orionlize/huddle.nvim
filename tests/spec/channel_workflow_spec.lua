@@ -1,4 +1,4 @@
----Roles, /retry, /resume after a restart, /tasks, and /pin.
+---Roles, /retry, also after a restart, /tasks, and /pin.
 local t = require("helpers")
 
 local assert_true = t.assert_true
@@ -52,7 +52,7 @@ run_test("roles: permissions, model, and instructions reach the CLI and the prom
       off = false,
     })
     local ok, err = pcall(function()
-      refused(h, "/add mock_claude role:nobody x", "there is no role nobody; choose from broken, developer, fast, reviewer, tester")
+      refused(h, "/add mock_claude role:nobody x", "there is no role nobody; choose from broken, committer, critic, developer, fast, investigator, planner, researcher, reviewer, tester")
       refused(h, "/add mock_claude role:off x", "there is no role off")
       refused(h, "/add mock_claude role:broken x", 'unknown permission "root"')
       refused(h, "/add mock_claude role: x", "role: needs a value")
@@ -96,7 +96,153 @@ run_test("roles: permissions, model, and instructions reach the CLI and the prom
       vim.wait(50)
       h.has("Failed: there is no role reviewer")
       assert_true(not h.prompts.cr, "not started")
-      assert_true(vim.deep_equal(labels(h.g, "/add mock_claude role:f"), { "broken", "developer", "fast", "tester" }), "completion")
+      assert_true(vim.deep_equal(labels(h.g, "/add mock_claude role:f"), { "broken", "committer", "critic", "developer", "fast", "investigator", "planner", "researcher", "tester" }), "completion")
+    end)
+    config.options.roles = saved
+    assert_true(ok, tostring(err))
+  end)
+end)
+
+run_test("roles: researcher and critic enforce read-only settings and instructions on all CLIs", function()
+  with_group(function(h)
+    local res
+    require("huddle.completion").get_completions(h.g, "/add mock_claude role:", 0, 22, function(got) res = got end)
+    wait_for(function() return res end, 5000, "role completion")
+    local desc = {}
+    for _, item in ipairs(res.items) do
+      desc[item.label] = item.labelDetails and item.labelDetails.description
+    end
+    assert_true(desc.researcher == "read-only" and desc.critic == "read-only", vim.inspect(desc))
+
+    h.say("/add mock_codex:r_cx,mock_claude:r_cl,mock_agy:r_ag role:researcher investigate")
+    h.say("/add mock_codex:c_cx,mock_claude:c_cl,mock_agy:c_ag role:critic inspect")
+
+    local rp = h.wait_prompt("r_cx", 1)
+    has(rp, 'Your role in this channel is "researcher".\nYou have read-only access')
+    has(rp, "Prefer primary sources and cite the links or file locations you actually checked.")
+    h.wait_prompt("r_cl", 1)
+    h.wait_prompt("r_ag", 1)
+
+    local cp = h.wait_prompt("c_cx", 1)
+    has(cp, 'Your role in this channel is "critic".\nYou have read-only access')
+    has(cp, "Inspect the design files or previews without changing them.")
+    h.wait_prompt("c_cl", 1)
+    h.wait_prompt("c_ag", 1)
+
+    for _, prefix in ipairs({ "r", "c" }) do
+      local codex = h.g.members[prefix .. "_cx"].driver
+      assert_true(
+        codex._sandbox == "read-only" and codex._sandbox_policy.type == "readOnly" and codex._approval_policy == "on-request",
+        prefix .. " codex sandbox"
+      )
+      has(table.concat(h.g.members[prefix .. "_cl"].driver._transport._opts.cmd, " "), "--permission-mode manual")
+      local agy = h.g.members[prefix .. "_ag"].driver._pcfg
+      assert_true(agy.mode == "default" and agy.dangerously_skip_permissions == false, prefix .. " agy mode")
+    end
+
+    h.g:cancel()
+    vim.wait(50)
+  end)
+end)
+
+run_test("roles: committer defaults to agy and injects git commit instructions", function()
+  with_group(function(h)
+    local roles = require("huddle.roles")
+    local workflows = require("huddle.workflows")
+    local providers = require("huddle.providers")
+
+    local role, err = roles.get("committer")
+    assert_true(role ~= nil, tostring(err))
+    assert_true(role.provider == "agy", "default provider should be agy: " .. tostring(role.provider))
+    assert_true(role.permission == nil, "committer should not force read-only")
+
+    h.say("/add mock_agy:git role:committer commit the staged changes")
+    local p = h.wait_prompt("git", 1)
+    has(p, 'Your role in this channel is "committer".')
+    has(p, "Create clean git commits without changing project files.")
+    lacks(p, "You have read-only access")
+
+    t.with_stubs(config.options.workflows, {
+      commit_only = {
+        steps = {
+          { agent = "git", role = "committer", prompt = "Commit: {goal}" },
+        },
+      },
+    }, function()
+      t.with_stubs(providers, {
+        resolve = function(name)
+          return name == "agy" and { cmd = { "true" } } or nil, "missing " .. name
+        end,
+      }, function()
+        local steps, serr = workflows.steps(h.g, "commit_only", "save changes")
+        assert_true(steps ~= nil and #steps == 1, tostring(serr))
+        assert_true(steps[1].provider == "agy", "workflow step should use committer default provider agy: " .. tostring(steps[1].provider))
+        assert_true(steps[1].options.role == "committer", vim.inspect(steps[1].options))
+      end)
+    end)
+
+    h.g:cancel()
+    vim.wait(50)
+  end)
+end)
+
+run_test("roles: clearing inherited fields with false and validating custom role config", function()
+  with_group(function(h)
+    local roles = require("huddle.roles")
+    local saved = config.options.roles
+    config.options.roles = vim.tbl_deep_extend("force", vim.deepcopy(saved), {
+      reviewer = { permission = false, instructions = false },
+      cleared = { model = false, effort = false, providers = { claude = false } },
+      bad_provider = { provider = "nope" },
+      bad_instructions = { instructions = 123 },
+      bad_model = { model = "" },
+      bad_effort = { effort = 42 },
+      bad_providers = { providers = "claude" },
+      bad_provider_entry = { providers = { claude = "opus" } },
+    })
+    local ok, err = pcall(function()
+      -- Clearing permission/instructions on a built-in role leaves provider defaults and omits read-only prompt.
+      assert_true(roles.get("reviewer") ~= nil, "permission = false is valid")
+      h.say("/add mock_codex:rev role:reviewer check")
+      local p = h.wait_prompt("rev", 1)
+      has(p, 'Your role in this channel is "reviewer".')
+      lacks(p, "read-only access")
+      lacks(p, "Review the work of the others")
+      assert_true(h.g.members.rev.driver._sandbox == "workspace-write", "default codex sandbox kept")
+
+      -- model = false / effort = false / providers.claude = false do not clobber provider config.
+      local applied, aerr = roles.apply("mock_claude", { adapter = "claude", model = "sonnet", effort = "high" }, { role = "cleared" })
+      assert_true(applied ~= nil, tostring(aerr))
+      assert_true(applied.model == "sonnet" and applied.effort == "high", vim.inspect(applied))
+
+      -- role.model paired with role.provider is only applied to that provider.
+      config.options.roles.claude_only = { provider = "mock_claude", model = "opus", effort = "high" }
+      local on_claude = roles.apply("mock_claude", { adapter = "claude" }, { role = "claude_only" })
+      local on_codex = roles.apply("mock_codex", { adapter = "codex", model = "gpt-5" }, { role = "claude_only" })
+      assert_true(on_claude and on_claude.model == "opus" and on_claude.effort == "high", vim.inspect(on_claude))
+      assert_true(on_codex and on_codex.model == "gpt-5" and on_codex.effort == "high", vim.inspect(on_codex))
+
+      -- Completion does not error or emit false descriptions when permission = false.
+      local res
+      require("huddle.completion").get_completions(h.g, "/add mock_claude role:", 0, 22, function(got) res = got end)
+      wait_for(function() return res end, 5000, "role completion")
+      local rev_item = vim.iter(res.items):find(function(item) return item.label == "reviewer" end)
+      assert_true(rev_item ~= nil and rev_item.labelDetails == nil, vim.inspect(rev_item))
+
+      -- Validation errors for malformed custom role configs.
+      local function bad_role(name, part)
+        local r, rerr = roles.get(name)
+        assert_true(r == nil and rerr and rerr:find(part, 1, true) ~= nil, name .. ": " .. tostring(rerr))
+      end
+      bad_role("bad_provider", "unknown provider nope")
+      bad_role("bad_instructions", "instructions that are not a string")
+      bad_role("bad_model", "model that is not a string")
+      bad_role("bad_effort", "effort that is not a string")
+      bad_role("bad_providers", "providers that are not a table")
+      bad_role("bad_provider_entry", "invalid provider settings for claude")
+
+      h.g:cancel()
+      vim.wait(50)
     end)
     config.options.roles = saved
     assert_true(ok, tostring(err))
@@ -234,7 +380,7 @@ run_test("resume: unfinished tasks come back paused after a restart, with what t
 
     reopen(h)
     assert_true(#h.g._tasks == 3 and not h.g:is_busy() and vim.tbl_isempty(h.prompts), "nothing runs by itself")
-    h.has("Interrupted when Neovim was closed. /resume continues it")
+    h.has("Interrupted when Neovim was closed. /retry continues it")
     h.has("Not finished when Neovim was closed: a, b, c.")
     h.has("Failed: Prompt failed: boom")
     assert_true(#h.g:retryable() == 1, "the failed one can be retried")
@@ -250,7 +396,7 @@ run_test("resume: unfinished tasks come back paused after a restart, with what t
     assert_true(h.g.members.a.resume_id == "s-a", "session")
     h.done("a", "ASIDE")
 
-    h.say("/resume b")
+    h.say("/retry b")
     p = h.wait_prompt("a", 2)
     has(p, "ended early (interrupted)")
     has(p, "two")
@@ -260,7 +406,6 @@ run_test("resume: unfinished tasks come back paused after a restart, with what t
     h.wait_prompt("c", 1)
     h.done("c", "FOURTH")
     h.lacks("Not finished when Neovim was closed")
-    refused(h, "/resume", "there is no paused task")
     h.say("/retry z")
     has(h.wait_prompt("z", 1), "zzz")
     h.done("z", "ZED")
@@ -283,9 +428,15 @@ run_test("resume: blocked and failed tasks, answers saved at the last moment, ed
     fail(h, "x")
     reopen(h)
     assert_true(#h.g._tasks == 1 and #h.g:retryable() == 3, vim.inspect(vim.tbl_map(function(task) return task.name end, h.g:retryable())))
-    -- A message to the cancelled agent is enough to go on.
-    h.say("@a go on")
+    -- Other work of the cancelled agent does not release what waits for it.
+    h.say("@a aside")
     h.wait_prompt("a", 1)
+    h.done("a", "ASIDE")
+    h.say("/retry b")
+    vim.wait(40)
+    assert_true(not h.prompts.b, "still blocked")
+    h.say("/retry a")
+    h.wait_prompt("a", 2)
     h.done("a", "ONE")
     has(h.wait_prompt("b", 1), "ONE")
     h.done("b", "TWO")
@@ -302,8 +453,24 @@ run_test("resume: blocked and failed tasks, answers saved at the last moment, ed
     reopen(h)
     assert_true(#h.g._tasks == 0, "y has answered")
 
-    h.say("@a five")
+    -- /retry alone continues what is paused and tries again what failed.
+    h.say("@a both")
     h.wait_prompt("a", 1)
+    h.say("@x fails")
+    h.wait_prompt("x", 1)
+    fail(h, "x")
+    h.say("@y after:a then")
+    reopen(h)
+    h.say("/retry")
+    has(h.wait_prompt("x", 1), "fails")
+    has(h.wait_prompt("a", 1), "both")
+    h.done("x", "X")
+    h.done("a", "A")
+    has(h.wait_prompt("y", 1), "then")
+    h.done("y", "Y")
+
+    h.say("@a five")
+    h.wait_prompt("a", 2)
     h.say("@b after:a six")
     reopen(h)
     local msg = h.g.messages[#h.g.messages]
@@ -377,7 +544,7 @@ run_test("resume: a task does not run without a dependency that cannot be restor
     h.wait_prompt("w", 1)
     h.say("@b after:w next")
     reopen(h)
-    h.say("/resume")
+    h.say("/retry")
     vim.wait(40)
     assert_true(not h.prompts.b and not h.prompts.w, "not without the draft")
     h.has("Not run: it waits for w")
@@ -455,7 +622,7 @@ run_test("tasks: the panel lists tasks, and its keys work on them", function()
     h.wait_prompt("f", 2)
     assert_true(#panel.list == 3, "the new attempt takes its place")
     h.done("f", "OK")
-    assert_true(#panel.list == 2, "follows changes")
+    assert_true(#panel.list == 3 and panel.list[3].status == "idle", "follows changes")
     press(1, "e")
     assert_true(v._tasks_panel ~= nil and not v._edit, "a running task cannot be edited")
     press(3, "e")
@@ -473,7 +640,7 @@ run_test("tasks: the panel lists tasks, and its keys work on them", function()
     wait_for(function() return v._tasks_panel == nil end, 1000, "closed when left")
     h.done("a", "A")
     require("huddle.tasks").open(v)
-    assert_true(#v._tasks_panel.list == 1, "the cancelled one can be retried")
+    assert_true(v._tasks_panel.list[1].task.name == "b" and v._tasks_panel.list[1].retryable and v._tasks_panel.list[2].status == "idle", "the cancelled one can be retried")
     v._tasks_panel.close()
 
     local keys = vim.tbl_map(function(m) return m.desc end, vim.api.nvim_buf_get_keymap(v.buf, "n"))

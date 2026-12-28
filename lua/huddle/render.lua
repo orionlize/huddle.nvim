@@ -26,6 +26,7 @@ local hl_autocmd_registered = false
 ---@field block_id string
 ---@field collapsible boolean
 ---@field anchor_row integer row to jump to
+---@field step? boolean the line of a step of a workflow
 ---@field title_row? integer row of the title, if the block starts a message
 
 ---@class huddle.AnimTarget
@@ -61,7 +62,6 @@ local hl_autocmd_registered = false
 ---@field channel? huddle.Group the channel that a log belongs to
 ---@field blocks? huddle.Block[] the blocks to show instead of all
 ---@field focus? string the only agent that is shown
----@field folds? table<integer, boolean> threads that are folded, by id of their answer
 ---@field unread? { id: string, count: integer } first task that was over while the channel was not visible
 
 ---@class huddle.TranscriptExtra
@@ -574,6 +574,7 @@ function M.add_token_hls(hls, lines, first_row, channel, agent_groups, no_comman
 end
 
 M.STATUS_ICONS = {
+  done = { "✓ ", "HuddleToolOk" },
   paused = { "‖ ", "HuddlePermission" },
   permission = { "▲ ", "HuddlePermission" },
   queued = { "◷ ", "HuddlePermission" },
@@ -582,6 +583,7 @@ M.STATUS_ICONS = {
   dropped = { "✖ ", "HuddleError" },
   cancelled = { "— ", "HuddleMuted" },
   stopped = { "— ", "HuddleMuted" },
+  skipped = { "— ", "HuddleMuted" },
 }
 
 local TOOL_ICONS = {
@@ -791,10 +793,11 @@ function M.build_transcript(session, opts)
     local first_row = #lines
     local title_row = nil
     -- In a group, every task of an agent starts with the agent's name.
-    local turn = session.turn_of and session.turn_of[blk.id] or nil
-    local speaker = turn and turn.name or "Assistant"
+    local step = blk.kind == "step" and session.turn_of[blk.id] or nil
+    local turn = blk.kind ~= "step" and session.turn_of and session.turn_of[blk.id] or nil
+    local speaker = turn and (turn.summary_of and "Workflow Summary" or turn.name) or "Assistant"
     local assistant_header = "## " .. speaker
-    local topic = turn and session.topics and session.topics[turn.name]
+    local topic = turn and not turn.bot and session.topics and session.topics[turn.name]
     local provider = topic and topic.provider or turn and turn.provider or not turn and session.provider_name or "agent"
     if turn and turn ~= prev_turn then
       if prev_kind ~= nil then
@@ -819,12 +822,6 @@ function M.build_transcript(session, opts)
         }
       end
       local parts = {}
-      if blk.replies then
-        local folded = opts and opts.folds and opts.folds[turn.reply_id]
-        parts[#parts + 1] = { string.format("%s %d in thread", folded and "▸" or "▾", blk.replies), "HuddleRef" }
-      elseif blk.thread then
-        parts[#parts + 1] = { "↳ #r" .. blk.thread, "HuddleRef" }
-      end
       if turn.reply_id then
         parts[#parts + 1] = { "#r" .. turn.reply_id }
       end
@@ -832,6 +829,10 @@ function M.build_transcript(session, opts)
         parts[#parts + 1] = { "live", "HuddleThinking", drop = 1 }
       elseif blk.hidden and turn.took then
         parts[#parts + 1] = { turn.took, drop = 2 }
+      end
+      local spent = blk.status ~= "running" and util.usage_label(turn.usage) or ""
+      if spent ~= "" then
+        parts[#parts + 1] = { spent, drop = 4 }
       end
       if blk.hidden and blk.files then
         parts[#parts + 1] = { string.format("%d file%s", #blk.files, #blk.files == 1 and "" or "s"), drop = 1 }
@@ -898,14 +899,23 @@ function M.build_transcript(session, opts)
           parts[#parts + 1] = { "note", drop = 1 }
         end
       end
-      if blk.thread then
-        parts[#parts + 1] = { "↳ #r" .. blk.thread, "HuddleRef" }
+      if blk.workflow then
+        local route = { { "  → ", "HuddleMeta" }, { "/workflow " .. blk.workflow, "HuddlePath" } }
+        decor[#decor + 1] = { row = hdr_row, col = #"## You", virt_text = route, virt_text_pos = "inline", hl_mode = "combine" }
+        used = used + M.chunks_width(route)
       end
       if blk.pinned and not blk.recalled then
         parts[#parts + 1] = { "pinned", "HuddlePermission" }
       end
       if blk.time then
         parts[#parts + 1] = { clock(blk.time), drop = 2 }
+      end
+      if blk.took then
+        parts[#parts + 1] = { util.format_secs(blk.took), drop = 1 }
+        local spent = util.usage_label(blk.usage)
+        if spent ~= "" then
+          parts[#parts + 1] = { spent, drop = 2 }
+        end
       end
       if not blk.recalled then
         push_text(lines, blk.text or "", true)
@@ -1273,6 +1283,55 @@ function M.build_transcript(session, opts)
           hls[#hls + 1] = { row = row, col_start = #lines[row + 1] - #unsaved, col_end = #lines[row + 1], hl_group = "HuddleError" }
         end
       end
+    elseif blk.kind == "workflow" then
+      lines[#lines + 1] = ""
+      start_row = #lines
+      local arrow = blk.expanded and "▾" or "▸"
+      lines[#lines + 1] = arrow .. " " .. blk.text
+      hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #lines[start_row + 1], hl_group = "HuddleTitle" }
+      if km.toggle_block then
+        local hint = M.key_label(km.toggle_block) .. (blk.expanded and " fold" or " show all messages")
+        titles[#titles + 1] = { row = start_row, last_row = start_row, block_id = blk.id, meta = { { hint .. " ", "HuddleMeta" } }, room = width - vim.fn.strdisplaywidth(lines[start_row + 1]) - 3 }
+      end
+    elseif blk.kind == "step" then
+      local name = blk.agent .. (" "):rep(math.max(0, 12 - vim.fn.strdisplaywidth(blk.agent))) .. " "
+      local parts = {}
+      if step and step.reply_id then
+        parts[#parts + 1] = { "#r" .. step.reply_id }
+      end
+      if step and step.state == "over" and step.took then
+        parts[#parts + 1] = { step.took, drop = 2 }
+      end
+      if blk.files then
+        parts[#parts + 1] = { string.format("%d file%s", #blk.files, #blk.files == 1 and "" or "s"), drop = 1 }
+      end
+      local meta_width = 0
+      for _, part in ipairs(parts) do
+        meta_width = meta_width + #part[1] + 3
+      end
+      -- One line for each step: the text gives way to what is at the right.
+      local text = tostring(blk.text or ""):gsub("%s+", " ")
+      local room = math.max(20, width - vim.fn.strdisplaywidth(name) - meta_width - 6)
+      if vim.fn.strdisplaywidth(text) > room then
+        text = vim.fn.strcharpart(text, 0, room - 1)
+        while vim.fn.strdisplaywidth(text) > room - 1 do
+          text = vim.fn.strcharpart(text, 0, vim.fn.strchars(text) - 1)
+        end
+        text = text .. "…"
+      end
+      lines[#lines + 1] = name .. text
+      if M.STATUS_ICONS[blk.status] then
+        decor[#decor + 1] = { row = start_row, col = 0, virt_text = { M.STATUS_ICONS[blk.status] }, virt_text_pos = "inline", priority = 150 }
+      end
+      title_row = start_row
+      hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #blk.agent, hl_group = agent_group(blk.agent) }
+      local hl = blk.level == "error" and "HuddleError" or (blk.active and "HuddleThinking" or "HuddleMuted")
+      hls[#hls + 1] = { row = start_row, col_start = #name, col_end = #name + #text, hl_group = hl }
+      if blk.active and blk.status ~= "permission" then
+        anim_targets[#anim_targets + 1] = { row = start_row, kind = "thinking", col_start = #name, col_end = #name + #text, spinner_col = 0, started_ns = blk.started_ns }
+      end
+      local left = width - vim.fn.strdisplaywidth(name .. text) - 5
+      titles[#titles + 1] = { row = start_row, last_row = start_row, block_id = blk.id, meta = join_meta(parts, left), room = left }
     elseif blk.kind == "status" and not blk.hidden then
       lines[#lines + 1] = blk.text
       if blk.text and not blk.active then
@@ -1354,6 +1413,8 @@ function M.build_transcript(session, opts)
     local owner, rail = nil, nil
     if blk.kind == "user" then
       owner, rail = blk, blk.recalled and "HuddleRecalled" or "HuddleUser"
+    elseif blk.kind == "workflow" or blk.kind == "step" then
+      owner, rail = "workflow", "HuddleSeparator"
     elseif turn or (blk.kind ~= "notice" and blk.kind ~= "status") then
       owner, rail = turn or "assistant", agent_group(speaker)
     end
@@ -1377,6 +1438,7 @@ function M.build_transcript(session, opts)
       collapsible = (blk.kind == "thought" or blk.kind == "tool_call"),
       anchor_row = anchor_row or start_row,
       title_row = title_row,
+      step = step ~= nil or nil,
     }
     if not blk.hidden then
       prev_kind = blk.kind
@@ -1507,7 +1569,7 @@ function M.build_winbar(session, frame, agent_groups, focus)
     right[#right + 1] = size ~= "" and (used .. "/" .. size) or used
   end
   if session.usage and type(session.usage.cost) == "number" and session.usage.cost > 0 then
-    right[#right + 1] = string.format(session.usage.cost >= 0.01 and "$%.2f" or "$%.4f", session.usage.cost)
+    right[#right + 1] = util.format_cost(session.usage.cost)
   end
   local dot, group = "●", "HuddleToolOk"
   if session.state == "permission" then

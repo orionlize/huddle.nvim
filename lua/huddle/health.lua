@@ -2,6 +2,8 @@ local completion = require("huddle.completion")
 local config = require("huddle.config")
 local providers = require("huddle.providers")
 local roles = require("huddle.roles")
+local skills = require("huddle.skills")
+local workflows = require("huddle.workflows")
 
 local M = {}
 
@@ -23,6 +25,27 @@ function M.check()
     local _, err = roles.get(name)
     if err then
       vim.health.error(err)
+    end
+  end
+
+  for _, name in ipairs(workflows.names()) do
+    local _, err = workflows.get(name)
+    if err then
+      vim.health.error(err)
+    end
+  end
+
+  local skill_status = skills.status()
+  for _, item in ipairs(skill_status or {}) do
+    local agents = table.concat(item.adapters, ", ")
+    if item.status == "installed" then
+      vim.health.ok(string.format("bundled skill '%s' installed at %s (%s)", item.skill, item.path, agents))
+    elseif item.status == "missing" then
+      vim.health.info(string.format("bundled skill '%s' not installed at %s (%s); run :Huddle skill install", item.skill, item.path, agents))
+    elseif item.status == "broken" then
+      vim.health.warn(string.format("bundled skill '%s' has a broken link at %s (%s); run :Huddle skill install", item.skill, item.path, agents))
+    elseif item.status == "conflict" then
+      vim.health.warn(string.format("bundled skill '%s' skipped: %s already exists and is not managed by huddle", item.skill, item.path))
     end
   end
 

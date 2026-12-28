@@ -416,8 +416,11 @@ run_test("channel: #r1 refers to one answer", function()
     assert_true(p:find("ANSWER_ONE", 1, true) and p:find("CHECKED", 1, true) and not p:find("ANSWER_TWO", 1, true), p)
     h.done("mock_claude#01", "COMPARED")
 
-    -- after: something that is done already gives its last answer at once.
+    -- after: only waits, so it is refused for something that is done already, with the id to use instead.
     h.say("/add mock_agy after:mock_claude#01 go on")
+    assert_true(not g:is_busy() and h.v:get_prompt_text() ~= "", "refused and kept")
+    h.noted("mock_claude#01 has no unfinished task, so there is nothing to wait for; use #r4 instead")
+    h.say("/add mock_agy go on with #r4")
     p = h.wait_prompt("mock_agy#01", 1)
     assert_true(p:find("COMPARED", 1, true) and not p:find("ANSWER_TWO", 1, true), p)
     h.done("mock_agy#01", "ok")
@@ -496,7 +499,7 @@ run_test("channel: /clear keeps the agents, with new sessions", function()
       local g = h.v.session
       assert_true(vim.deep_equal(g:roster(), { { name = "mock_claude#01", provider = "mock_claude" }, { name = "dev", provider = "mock_codex" } }), vim.inspect(g:roster()))
       assert_true(next(g.members) == nil and next(g._session_ids) == nil and next(g._read) == nil, "no session is left")
-      assert_true(g:bots()[1].status == "idle, no answer yet" and g:bots()[1].title == "", vim.inspect(g:bots()))
+      assert_true(g:agent_list()[1].status == "idle, no answer yet" and g:agent_list()[1].title == "", vim.inspect(g:agent_list()))
       h.lacks("OLD_")
     end
     check()

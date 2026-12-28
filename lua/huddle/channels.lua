@@ -1,4 +1,4 @@
----The channels of a directory as files: the last message of each, the starred ones, and the archive.
+---The channels of a directory as files: the last message of each, and the archive.
 local group_mod = require("huddle.group")
 
 local M = {}
@@ -19,40 +19,10 @@ local function decode(name)
   end))
 end
 
----@param cwd string
----@return table<string, boolean> by name
-function M.starred(cwd)
-  local ok, data = pcall(function()
-    return vim.json.decode(table.concat(vim.fn.readfile(channel_dir(cwd) .. "/channels.json"), "\n"))
-  end)
-  local out = {}
-  for _, name in ipairs(ok and type(data) == "table" and type(data.starred) == "table" and data.starred or {}) do
-    out[name] = true
-  end
-  return out
-end
-
----@param cwd string
----@param name string
----@param on boolean
----@return boolean ok
-function M.set_starred(cwd, name, on)
-  local all = M.starred(cwd)
-  all[name] = on or nil
-  local names = vim.tbl_keys(all)
-  table.sort(names)
-  local path = channel_dir(cwd) .. "/channels.json"
-  local ok, res = pcall(function()
-    vim.fn.mkdir(channel_dir(cwd), "p", tonumber("700", 8))
-    return vim.fn.writefile({ vim.json.encode({ starred = names }) }, path .. ".tmp") == 0 and vim.fn.rename(path .. ".tmp", path) == 0
-  end)
-  return ok and res
-end
-
 ---@param msg table
----@return boolean whether it is something that was said and is still there
+---@return boolean whether it is something that was said and is still there; not for the internal steps of a workflow
 function M.is_said(msg)
-  return type(msg) == "table" and type(msg.text) == "string" and not msg.recalled and not group_mod.is_control(msg)
+  return type(msg) == "table" and type(msg.text) == "string" and group_mod.is_public(msg)
 end
 
 ---The last message in a log. Only the end of the file is read, unless there is none in it.

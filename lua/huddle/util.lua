@@ -206,6 +206,82 @@ function M.format_tokens(n)
   return tostring(math.floor(n))
 end
 
+---What agents have used for one or more turns.
+---@class huddle.Usage
+---@field input integer tokens read, with those from the cache
+---@field cached integer the part of `input` that came from the cache
+---@field output integer
+---@field cost? number in USD, as the CLI estimates it; nil if it does not tell
+---@field partial? boolean `cost` is not for all of it
+---@field secs? integer how long it took
+
+local USAGE_COUNTS = { "input", "cached", "output" }
+
+---@param value any such as from a file
+---@return huddle.Usage?
+function M.to_usage(value)
+  if type(value) ~= "table" then
+    return nil
+  end
+  local out = { cost = tonumber(value.cost), partial = value.partial == true or nil, secs = tonumber(value.secs) }
+  for _, key in ipairs(USAGE_COUNTS) do
+    out[key] = math.max(0, tonumber(value[key]) or 0)
+  end
+  return out
+end
+
+---@param a? huddle.Usage
+---@param b? huddle.Usage
+---@return huddle.Usage? sum a new table, or one of the two if the other is nil
+function M.add_usage(a, b)
+  if not a or not b then
+    return a or b
+  end
+  local out = { partial = (a.partial or b.partial or (a.cost == nil) ~= (b.cost == nil)) or nil }
+  for _, key in ipairs(USAGE_COUNTS) do
+    out[key] = a[key] + b[key]
+  end
+  out.cost = (a.cost or b.cost) and (a.cost or 0) + (b.cost or 0) or nil
+  out.secs = (a.secs or b.secs) and (a.secs or 0) + (b.secs or 0) or nil
+  return out
+end
+
+---@param usd number
+---@return string
+function M.format_cost(usd)
+  return string.format(usd >= 0.01 and "$%.2f" or "$%.4f", usd)
+end
+
+---@param secs integer
+---@return string
+function M.format_secs(secs)
+  if secs < 60 then
+    return secs .. "s"
+  elseif secs < 3600 then
+    return string.format("%dm %02ds", math.floor(secs / 60), secs % 60)
+  end
+  return string.format("%dh %02dm", math.floor(secs / 3600), math.floor(secs / 60) % 60)
+end
+
+---Tokens and cost in short, such as "↑45.2k ↓1.2k · $0.12". A "+" says that a part of it has no known cost.
+---@param usage? huddle.Usage
+---@param long? boolean with the time and the share of the cache
+---@return string "" if nothing is known
+function M.usage_label(usage, long)
+  local parts = {}
+  if usage and long and usage.secs then
+    parts[#parts + 1] = M.format_secs(usage.secs)
+  end
+  if usage and usage.input + usage.output > 0 then
+    local cached = long and usage.input > 0 and usage.cached > 0 and string.format(" (%d%% cached)", math.floor(100 * usage.cached / usage.input)) or ""
+    parts[#parts + 1] = string.format("↑%s%s ↓%s", M.format_tokens(usage.input), cached, M.format_tokens(usage.output))
+  end
+  if usage and usage.cost and usage.cost > 0 then
+    parts[#parts + 1] = M.format_cost(usage.cost) .. (usage.partial and "+" or "")
+  end
+  return table.concat(parts, " · ")
+end
+
 ---@param msg string
 ---@param level? integer
 function M.notify(msg, level)

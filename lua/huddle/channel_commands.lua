@@ -3,6 +3,7 @@ local channels = require("huddle.channels")
 local group_mod = require("huddle.group")
 local search = require("huddle.search")
 local util = require("huddle.util")
+local workflows = require("huddle.workflows")
 
 local M = {}
 
@@ -78,7 +79,7 @@ end
 ---@param msg huddle.GroupMessage
 ---@return string
 function M.one_line(msg)
-  local text, cut = util.truncate_chars(vim.trim((msg.text:gsub("%s+", " "))), 60)
+  local text, cut = util.truncate_chars(vim.trim((group_mod.public_text(msg):gsub("%s+", " "))), 60)
   return (msg.from == "user" and "You" or msg.from) .. ": " .. text .. (cut and "..." or "")
 end
 
@@ -86,6 +87,14 @@ end
 ---prompt has been cleared.
 ---@type table<string, fun(home: huddle.View, rest: string, later: fun(fn: fun())): boolean, string?>
 M.commands = {}
+
+---Commands that are gone, and what to use instead. Without this they would be sent as messages.
+---@type table<string, string>
+M.REPLACED = {
+  bots = "/tasks lists the agents too",
+  resume = "/retry also continues paused tasks",
+  star = "channels are listed by when they were last used",
+}
 
 function M.commands.focus(home, rest, later)
   local name, err
@@ -124,16 +133,16 @@ end
 
 ---Commands in the order of /help. What they do is in the list for completion.
 local HELP_SECTIONS = {
-  { "Agents", { "add", "bots", "focus", "context", "reset", "remove" } },
-  { "Tasks", { "tasks", "cancel", "retry", "resume" } },
+  { "Agents", { "add", "focus", "context", "reset", "remove" } },
+  { "Tasks", { "workflow", "tasks", "cancel", "retry" } },
   { "Messages", { "reply", "search", "pin", "unpin", "recall" } },
-  { "Channels", { "channel", "fork", "handoff", "rename", "star", "clear", "archive", "restore" } },
+  { "Channels", { "channel", "fork", "handoff", "rename", "clear", "archive", "restore" } },
   { "Help", { "help" } },
 }
 
 local HELP_SYNTAX = {
   { "@name task", "Give an agent a task; @all calls every provider" },
-  { "after:name", "Start when that agent has finished, with its answer" },
+  { "after:name", "Behind @name: start when that other agent has finished, with its answer" },
   { "#r1", "Refer to an answer, so that the agent gets it" },
   { "role: model: effort:", "Settings of a new agent, after its name in /add" },
   { "text without @name", "A note that the agents see with their next task" },
@@ -183,21 +192,12 @@ function M.commands.reset(home, rest)
   return home.session:reset_named(rest)
 end
 
-function M.commands.reply(home, rest, later)
+function M.commands.reply(home, rest)
   local id, text = rest:match("^#?r(%d+)%s+(.+)$")
   if not id then
     return false, "name the answer and write the reply: /reply #r3 what about tabs?"
   end
-  local ok, err = home.session:reply(tonumber(id), text)
-  if not ok then
-    return false, err
-  end
-  later(function()
-    -- The thread can be far above the prompt.
-    home:show()
-    home:goto_message(home.session.messages[#home.session.messages])
-  end)
-  return true
+  return home.session:reply(tonumber(id), text)
 end
 
 function M.commands.search(home, rest, later)
@@ -231,22 +231,51 @@ function M.commands.search(home, rest, later)
   return true
 end
 
+function M.commands.workflow(home, rest, later)
+  local only = (rest .. " "):match("^stats%s+(%S*)%s*$")
+  if only and not vim.tbl_contains(workflows.names(), "stats") then
+    local lines, err = workflows.stats(home.session, only ~= "" and only or nil)
+    if not lines then
+      return false, err
+    end
+    later(function()
+      show_scratch("Workflows in #" .. home._channel .. " · q closes", lines)
+    end)
+    return true
+  end
+  if rest ~= "" then
+    return workflows.run(home.session, rest)
+  elseif #workflows.names() == 0 then
+    return false, "there is no workflow; define one under workflows in setup()"
+  end
+  later(function()
+    vim.ui.select(workflows.names(), {
+      prompt = "Workflow",
+      format_item = function(name)
+        local description = (workflows.get(name) or {}).description
+        return string.format("%s — %s%s", name, description and description .. " · " or "", workflows.summary(name))
+      end,
+    }, function(name)
+      if name and not home._closed then
+        home:show()
+        home:append_prompt_text("/workflow " .. name .. " ")
+        home:focus_prompt(true)
+      end
+    end)
+  end)
+  return true
+end
+
 function M.commands.rename(home, rest)
   local name = group_mod.channel_name(rest)
   if name and name ~= home._channel and M.is_taken(home._cwd, name) then
     return false, "there is a channel " .. name .. " already"
   end
-  local starred = channels.starred(home._cwd)[home._channel]
-  local old = home._channel
   local ok, err = home.session:rename(rest)
   if not ok then
     return false, err
   end
   home:set_channel_name(home.session.channel)
-  if starred then
-    channels.set_starred(home._cwd, old, false)
-    channels.set_starred(home._cwd, home._channel, true)
-  end
   return true
 end
 
@@ -280,18 +309,6 @@ function M.commands.fork(home, rest, later)
       util.notify(string.format("unfinished tasks stay in #%s; #%s has only their messages", home._channel, name), vim.log.levels.INFO)
     end
   end)
-  return true
-end
-
-function M.commands.star(home, rest)
-  if rest ~= "" then
-    return false, "/star takes no arguments; it stars this channel, or takes the star away"
-  end
-  local on = not channels.starred(home._cwd)[home._channel]
-  if not channels.set_starred(home._cwd, home._channel, on) then
-    return false, "could not save the star"
-  end
-  util.notify(string.format("#%s is %s", home._channel, on and "starred: it comes first in the list of channels" or "not starred any more"), vim.log.levels.INFO)
   return true
 end
 

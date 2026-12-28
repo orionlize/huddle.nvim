@@ -216,7 +216,7 @@ run_test("log: it has the commands of its agent, not those of the channel", func
     for _, name in ipairs({ "/compact", "/model", "/review", "/clear" }) do
       assert_true(vim.tbl_contains(all, name), "missing " .. name)
     end
-    for _, name in ipairs({ "/add", "/bots", "/fork", "/channel", "/tasks", "/pin" }) do
+    for _, name in ipairs({ "/add", "/fork", "/channel", "/tasks", "/pin" }) do
       assert_true(not vim.tbl_contains(all, name), "unexpected " .. name)
     end
     assert_true(#labels("/channel m") == 0 and #labels("/cancel @") ~= 1 and #labels("/add mock_") == 0, "no arguments either")
@@ -267,5 +267,58 @@ run_test("log: it has the commands of its agent, not those of the channel", func
     log:submit()
     assert_true(vim.deep_equal(h.g.messages[#h.g.messages].fresh, { "a" }), "a starts again")
     has(h.text(), "COMPACTED")
+  end)
+end)
+
+run_test("log: /clear clears the agent log view and keeps following its new session", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a FIRST_Q")
+    h.wait_prompt("a", 1)
+    h.g.members.a:_on_event({ type = "usage", used = 123, size = 1000, cost = 0.01 })
+    h.done("a", "FIRST_A")
+
+    -- Open the agent's detail view and verify its history is rendered.
+    local task1 = h.g.turn_of[h.g.blocks[#h.g.blocks].id]
+    h.v:open_log(task1)
+    local log = require("huddle.view").get(vim.api.nvim_get_current_buf())
+    assert_true(log ~= nil and log.session == h.g.members.a, "opened live agent log")
+    has(t.buf_text(log.buf), "FIRST_Q")
+    has(t.buf_text(log.buf), "FIRST_A")
+
+    -- /clear in the detail view clears the transcript immediately while keeping the channel's answer.
+    log:append_prompt_text("/clear")
+    log:submit()
+    assert_true(vim.api.nvim_get_current_buf() == log.buf, "stay in log buffer")
+    assert_true(#log.session.blocks == 0 and log.session.state == "stopped" and log.session.usage == nil, "fresh stopped session")
+    lacks(t.buf_text(log.buf), "FIRST_Q")
+    lacks(t.buf_text(log.buf), "FIRST_A")
+    has(h.text(), "FIRST_A")
+
+    -- Sending a new message in the cleared detail view runs in the same log buffer without old history.
+    log:append_prompt_text("SECOND_Q")
+    log:submit()
+    local p2 = h.wait_prompt("a", 2)
+    lacks(p2, "FIRST_Q")
+    lacks(p2, "FIRST_A")
+    h.done("a", "SECOND_A")
+    assert_true(log.session == h.g.members.a, "log follows new session")
+    has(t.buf_text(log.buf), "SECOND_Q")
+    has(t.buf_text(log.buf), "SECOND_A")
+    lacks(t.buf_text(log.buf), "FIRST_Q")
+    lacks(t.buf_text(log.buf), "FIRST_A")
+
+    -- Earlier pre-clear answer in the channel still opens its own old log, and /clear there switches to the cleared live log.
+    h.v:show()
+    h.v:open_log(task1)
+    local old_log = require("huddle.view").get(vim.api.nvim_get_current_buf())
+    assert_true(old_log ~= nil and old_log ~= log, "old answer opens its own log")
+    has(t.buf_text(old_log.buf), "FIRST_A")
+    lacks(t.buf_text(old_log.buf), "SECOND_A")
+
+    old_log:append_prompt_text("/clear")
+    old_log:submit()
+    wait_for(function() return vim.api.nvim_get_current_buf() == log.buf end, 1000, "switches to cleared live log")
+    assert_true(#log.session.blocks == 0, "live log cleared")
+    lacks(t.buf_text(log.buf), "SECOND_A")
   end)
 end)
