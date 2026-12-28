@@ -645,7 +645,7 @@ run_test("tasks: the panel lists tasks, and its keys work on them", function()
 
     local keys = vim.tbl_map(function(m) return m.desc end, vim.api.nvim_buf_get_keymap(v.buf, "n"))
     assert_true(vim.tbl_contains(keys, "huddle: retry or resume the task at the cursor"), "keymap")
-    assert_true(vim.deep_equal(labels(g, "/retry "), { "@b", "@all" }), vim.inspect(labels(g, "/retry ")))
+    assert_true(vim.deep_equal(labels(g, "/retry "), { "@b", "all" }), vim.inspect(labels(g, "/retry ")))
   end)
 end)
 

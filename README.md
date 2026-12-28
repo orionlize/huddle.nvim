@@ -23,7 +23,7 @@ The video is older than some changes: `/reply` no longer opens a thread, and `/r
 
 ### Multi-Agent Channels (`:Huddle [channel]`)
 - **Multiple agents in one buffer**: Add any mix of `agy`, `claude`, and `codex` topics to a shared channel, with custom role names (`/add claude:dev`, `/add codex:reviewer`) or numbered topics (`claude#01`, `claude#02`).
-- **Parallel fan-out**: Run several agents at once with `/add claude,codex` or `@all` — each topic keeps its own isolated CLI session and context while working in the same directory.
+- **Parallel fan-out**: Run several agents at once with `/add claude,codex` — each topic keeps its own isolated CLI session and context while working in the same directory.
 - **Task chaining (`after:`)**: Relay work from one agent to the next in a single message or across turns (`/add codex after:dev review the fix`, `after:claude,agy`, `after:all`).
 - **Answer references (`#r12`)**: Every answer gets an id; cite it with `#r12` (with `blink.cmp` preview), jump to it with `gf`, or press `@` / `#` directly on any task header to reply or collect references.
 - **Clean channel view + full agent logs**: Each task updates a single live status line in place, then renders its final output with duration, file count, and timestamp. Press `<CR>` or `gf` on any task header to inspect the full session log (thoughts, tool calls, diffs) in its own buffer, run that agent's own CLI commands (such as `/compact`), and press `<C-o>` to return.
@@ -187,7 +187,7 @@ Only `codex` enforces `read-only` with a sandbox. `claude` asks before it edits 
 
 > **Known limitation**: `role:reviewer` is not read-only on `agy`. In a test with `agy` 1.6.4 (2026-12-25), a reviewer that was explicitly asked to write a file did so without a permission request. For a review that must not change anything, use `codex` or `claude`.
 
-With `"read-only"`, no provider asks for what only reads (`auto_allow_reads`): web searches, web pages, and simple commands such as `curl -sL 'https://…'` to a public site, `rg`, `cat`, `git diff`, and pipes of them. Everything else is still asked for, also scripts such as `python3 -c`, because they can do anything. `codex` runs commands in its sandbox without network, and asks to leave it; for the same simple commands, that is allowed without asking too. A page that misleads an agent could make it put what it has read into a URL; to be asked for these too, set `providers = { claude = { auto_allow_reads = false }, agy = { auto_allow_reads = false }, codex = { auto_allow_reads = false } }` in the role.
+With `"read-only"`, no provider asks for what only reads (`auto_allow_reads`): web searches, web pages, and simple commands such as `curl -s 'https://…'` to a public site, `rg`, `cat`, `git diff`, and pipes of them. Everything else is still asked for: scripts such as `python3 -c`, because they can do anything; files outside the project, also as an absolute pattern such as `rg '/api'`; `git` in another directory than that of the session; searches that follow links (`grep -R`, `rg -L`); environment variables (`jq env`); pages on this computer or in the local network; and `curl -L`, because a public page can lead there. This applies only to what the CLI asks for: `claude` runs some reading commands without a request, such as `grep -R`, also when they follow a link out of the project. `codex` runs commands in its sandbox without network, and asks to leave it; for the same simple commands, that is allowed without asking too. A page that misleads an agent could make it put what it has read into a URL or a search, such as an `.env` file in the project. On `codex` that can be any file, because its sandbox allows reading all of them without a request; to be asked for these too, set `providers = { claude = { auto_allow_reads = false }, agy = { auto_allow_reads = false }, codex = { auto_allow_reads = false } }` in the role.
 
 The default `developer` and `tester` roles only have instructions. `committer` has git commit instructions and defaults to `provider = "agy"`.
 
@@ -264,7 +264,7 @@ opts = {
 - With `tolerant = true`, a step also runs if an agent in its `after` failed. `output = function(text, run)` returns what the channel shows as the answer and data for later steps; `nil` asks the agent once to correct the form. `input = function(run)` returns what the agent gets instead of the answers of its `after`; or `nil` and why the step is skipped; or `nil, nil` and an answer, so that no agent is needed. `run` has the `goal` and the `answers` (`text`, `data`) by agent. See `lua/huddle/checks.lua` and `lua/huddle/deepresearch.lua`.
 - A step gets the last answer of each agent in its `after`. Of an answer over 16 kB, the middle is left out, and the prompt says where to read it.
 - `role`, `model`, `effort`, and `provider` can be set in `agents.<name>` (overriding step defaults, with `false` clearing an inherited field) or on the first step of an agent. Without an agent or step `provider`, a step uses the role's `provider` when the role also fixes a `model` (and the step has no `model` of its own), otherwise the workflow's `provider` (unless `false`), then the role's `provider`, then `review_provider` for read-only roles and `default_provider` for all others. If it cannot be started, another installed provider is used unless a fixed `model` is set. For read-only roles, fallback prefers the Codex sandbox, then Claude with manual approval. `/workflow feature codex:dev claude:reviewer <goal>` chooses them for one run (dropping any `model` paired with a different configured provider).
-- Each run uses internal agents of its own, without adding bots to the channel (they do not appear in the winbar, `@all`, or `/remove`, and never conflict with agents of the same name in the channel). Their CLI processes stop when the run no longer needs them, while their logs stay viewable with `<CR>`.
+- Each run uses internal agents of its own, without adding bots to the channel (they do not appear in the winbar or `/remove`, and never conflict with agents of the same name in the channel). Their CLI processes stop when the run no longer needs them, while their logs stay viewable with `<CR>`.
 - Waiting steps can still be edited, cancelled, or retried with `/retry`. If a workflow definition or `#r` reference is not valid, nothing runs. `:checkhealth huddle` checks the configured ones.
 
 #### Building custom workflows and roles with an agent (`huddle-workflow`, `huddle-role` skills)
@@ -372,9 +372,8 @@ A channel is a chat shared with all configured providers. `:Huddle` lists the ch
 - **Give it a role**: `/add codex:cr role:reviewer check the parser` uses a [role](#roles). It goes next to `model:` and `effort:`, which come before the role's own. Its instructions are in every prompt of the agent, and it is saved with the channel. A name alone (`codex:reviewer`) has no role. The definition is looked up each time the CLI starts; an agent whose role is no longer configured does not start.
 - **Add several agents at once**: `/add claude,codex compare the parsers` starts multiple agents concurrently in the same directory. A message can also contain multiple lines starting with `/add`; every agent in the message receives the full message.
 - **Continue an existing topic**: `@claude#01 and the docs?` continues that topic in the same session (`@claude#1` is equivalent). If it is busy, the message is queued until the turn ends. `@` only calls agents already in the channel (except a provider added in the same message); an unknown topic or bare `@claude` is refused and kept in the prompt.
-- **Ask all existing topics**: `@all what do you think of #r3?` asks every topic in the channel, resuming older ones as needed. They answer independently, without waiting for or looking up each other's answers. Topics whose CLI is not installed are skipped. A topic also mentioned by name in the same message gets one task using its own `after:` list. Because all topics share the working directory, `@all` fits questions and reviews better than edits.
 - **List agents**: `/tasks` also lists the agents that have nothing to do, with their last answer. `@` on a line inserts the agent's mention into the channel prompt.
-- **Notes**: A message with no valid mention is saved as a note without starting any provider. Only your mentions count — agents cannot call each other. Mentions inside quotes (`> `), code spans, code blocks, file paths (`@claude/file.lua`), or out-of-range numbers (`@claude#0`; valid range is `1`–`9999`) do not trigger agents.
+- **Notes**: A message with no valid mention is saved as a note without starting any provider. There is no `@all`: name each agent that should answer. Only your mentions count — agents cannot call each other. Mentions inside quotes (`> `), code spans, code blocks, file paths (`@claude/file.lua`), or out-of-range numbers (`@claude#0`; valid range is `1`–`9999`) do not trigger agents.
 
 ### Chaining tasks (`after:`)
 
@@ -385,7 +384,7 @@ A channel is a chat shared with all configured providers. `:Huddle` lists the ch
   ```
 - **Targeting**: `after:` belongs to the mention or `/add` before it and accepts multiple names (`after:claude,agy`); before all mentions it is refused. A provider name covers all unfinished tasks across all topics of that provider; `after:claude#02` covers one topic.
 - **It only waits**: If what it names has no unfinished task, the message is refused and stays in the prompt, with the id of the last answer. Refer to answers that are there already with `#r12`.
-- **`after:all`**: Waits for every other agent with an unfinished task. Combining `@all review this` and `/add claude after:all sum up` in one message starts `claude` last. Agents of the same `@all` never wait for each other.
+- **`after:all`**: Waits for every other agent with an unfinished task. Combining `/add agy,codex review this` and, on the next line, `/add claude after:all sum up` in one message starts `claude` last.
 - **Validation**: Names in `after:` never start an agent. A list mixing valid and unknown names is refused; an `after:` with no valid names is treated as ordinary text.
 - **Same provider, new vs. same topic**: `/add claude after:claude now add tests` waits for other `claude` topics and opens a new one; `@claude#01 now add tests` queues directly on the same topic.
 - **Only you decide who waits**: An agent that starts is told what the others are working on, so that it does not redo it, but it cannot put off its own task.
@@ -465,7 +464,7 @@ A channel is a chat shared with all configured providers. `:Huddle` lists the ch
 - **Background work**: Channels keep running when not visible, preserve unsent prompts, notify on completion, and are reachable via `:Huddle next`.
 - **Channel handoff (`/handoff` or `<localleader>h`)**: `/handoff review check the new parser` opens `review` and asks an agent in the current channel to draft its first message (decisions, state, relevant files), landing in `review`'s prompt for you to review and send (or appending to an existing unsent prompt).
   - By default, the last-answering topic writes the draft; mention another topic to choose it (`/handoff review @claude#02 ...`).
-  - The draft defaults to `/add <same-provider>`; name target providers without numbers (`/handoff review @codex ...` or `@all`) to change who receives it. Include `#r12` in the goal to pass that answer to the drafter.
+  - The draft defaults to `/add <same-provider>`; name target providers without numbers (`/handoff review @codex ...`) to change who receives it. Include `#r12` in the goal to pass that answer to the drafter.
   - `<localleader>h` prompts for the channel name and goal (using the topic at the cursor if on a task title).
 - **Naming & cleanup**: Channel names are case-insensitive and allow letters (including Unicode such as `需求`), digits, `-`, `_`, and `.`. An empty channel disappears when closed (`/unpin all`, `/remove all`, `/clear`, then close the buffer; archives remain).
 
@@ -482,15 +481,15 @@ A channel is a chat shared with all configured providers. `:Huddle` lists the ch
 | --- | --- | --- |
 | `/` | `claude`, `agy`, `codex` (chats & agent logs), channels | Dynamic CLI commands & skills (`claude` `initialize` + `system.init` + `.claude/commands` & `.claude/skills`; `agy` `available_commands_update` + `.agents/skills`, `~/.gemini/config/skills`, `~/.agents/skills`, builtin skills; `codex` `~/.codex/prompts`) in single chats and agent logs; channel slash commands in channels |
 | `$` | `codex` | Native Codex skills from `skills/list` (auto-refreshed on `skills/changed`, with disk fallback); referencing `$skill` attaches structured `{ type = "skill", name, path }` entries to `turn/start` |
-| `@` | all | Workspace files & directories relative to session `cwd` (`fd` / `rg` / `git` / Lua fallback, open buffers prioritized), plus channel topics and `@all` in channels |
+| `@` | all | Workspace files & directories relative to session `cwd` (`fd` / `rg` / `git` / Lua fallback, open buffers prioritized), plus channel topics in channels |
 | `#` | channels & their logs | Answer references (`#r1`, `#r2`, ...) with Markdown preview documentation |
 | `after:` | channels & their logs | `all`, agents with unfinished tasks (with current status), and agents mentioned in the same message; also after a comma (`after:claude,`) |
 | `/add ` | channels | Configured providers; also after a comma (`/add claude,`); then `model:`, `effort:`, and `role:` with their values. For `codex` and `agy`, the CLI is asked once for its models and the efforts of each; `effort:` offers those of the chosen model |
 | `/workflow ` | channels | Configured workflows with their steps, and `stats` |
 | `/channel ` | channels | Channels of the current directory with live status |
-| `/cancel ` | channels | Topics with unfinished tasks and `@all` |
-| `/remove `, `/reset `, `/focus `, `/context ` | channels | Channel agents and `@all` (not for `/context`) |
-| `/retry ` | channels | Topics with failed or paused tasks and `@all` |
+| `/cancel ` | channels | Topics with unfinished tasks and `all` |
+| `/remove `, `/reset `, `/focus `, `/context ` | channels | Channel agents and `all` (not for `/context`) |
+| `/retry ` | channels | Topics with failed or paused tasks and `all` |
 
 Optional explicit `blink.cmp` configuration (not required when auto-registration is enabled):
 
@@ -574,7 +573,7 @@ opts = {
 }
 ```
 
-Colors derive automatically from your colorscheme. To customize them, override `HuddleUser` and `HuddleAgent1`–`HuddleAgent6` (titles), or append `Line` (backgrounds), `Avatar`, or `Mention`. Token and chrome groups include `HuddleMention`, `HuddleMentionAll`, `HuddleRef`, `HuddleDep`, `HuddleCmd`, `HuddleUnread`, `HuddleMeta` (right side of titles), and `HuddleActionHint` (inline key hints).
+Colors derive automatically from your colorscheme. To customize them, override `HuddleUser` and `HuddleAgent1`–`HuddleAgent6` (titles), or append `Line` (backgrounds), `Avatar`, or `Mention`. Token and chrome groups include `HuddleMention`, `HuddleRef`, `HuddleDep`, `HuddleCmd`, `HuddleUnread`, `HuddleMeta` (right side of titles), and `HuddleActionHint` (inline key hints).
 
 ## Testing
 

@@ -360,7 +360,7 @@ do
     table.sort(out)
     return table.concat(out, " ")
   end
-  -- Only the mocks, so that `@all` does not start the real CLIs.
+  -- Only the mocks, so that the real CLIs are not started.
   local function with_mocks(fn)
     local options = require("huddle.config").options
     local all_providers = options.providers
@@ -382,7 +382,7 @@ do
     assert_true(ok, tostring(err))
   end
 
-  run_test("channel: an edit can exchange @all and single mentions", function()
+  run_test("channel: an edit can add and take out mentions", function()
     with_mocks(function(h)
       local g = h.g
       h.say("/add mock_codex")
@@ -391,29 +391,27 @@ do
       h.say("/add mock_claude after:mock_agy#01 x")
       local msg = g.messages[3]
       local claude = h.task(msg, "mock_claude#01")
-      assert_true(h.edit(msg, "@all after:mock_agy#01 x2"))
-      assert_true(names(msg.to) == "mock_agy#01 mock_claude#01 mock_codex#01", names(msg.to))
+      assert_true(h.edit(msg, "@mock_claude#01 after:mock_agy#01 @mock_codex#01 after:mock_agy#01 x2"))
+      assert_true(names(msg.to) == "mock_claude#01 mock_codex#01", names(msg.to))
       assert_true(h.task(msg, "mock_claude#01") == claude, "keeps its task")
       for _, name in ipairs(msg.to) do
         local task = h.task(msg, name)
-        assert_true(names(task.deps) == "mock_agy#01" and #task.peers == 2, name .. ": " .. names(task.deps))
-        assert_true(not vim.tbl_contains(task.peers, name), "not its own peer")
+        assert_true(names(task.deps) == "mock_agy#01", name .. ": " .. names(task.deps))
       end
 
       assert_true(h.edit(msg, "@mock_claude#01 after:mock_agy#01 x3"))
       assert_true(names(msg.to) == "mock_claude#01" and #g._tasks == 2, names(msg.to))
-      assert_true(claude.peers == nil and names(claude.deps) == "mock_agy#01", "asked alone again")
+      assert_true(names(claude.deps) == "mock_agy#01", "asked alone again")
     end)
-    -- An agent that has started did not get the @all, so the others wait for it.
+    -- `after:all` includes an agent that has started on the same message.
     with_mocks(function(h)
       h.say("/add mock_agy")
       h.say("/add mock_claude,mock_codex @mock_claude x @mock_codex after:mock_claude y")
       h.wait_prompt("mock_claude#01", 1)
       local msg = h.g.messages[2]
-      assert_true(h.edit(msg, "@all after:all z"))
-      for _, name in ipairs({ "mock_agy#01", "mock_codex#01" }) do
-        assert_true(names(h.task(msg, name).deps) == "mock_claude#01", name .. ": " .. names(h.task(msg, name).deps))
-      end
+      assert_true(h.edit(msg, "@mock_claude#01 x @mock_codex#01 after:all z"))
+      local deps = names(h.task(msg, "mock_codex#01").deps)
+      assert_true(deps == "mock_claude#01", deps)
     end)
   end)
 
@@ -426,7 +424,7 @@ do
       h.say("/add mock_agy busy")
       h.wait_prompt("mock_agy#01", 1)
       h.say("/add mock_claude")
-      h.say("@all after:mock_agy#01 x #r1")
+      h.say("@mock_claude#01 after:mock_agy#01 @mock_codex#01 after:mock_agy#01 x #r1")
       local msg = g.messages[#g.messages]
       local path = h.group.log_path(h.cwd)
       local function snapshot()
@@ -437,7 +435,6 @@ do
             mention = task.mention,
             deps = names(task.deps),
             refs = vim.tbl_map(function(ref) return ref.text end, task.refs),
-            peers = vim.deepcopy(task.peers),
             after = vim.deepcopy(task.after),
             after_at = vim.deepcopy(task.after_at),
           }
@@ -448,12 +445,12 @@ do
         }
       end
       local before = snapshot()
-      assert_true(#before.tasks == 3 and before.tasks[1].refs[1] == "A_DONE" and #before.tasks[1].peers == 2, vim.inspect(before))
+      assert_true(#before.tasks == 2 and before.tasks[1].refs[1] == "A_DONE", vim.inspect(before))
       for text, why in pairs({
         [""] = "message is empty",
         ["nobody"] = "has to mention an agent",
         ["/add mock_claude y #r99"] = "no answer #r99",
-        ["@all y #r1 #r99"] = "no answer #r99",
+        ["@mock_claude#01 y #r1 #r99"] = "no answer #r99",
         ["/add mock_claude after:mock_agy#77 y"] = "no topic mock_agy#77",
         ["/add mock_claude after:mock_codex y\n/add mock_codex after:mock_claude z"] = "would wait for a task that waits for it",
       }) do

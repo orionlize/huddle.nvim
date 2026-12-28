@@ -1390,7 +1390,7 @@ function AgyDriver:_on_request(method, params, respond)
     end
 
     local rule = derive_agy_permission_rule(tc, self._opts.cwd)
-    local reads = self._pcfg.auto_allow_reads and readonly.request(tc.name, tc.rawInput or tc.args)
+    local reads = self._pcfg.auto_allow_reads and readonly.request(tc.name, tc.rawInput or tc.args, self._opts.cwd)
     if allow_once_opt and (reads or (rule and self._always_allowed_rules[rule])) then
       respond({
         outcome = {

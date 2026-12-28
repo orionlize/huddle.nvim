@@ -939,7 +939,7 @@ run_test("channel: mentions and the like are highlighted, also in the prompt", f
   local function check(text, want)
     assert_true(vim.deep_equal(tokens(text), want), text .. ": " .. vim.inspect(tokens(text)))
   end
-  check("@mock_claude#1 看 #r12, @all after:dev,mock_claude#01 go", { "mention @mock_claude#1 mock_claude#01", "ref #r12", "mention @all all", "dep after:dev,mock_claude#01" })
+  check("@mock_claude#1 看 #r12, @all after:dev,mock_claude#01 go", { "mention @mock_claude#1 mock_claude#01", "ref #r12", "dep after:dev,mock_claude#01" })
   check("/add mock_agy:tester，mock_codex @tester", { "command /add", "mention mock_agy:tester tester", "mention mock_codex mock_codex", "mention @tester tester" })
   check("/cancel @dev\n/usr/bin /address", { "command /cancel", "mention @dev dev" })
   check("> @dev #r1\n`@dev` me@dev @dev/x x#r1 after:block\n```\n@dev\n```", {})

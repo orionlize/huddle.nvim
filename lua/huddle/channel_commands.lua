@@ -141,7 +141,7 @@ local HELP_SECTIONS = {
 }
 
 local HELP_SYNTAX = {
-  { "@name task", "Give an agent a task; @all calls every provider" },
+  { "@name task", "Give an agent a task" },
   { "after:name", "Behind @name: start when that other agent has finished, with its answer" },
   { "#r1", "Refer to an answer, so that the agent gets it" },
   { "role: model: effort:", "Settings of a new agent, after its name in /add" },

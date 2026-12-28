@@ -163,15 +163,11 @@ function M.channel_handoff(home, args)
   end
 
   local writer, readers = nil, {}
-  local mentioned, _, _, _, _, broadcast = group_mod.parse_mentions(goal, group:topic_names(), true)
-  for _, mention in ipairs(mentioned) do
+  for _, mention in ipairs((group_mod.parse_mentions(goal, group:topic_names()))) do
     if group.topics[mention] then
       writer = writer or mention
     elseif vim.tbl_contains(config.provider_names(), mention) then
-      -- `@all` stands for the providers that can be started.
-      if not broadcast[mention] or providers.resolve(mention, config.options.providers[mention]) then
-        readers[#readers + 1] = mention
-      end
+      readers[#readers + 1] = mention
     else
       return false, "there is no topic " .. mention
     end

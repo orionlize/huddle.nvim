@@ -528,7 +528,7 @@ run_test("channel: /cancel cancels the named tasks", function()
     end
     local count = #g.messages
     local got, items = labels(h.v, "/cancel @mock_codex#01 @mock_c")
-    assert_true(vim.deep_equal(got, { "@mock_claude#01", "@mock_codex#01", "@mock_claude#02", "@mock_agy#01", "@all" }), vim.inspect(got))
+    assert_true(vim.deep_equal(got, { "@mock_claude#01", "@mock_codex#01", "@mock_claude#02", "@mock_agy#01", "all" }), vim.inspect(got))
     assert_true(items[1].textEdit.range.start.character == #"/cancel @mock_codex#01 ", vim.inspect(items[1]))
     assert_true(labels(h.v, "/cancel mock")[1] == "mock_claude#01", "without @")
 

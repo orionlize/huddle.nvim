@@ -1193,7 +1193,7 @@ run_test("workflow: design read-only fallback, the provider of a workflow, disab
   end)
 end)
 
-run_test("workflow: internal bots stay out of channel roster, winbar, @all, /remove, /clear, and same-named channel bots", function()
+run_test("workflow: internal bots stay out of channel roster, winbar, after:all, /remove, /clear, and same-named channel bots", function()
   with_workflows({}, function(h)
     -- Add a real channel bot named `dev` (on mock_codex, no role) and `helper`.
     h.say("/add mock_codex:dev,mock_agy:helper")
@@ -1214,10 +1214,18 @@ run_test("workflow: internal bots stay out of channel roster, winbar, @all, /rem
     assert_true(info.running == 1, "winbar running count includes workflow task")
     assert_true(h.g:agent_list()[1].status == "idle, no answer yet", "channel bot dev stays idle while internal dev runs")
 
-    -- `@all` calls only the 2 channel bots, never internal workflow bots.
-    h.say("@all say hi")
-    t.wait_for(function() return #(h.prompts_by_key.dev or {}) == 1 and #(h.prompts_by_key.helper or {}) == 1 end, 1000, "@all hits only channel bots")
-    assert_true(not h.prompts.reviewer, "@all never calls workflow reviewer")
+    -- `after:all` does not wait for the internal bots either.
+    local messages, tasks = #h.g.messages, #h.g._tasks
+    h.notes = {}
+    h.say("@helper after:all sum up")
+    h.noted("no other agent has an unfinished task")
+    assert_true(#h.g.messages == messages and #h.g._tasks == tasks, "nothing is sent")
+    h.v:clear_prompt()
+
+    -- A mention calls the channel bot, not the internal one of the same name.
+    h.say("@dev @helper say hi")
+    t.wait_for(function() return #(h.prompts_by_key.dev or {}) == 1 and #(h.prompts_by_key.helper or {}) == 1 end, 1000, "only channel bots")
+    assert_true(not h.prompts.reviewer, "the workflow reviewer is not called")
     local own_msgs = h.prompts_by_key.dev[1]:match("Your task, and the messages that belong to it:(.-)Tasks of other agents") or h.prompts_by_key.dev[1]
     assert_true(not own_msgs:find("build parser", 1, true), "channel dev does not receive workflow prompt as its own:\n" .. own_msgs)
 

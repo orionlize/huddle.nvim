@@ -1059,11 +1059,7 @@ local function build_mention_items(group, trigger, row0, col0)
       },
     }
   end
-  local topics = group:topic_list()
-  if #topics > 1 and not vim.tbl_contains(config.provider_names(), "all") then
-    add("all", "every topic", "the same task for each")
-  end
-  for _, topic in ipairs(topics) do
+  for _, topic in ipairs(group:topic_list()) do
     add(topic.name, topic.provider .. ", " .. topic.state, topic.title)
   end
   return items
@@ -1382,16 +1378,17 @@ local function build_cancel_items(group, line, row0, col0, around)
   local word = names:match("[^%s,]*$")
   local at = (word == "" or vim.startswith(word, "@")) and "@" or ""
   local items = {}
-  local function add(name, status, text)
+  local function add(name, status, text, label)
+    label = label or at .. name
     items[#items + 1] = {
-      label = at .. name,
+      label = label,
       filterText = at .. name,
       kind = get_kinds().Reference,
       labelDetails = { description = status },
       documentation = text and { kind = "plaintext", value = text } or nil,
       sortText = string.format("!%03d", #items),
       textEdit = {
-        newText = at .. name,
+        newText = label,
         range = {
           start = { line = row0, character = col0 - #word },
           ["end"] = { line = row0, character = col0 },
@@ -1404,7 +1401,7 @@ local function build_cancel_items(group, line, row0, col0, around)
     add(entry.name, entry.status, entry.text or entry.title)
   end
   if #open > 0 and NAMED_COMMANDS[cmd] and not vim.tbl_contains(config.provider_names(), "all") then
-    add("all", NAMED_COMMANDS[cmd])
+    add("all", NAMED_COMMANDS[cmd], nil, "all")
   end
   return items
 end

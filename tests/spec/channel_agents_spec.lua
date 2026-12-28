@@ -91,7 +91,6 @@ run_test("channel: /add opens agents, and @ only calls those that are there", fu
       assert_true(#g.messages == count and h.v:get_prompt_text() == text, "nothing should be sent: " .. text)
     end
     refused("@mock_claude x", "there is no mock_claude in this channel yet; /add mock_claude")
-    refused("@all x", "there is no agent in this channel yet")
     refused("/add", "say which provider")
     refused("/add typo x", "no such provider: typo")
     refused("/add all x", "no such provider: all")
@@ -118,17 +117,16 @@ run_test("channel: /add opens agents, and @ only calls those that are there", fu
       return vim.tbl_map(function(i) return i.label end, res.items)
     end
     local at = labels("@mock_c")
-    assert_true(vim.tbl_contains(at, "@mock_claude#01") and vim.tbl_contains(at, "@all") and not vim.tbl_contains(at, "@mock_claude"), vim.inspect(at))
+    assert_true(vim.tbl_contains(at, "@mock_claude#01") and not vim.tbl_contains(at, "@all") and not vim.tbl_contains(at, "@mock_claude"), vim.inspect(at))
     assert_true(vim.tbl_contains(labels("/add "), "mock_claude") and not vim.tbl_contains(labels("/add "), "all"), "providers")
     assert_true(not vim.tbl_contains(labels("/add mock_claude,"), "mock_claude"), "not twice")
 
-    -- @all is every agent of the channel, not every provider.
-    h.say("@all hi")
+    h.say("@mock_claude#01 @mock_codex#01 hi")
     assert_true(vim.deep_equal(g.messages[#g.messages].to, { "mock_claude#01", "mock_codex#01" }), vim.inspect(g.messages))
     local p = h.wait_prompt("mock_claude#01", 1)
     h.wait_prompt("mock_codex#01", 1)
-    assert_true(p:find("independent answers", 1, true) and p:find('You are "mock_claude#01"', 1, true) and not p:find("/add", 1, true), p)
-    assert_true(g.topics["mock_claude#01"].title == "@all hi", g.topics["mock_claude#01"].title)
+    assert_true(p:find('You are "mock_claude#01"', 1, true) and not p:find("/add", 1, true), p)
+    assert_true(g.topics["mock_claude#01"].title == "@mock_claude#01 @mock_codex#01 hi", g.topics["mock_claude#01"].title)
 
     -- With a task, next to an agent that is there. Several lines each have their own after:.
     h.say("/add mock_agy look at it, @mock_claude#01 too\n/add mock_claude after:mock_agy sum up")
@@ -447,108 +445,36 @@ run_test("channel: /tasks also lists idle agents, and @ mentions one", function(
   end)
 end)
 
-run_test("channel: @all asks every topic independently", function()
+run_test("channel: @all is only text, and after:all waits for the others", function()
   with_group(function(h)
     local g, parse = h.g, h.group.parse_mentions
-    local everyone = { "mock_agy", "mock_claude", "mock_codex" }
-    -- Only these, without the default ones: the real CLIs must not be started.
-    local options = require("huddle.config").options
-    local all_providers = options.providers
-    options.providers = {}
-    for _, name in ipairs(everyone) do
-      options.providers[name] = all_providers[name]
-    end
-    local passed_ok, failure = pcall(function()
-    local names, after, last = parse("请@all看看 @all")
-    assert_true(vim.deep_equal(names, everyone) and last == "all" and after.all == nil, vim.inspect({ names, after, last }))
-    for _, text in ipairs({ "@all/x.lua", "@allow", "me@all", "`@all`", "> @all", "@all#1", "@all-in" }) do
-      assert_true(#parse(text) == 0, text)
-    end
-    -- A provider mentioned by name has its own after:.
-    names, after = parse("@mock_claude fix, @all after:mock_claude review")
-    assert_true(vim.deep_equal(names, { "mock_claude", "mock_agy", "mock_codex" }), vim.inspect(names))
-    assert_true(vim.deep_equal(after, { mock_claude = {}, mock_agy = { "mock_claude" }, mock_codex = { "mock_claude" } }), vim.inspect(after))
-
     h.say("/add mock_agy,mock_claude,mock_codex")
+    assert_true(#parse("请@all看看 @all", g:topic_names()) == 0, "no mention")
+    local names, after, last = parse("@mock_claude#01 fix, @all look", g:topic_names())
+    assert_true(vim.deep_equal(names, { "mock_claude#01" }) and last == "mock_claude#01" and after.all == nil, vim.inspect({ names, after, last }))
+    -- An `after:` behind it belongs to nobody.
+    local text = "@mock_claude#01 fix, @all after:mock_codex#01 look"
+    after = select(2, parse(text, g:topic_names()))
+    assert_true(vim.deep_equal(after["mock_claude#01"], {}) and select(7, parse(text, g:topic_names())), vim.inspect(after))
+    h.say(text)
+    h.noted("put after: behind the agent that has to wait")
+    assert_true(#g.messages == 1 and not g:is_busy(), "not sent")
+    h.v:clear_prompt()
+
+    -- A note, as any other message that mentions nobody.
     h.say("@all first")
-    local p
-    for _, name in ipairs(everyone) do
-      p = h.wait_prompt(name .. "#01", 1)
-      assert_true(p:find("to get independent answers", 1, true) and not p:find("Do not redo them", 1, true), p)
-    end
-    assert_true(p:find("(also mock_agy#01, mock_claude#01)", 1, true) ~= nil, p)
-    assert_true(vim.deep_equal(g.messages[2].to, { "mock_agy#01", "mock_claude#01", "mock_codex#01" }), vim.inspect(g.messages[2]))
+    assert_true(#g.messages == 2 and not g:is_busy() and next(g.members) == nil, "nobody is called")
 
-    -- after:all waits for the unfinished ones; the answers of the others need their ids.
+    h.say("@mock_agy#01 @mock_codex#01 review\n/add mock_claude:sum after:all sum up")
+    h.wait_prompt("mock_agy#01", 1)
+    h.wait_prompt("mock_codex#01", 1)
+    h.has("## sum\nWaiting for mock_agy#01, mock_codex#01\n")
     h.done("mock_agy#01", "AGY1")
-    h.say("/add mock_claude after:all sum up #r1")
-    h.has("## mock_claude#02\nWaiting for mock_claude#01, mock_codex#01\n")
-    h.done("mock_claude#01", "CLAUDE1")
+    assert_true(#(h.prompts.sum or {}) == 0, "waits for both")
     h.done("mock_codex#01", "CODEX1")
-    p = h.wait_prompt("mock_claude#02", 1)
-    assert_true(p:find("AGY1", 1, true) and p:find("CLAUDE1", 1, true) and p:find("CODEX1", 1, true), p)
-    assert_true(not p:find("independent answers", 1, true), p)
-    h.done("mock_claude#02", "SUM")
-
-    -- It only waits. Nobody waits for the others of the same @all.
-    h.say("@all after:all comment")
-    assert_true(not g:is_busy() and h.v:get_prompt_text() == "@all after:all comment", "nothing to wait for")
-    h.say("@mock_claude#02 more")
-    h.wait_prompt("mock_claude#02", 2)
-    h.say("@all after:all comment")
-    assert_true(#g._tasks == 5 and #h.prompts["mock_agy#01"] == 1, "all wait")
-    h.done("mock_claude#02", "MORE")
-    for topic, n in pairs({ ["mock_agy#01"] = 2, ["mock_claude#01"] = 2, ["mock_claude#02"] = 3, ["mock_codex#01"] = 2 }) do
-      p = h.wait_prompt(topic, n)
-      assert_true(topic == "mock_claude#02" or p:find("MORE", 1, true) ~= nil, topic .. ": " .. p)
-    end
-    for _, topic in ipairs({ "mock_agy#01", "mock_claude#01", "mock_claude#02", "mock_codex#01" }) do
-      h.done(topic, "COMMENT")
-    end
-
-    -- Everything in one message. Earlier answers have nothing to do with it.
-    h.say("@all review\n/add mock_claude:sum after:all sum up")
-    local four = { "mock_agy#01", "mock_claude#01", "mock_claude#02", "mock_codex#01" }
-    for _, topic in ipairs(four) do
-      h.wait_prompt(topic, topic == "mock_claude#02" and 4 or 3)
-    end
-    h.has("## sum\nWaiting for ")
-    for _, topic in ipairs(four) do
-      assert_true(#(h.prompts.sum or {}) == 0, "waits for " .. topic)
-      h.done(topic, ({ ["mock_agy#01"] = "AGY3", ["mock_codex#01"] = "CODEX3" })[topic] or "OK3")
-    end
-    p = h.wait_prompt("sum", 1)
-    assert_true(p:find("AGY3", 1, true) and p:find("CODEX3", 1, true) and not p:find("SUM", 1, true) and not p:find("COMMENT", 1, true), p)
+    local p = h.wait_prompt("sum", 1)
+    assert_true(p:find("AGY1", 1, true) and p:find("CODEX1", 1, true), p)
     h.done("sum", "ok")
-
-    -- Providers that are not installed are left out, and reported once.
-    local opts = require("huddle.config").options.providers
-    local cmds = {}
-    local ok, err = pcall(function()
-      cmds.mock_codex, opts.mock_codex.cmd = opts.mock_codex.cmd, { "/nonexistent/cli" }
-      h.notes = {}
-      h.say("@all x")
-      h.wait_prompt("mock_agy#01", 4)
-      h.wait_prompt("mock_claude#01", 4)
-      h.wait_prompt("mock_claude#02", 5)
-      h.wait_prompt("sum", 2)
-      assert_true(#h.prompts["mock_codex#01"] == 3, "codex is not installed")
-      wait_for(function() return #h.notes > 0 end, 1000, "a notice")
-      assert_true(table.concat(h.notes, "\n"):find("cannot be started: mock_codex#01", 1, true) ~= nil, vim.inspect(h.notes))
-      for _, topic in ipairs({ "mock_agy#01", "mock_claude#01", "mock_claude#02", "sum" }) do
-        h.done(topic, "ok")
-      end
-      for _, name in ipairs({ "mock_agy", "mock_claude" }) do
-        cmds[name], opts[name].cmd = opts[name].cmd, { "/nonexistent/cli" }
-      end
-      local count = #g.messages
-      h.say("@all y")
-      assert_true(#g.messages == count and not g:is_busy() and h.v:get_prompt_text() == "@all y", "nobody to ask")
-    end)
-    for name, cmd in pairs(cmds) do
-      opts[name].cmd = cmd
-    end
-    assert_true(ok, tostring(err))
 
     local function labels(line)
       local res
@@ -556,12 +482,8 @@ run_test("channel: @all asks every topic independently", function()
       wait_for(function() return res end, 5000, "completion")
       return vim.tbl_map(function(i) return i.label end, res.items)
     end
-    assert_true(vim.tbl_contains(labels("@al"), "@all"), "@all is offered")
-    assert_true(vim.deep_equal(labels("@all x, @mock_claude#01 after:"), { "mock_agy#01", "sum", "mock_claude#02", "mock_codex#01" }), "agents of the @all")
-    assert_true(vim.deep_equal(labels("@all after:"), {}), "not each other")
-    end)
-    options.providers = all_providers
-    assert_true(passed_ok, tostring(failure))
+    assert_true(not vim.tbl_contains(labels("@al"), "@all"), "@all is not offered")
+    assert_true(vim.deep_equal(labels("@mock_agy#01 x, @mock_claude#01 after:"), { "mock_agy#01" }), vim.inspect(labels("@mock_agy#01 x, @mock_claude#01 after:")))
   end)
 end)
 

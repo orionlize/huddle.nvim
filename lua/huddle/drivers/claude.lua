@@ -648,10 +648,15 @@ function ClaudeDriver:start(resume_session_id, cb, fork_at)
   -- Without the echo we could not tell which result ends the turn.
   self._can_steer = vim.tbl_contains(cmd, "--replay-user-messages")
 
+  local env = self._opts.env
+  if self._pcfg.auto_allow_reads then
+    -- Requests do not say where the shell is. With this, a `cd` does not last until the next command.
+    env = vim.tbl_extend("force", env or {}, { CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR = "1" })
+  end
   self._transport = transport_mod.new({
     cmd = cmd,
     cwd = self._opts.cwd,
-    env = self._opts.env,
+    env = env,
     on_line = function(line)
       self:_on_line(line)
     end,
@@ -860,6 +865,7 @@ function ClaudeDriver:_on_line(line)
   local parent_id = (type(msg.parent_tool_use_id) == "string" and msg.parent_tool_use_id ~= "") and msg.parent_tool_use_id or nil
   if mtype == "system" then
     if msg.subtype == "init" then
+      self._shell_cwd = msg.cwd
       if type(msg.session_id) == "string" and msg.session_id ~= "" then
         self._session_id = msg.session_id
         self:_emit({ type = "session", session_id = msg.session_id })
@@ -1157,6 +1163,10 @@ function ClaudeDriver:_handle_assistant_message(message, parent_id)
         elseif blk.type == "redacted_thinking" and not self._msg_streamed_thought then
           self:_emit({ type = "thought_delta", text = "[redacted thinking]", parent_id = parent_id })
         elseif blk.type == "tool_use" and blk.id then
+          if blk.name == "EnterWorktree" or blk.name == "ExitWorktree" then
+            -- The shell moves too; the next turn says where it is.
+            self._shell_cwd = false
+          end
           self:_emit({
             type = "tool_call",
             id = blk.id,
@@ -1379,7 +1389,7 @@ function ClaudeDriver:_handle_control_request(msg)
       })
       return
     end
-    if self._pcfg.auto_allow_reads and readonly.request(tool_name, req.input) then
+    if self._pcfg.auto_allow_reads and readonly.request(tool_name, req.input, self._opts.cwd, self._shell_cwd) then
       self:_send_json({
         type = "control_response",
         response = {

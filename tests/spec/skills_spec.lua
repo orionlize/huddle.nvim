@@ -343,7 +343,9 @@ run_test("skills: :Huddle skill command, completion, setup auto_install, and hea
         local status_text = table.concat(notices, "\n")
         assert_true(status_text:find("[installed]", 1, true) ~= nil and status_text:find("[missing]", 1, true) ~= nil, status_text)
 
-        -- Project scope via command
+        -- Project scope via command: the working directory outside a chat, and that of the chat in one.
+        -- Other specs can leave a chat as the current buffer.
+        vim.cmd("enew")
         local orig_cwd = vim.fn.getcwd()
         vim.cmd.cd(vim.fn.fnameescape(proj))
         local ok_proj, err_proj = pcall(function()
@@ -353,6 +355,16 @@ run_test("skills: :Huddle skill command, completion, setup auto_install, and hea
           vim.cmd("Huddle skill uninstall project agy")
           assert_true(vim.uv.fs_lstat(proj .. "/.agents/skills/huddle-workflow") == nil, "project workflow skill should be uninstalled")
           assert_true(vim.uv.fs_lstat(proj .. "/.agents/skills/huddle-role") == nil, "project role skill should be uninstalled")
+
+          local chat_proj = home .. "/chat_proj"
+          vim.fn.mkdir(chat_proj, "p")
+          with_stubs(require("huddle.view"), {
+            get = function() return { session = { cwd = chat_proj } } end,
+          }, function()
+            vim.cmd("Huddle skill install project agy")
+          end)
+          assert_true(vim.uv.fs_lstat(chat_proj .. "/.agents/skills/huddle-workflow") ~= nil, "a chat should install to its own project")
+          assert_true(vim.uv.fs_lstat(proj .. "/.agents/skills/huddle-workflow") == nil, "a chat should not install to the working directory")
         end)
         vim.cmd.cd(vim.fn.fnameescape(orig_cwd))
         assert_true(ok_proj, tostring(err_proj))

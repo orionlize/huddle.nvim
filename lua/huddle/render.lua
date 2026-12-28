@@ -562,9 +562,7 @@ function M.add_token_hls(hls, lines, first_row, channel, agent_groups, no_comman
   table.sort(names)
   for _, token in ipairs(require("huddle.group").tokens(lines, names)) do
     local group = TOKEN_GROUPS[token.kind]
-    if token.name == "all" then
-      group = "HuddleMentionAll"
-    elseif token.kind == "mention" then
+    if token.kind == "mention" then
       group = agent_groups[token.name] and (agent_groups[token.name] .. "Mention") or "HuddleMention"
     end
     if not (no_commands and (token.kind == "command" or token.kind == "option")) then
@@ -1839,8 +1837,6 @@ local function set_speaker_highlights()
     chip(name, fg and readable_rgb(fg, bg, text_fg), 0.12, false)
   end
   chip("HuddleMention", text_fg, 0.12, true)
-  local everyone = resolve_hl_fg("Special")
-  chip("HuddleMentionAll", everyone and readable_rgb(everyone, bg, text_fg), 0.16, true)
 
   define("HuddleUser", "HuddleRoleUser", 0.08)
   define("HuddleRecalled", "Comment", 0)

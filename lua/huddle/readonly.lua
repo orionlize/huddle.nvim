@@ -12,7 +12,8 @@ local function set(list)
   return out
 end
 
-local WEB_TOOLS = set({ "WebSearch", "WebFetch", "search_web", "read_url", "read_url_content", "fetch_url" })
+local WEB_SEARCHES = set({ "WebSearch", "search_web" })
+local WEB_PAGES = set({ "WebFetch", "read_url", "read_url_content", "fetch_url" })
 
 ---@param text string
 ---@param at integer where the quote opens
@@ -83,11 +84,13 @@ local function split(text)
   return #commands > 0 and commands or nil
 end
 
----@param url string
+---@param url any
 ---@return boolean is_public not a service on this computer or in the local network, as far as the name shows it
 local function is_public_url(url)
-  local host, after = url:lower():match("^https?://([%w.-]+)(.?)")
-  if not host or not after:match("^[/:?#]?$") or not host:match("%.%a[%w-]*$") then
+  -- Nothing but a host and a port: `http://a.org:x@127.0.0.1/` goes to what is after the `@`.
+  local authority = type(url) == "string" and url:lower():match("^https?://([^/?#]*)") or ""
+  local host = authority:match("^[%w.-]+$") or authority:match("^([%w.-]+):%d+$")
+  if not host or not host:match("%.%a[%w-]*$") then
     return false
   end
   return not vim.iter({ "localhost", "local", "internal", "lan", "home", "arpa" }):any(function(suffix)
@@ -95,7 +98,35 @@ local function is_public_url(url)
   end)
 end
 
-local CURL_FLAGS = set({ "--silent", "--show-error", "--location", "--fail", "--head", "--compressed" })
+---@param path string
+---@param root string without links, as `cwd`
+---@param cwd string
+---@return boolean
+local function is_inside(path, root, cwd)
+  path = vim.startswith(path, "/") and path or cwd .. "/" .. path
+  -- Links count as what they point to.
+  path = vim.uv.fs_realpath(path) or vim.fs.normalize(path, { expand_env = false })
+  return path == root or vim.startswith(path, (root:gsub("/$", "")) .. "/")
+end
+
+---Whether no word can be a file outside the project. It is not known which words are files, so patterns such as `/x` count too.
+---@param args string[]
+---@param root string
+---@param cwd string
+---@return boolean
+local function stays_inside(args, root, cwd)
+  return vim.iter(args):all(function(arg)
+    if not vim.startswith(arg, "-") then
+      return is_inside(arg, root, cwd)
+    end
+    -- The value of an option can be a part of it: `-f/x`, `-f../x`, `--file=x`.
+    local value = arg:match("^%-%-[%w-]+=(.*)$") or arg:match("^%-%w*(/.+)$") or arg:match("^%-%w(.+)$")
+    return not arg:find("../", 1, true) and (not value or is_inside(value, root, cwd))
+  end)
+end
+
+-- Not `--location`: a public page can lead to a local address.
+local CURL_FLAGS = set({ "--silent", "--show-error", "--fail", "--head", "--compressed" })
 local CURL_VALUES = set({ "-m", "--max-time", "--connect-timeout", "--retry", "-A", "--user-agent" })
 
 ---@param args string[]
@@ -117,7 +148,7 @@ local function curl_reads(args)
       end
     elseif is_public_url(arg) then
       urls = urls + 1
-    elseif not CURL_FLAGS[arg] and not arg:match("^%-[sSLfI]+$") then
+    elseif not CURL_FLAGS[arg] and not arg:match("^%-[sSfI]+$") then
       return false
     end
     i = i + 1
@@ -188,7 +219,58 @@ end
 ---@return boolean
 local function rg_reads(args)
   return not vim.iter(args):any(function(arg)
-    return arg:match("^%-%-pre") ~= nil or arg:match("^%-%-hostname%-bin") ~= nil
+    -- `-L` follows links out of the project. The file of an `f` behind other letters would not be checked.
+    local flags = arg:match("^%-([^-eg][^eg]*)") or ""
+    return flags:match("L") ~= nil
+      or flags:match(".f") ~= nil
+      or arg:match("^%-%-follow") ~= nil
+      or arg:match("^%-%-pre") ~= nil
+      or arg:match("^%-%-hostname%-bin") ~= nil
+  end)
+end
+
+-- Not `--dereference-recursive`, which follows links, nor what only ugrep has: it can run programs (`--filter`, `--pager`)
+-- and write files (`--save-config`). GNU grep also takes the start of an option, so only whole names count.
+local GREP_OPTIONS = set({
+  "after-context", "basic-regexp", "before-context", "byte-offset", "color", "colour", "context", "count", "exclude",
+  "exclude-dir", "extended-regexp", "file", "files-with-matches", "files-without-match", "fixed-strings", "ignore-case",
+  "include", "invert-match", "line-number", "line-regexp", "max-count", "no-filename", "no-messages", "null",
+  "only-matching", "perl-regexp", "quiet", "recursive", "regexp", "silent", "text", "with-filename", "word-regexp",
+})
+
+---@param args string[]
+---@return boolean
+local function grep_reads(args)
+  return vim.iter(args):all(function(arg)
+    if arg:match("^%-%-.") then
+      return GREP_OPTIONS[arg:match("^%-%-([^=]*)")] == true
+    end
+    -- `-R`, and `-S` and `-d` of ugrep, follow links; `-Q` of ugrep is interactive. For `f` see `rg_reads`.
+    local flags = arg:match("^%-([^e]*)") or ""
+    return not flags:match("[RSQd]") and not flags:match(".f")
+  end)
+end
+
+---@param args string[]
+---@return boolean
+local function ls_reads(args)
+  return not vim.iter(args):any(function(arg)
+    -- With `-R` it lists what links point to.
+    return arg:match("^%-%w*L") ~= nil or arg:match("^%-%-d") ~= nil
+  end)
+end
+
+---@param args string[]
+---@return boolean
+local function jq_reads(args)
+  return not vim.iter(args):any(function(arg)
+    -- The environment can have keys and tokens; modules and program files can read it too.
+    return arg:match("%f[%w_]env%f[^%w_]") ~= nil
+      or arg:match("%f[%w_]ENV%f[^%w_]") ~= nil
+      or arg:match("%f[%w_]import%f[^%w_]") ~= nil
+      or arg:match("%f[%w_]include%f[^%w_]") ~= nil
+      or arg:match("^%-%a*f") ~= nil
+      or arg:match("^%-%-from%-file") ~= nil
   end)
 end
 
@@ -204,10 +286,10 @@ local COMMANDS = {
   curl = curl_reads,
   cut = always,
   git = git_reads,
-  grep = always,
+  grep = grep_reads,
   head = always,
-  jq = always,
-  ls = always,
+  jq = jq_reads,
+  ls = ls_reads,
   pwd = always,
   rg = rg_reads,
   sed = sed_reads,
@@ -216,39 +298,65 @@ local COMMANDS = {
   wc = always,
 }
 
+-- Their words are never files.
+local NO_FILES = set({ "curl", "pwd", "tr" })
+
 ---@param text any
+---@param root string directory of the session; files outside it are asked for
+---@param cwd? any where the command runs, if the request says so
 ---@return boolean
-function M.command(text)
+function M.command(text, root, cwd)
+  if cwd == nil or cwd == vim.NIL or cwd == "" then
+    cwd = root
+  elseif type(cwd) ~= "string" then
+    return false
+  end
+  cwd = vim.uv.fs_realpath(vim.startswith(cwd, "/") and cwd or root .. "/" .. cwd)
+  root = vim.uv.fs_realpath(root)
+  if not cwd or not root or not is_inside(cwd, root, root) then
+    return false
+  end
   local commands = type(text) == "string" and split(vim.trim(text))
   return commands and vim.iter(commands):all(function(words)
-    local reads = COMMANDS[words[1]]
-    return reads ~= nil and reads(vim.list_slice(words, 2))
+    local name, args = words[1], vim.list_slice(words, 2)
+    local reads = COMMANDS[name]
+    return reads ~= nil
+      and reads(args)
+      -- The settings of a repository can make git run programs, so only that of the session is trusted.
+      and (name ~= "git" or cwd == root)
+      and (NO_FILES[name] or stays_inside(args, root, cwd))
   end) or false
 end
 
 ---@param text any as codex shows it, such as `/bin/bash -lc 'git status'`
+---@param root string
+---@param cwd? any
 ---@return boolean
-function M.shell_command(text)
+function M.shell_command(text, root, cwd)
   local commands = type(text) == "string" and split(vim.trim(text)) or {}
   local words = commands[1] or {}
   if #commands == 1 and #words == 3 and SHELLS[words[1]] and (words[2] == "-lc" or words[2] == "-c") then
-    return M.command(words[3])
+    return M.command(words[3], root, cwd)
   end
-  return M.command(text)
+  return M.command(text, root, cwd)
 end
 
 ---@param name any name of the tool
 ---@param input any
+---@param root string directory of the session
+---@param cwd? any where its shell is, if the request does not say so itself; `false` if that is not known
 ---@return boolean
-function M.request(name, input)
-  if WEB_TOOLS[name] then
-    return true
-  end
+function M.request(name, input, root, cwd)
   input = type(input) == "table" and input or {}
-  if name == "Bash" then
-    return not input.dangerouslyDisableSandbox and M.command(input.command)
+  if WEB_SEARCHES[name] then
+    return true
+  elseif WEB_PAGES[name] then
+    local url = input.url or input.Url
+    return is_public_url(url) and (input.url == nil or input.Url == nil or input.url == input.Url)
+  elseif name == "Bash" then
+    return not input.dangerouslyDisableSandbox and M.command(input.command, root, cwd)
   elseif name == "run_command" then
-    return not input.BypassSandbox and M.command(input.CommandLine)
+    return not input.BypassSandbox and M.command(input.CommandLine, root, input.Cwd)
   end
   return false
 end

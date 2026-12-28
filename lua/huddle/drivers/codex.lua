@@ -867,7 +867,7 @@ end
 function CodexDriver:_on_server_request(method, params, respond)
   if method == "item/commandExecution/requestApproval" or method == "item/fileChange/requestApproval" then
     local is_cmd = method == "item/commandExecution/requestApproval"
-    if is_cmd and self._pcfg.auto_allow_reads and (params.kind or "command") == "command" and readonly.shell_command(params.command) then
+    if is_cmd and self._pcfg.auto_allow_reads and (params.kind or "command") == "command" and readonly.shell_command(params.command, self._opts.cwd, params.cwd) then
       respond({ decision = "accept" })
       return
     end
