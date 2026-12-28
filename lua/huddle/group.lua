@@ -135,6 +135,7 @@ You were given this task before, and that attempt ended early (%s). Check what i
 ---@field provider? string nil only for answers saved without it
 ---@field session_id? string CLI session of an answer loaded from the log
 ---@field log_url? string name of the buffer that session is opened in
+---@field live_id? string channel-local #t number, kept when another message joins the turn
 ---@field reply_id? integer id of its answer; nil for a step of a workflow
 ---@field summary_of? string workflow run that it shows the result of; no agent has such a task
 ---@field source? huddle.GroupTask for a summary: the step that wrote it
@@ -1211,6 +1212,7 @@ function M.new(opts)
     _spent = {}, -- by topic: huddle.Usage of all its tasks in this channel
     _spent_total = nil, -- the same for the channel, also with agents that were removed
     _over_seq = 0,
+    _live_seq = 0,
     _topic_count = 0,
     _numbers = {},
     _runs = {}, -- ids of the workflow runs that are not finished, also if they can only go on with a retry
@@ -2718,6 +2720,7 @@ end
 ---@param detail string
 function Group:_finish(task, outcome, detail)
   task.state, task.outcome, task.detail = "over", outcome, detail
+  task.live_id = nil
   task.ended_ns = vim.uv.hrtime()
   self._over_seq = self._over_seq + 1
   task.seq = self._over_seq
@@ -3207,6 +3210,7 @@ function Group:_join(task)
   task.steers = vim.list_extend(old.steers or {}, { { block = block, read = self._read[key], given = new } })
   self._got[key], self._read[key] = got, count
 
+  task.live_id = old.live_id
   task.can_join = nil
   task.joined = vim.list_extend(vim.list_slice(old.joined or {}), { old.msg })
   task.state, task.member, task.sent, task.turn_outcome = "running", member, true, old.turn_outcome
@@ -3294,6 +3298,10 @@ function Group:_start(task)
       end
       return
     end
+  end
+  if not task.bot then
+    self._live_seq = self._live_seq + 1
+    task.live_id = "#t" .. self._live_seq
   end
   self._running[key] = task
   task.state, task.member, task.sent, task.turn_outcome = "running", member, false, nil
@@ -3898,6 +3906,30 @@ function Group:send_command(thread, command)
   return self:_post("@" .. (self._threads[thread] or thread) .. " " .. command, nil, nil, true, thread)
 end
 
+---Address a running turn by its channel-local id or an unambiguous agent name.
+---@param target string
+---@param text string
+---@return boolean, string?
+function Group:reply_running(target, text)
+  local name = target:match("^@(.+)$")
+  local matches = name and self:_running_of(name) or vim.tbl_filter(function(task)
+    return task.live_id == target
+  end, self._tasks)
+  if #matches == 0 then
+    return false, "no running task for " .. target
+  elseif #matches > 1 then
+    local ids = vim.tbl_map(function(task) return task.live_id end, matches)
+    return false, target .. " has several running tasks; use /reply with one of " .. table.concat(ids, ", ")
+  end
+  local task = matches[1]
+  text = vim.trim(text)
+  if text == "" then
+    return false, "message is empty"
+  end
+  local prompt = "@" .. task.name .. (text:match("^[>`~]") and "\n" or " ") .. text
+  return self:_post(prompt, nil, nil, nil, self:thread_of(task), true)
+end
+
 ---Post a message that refers to an answer. It goes on with the session that wrote the answer, unless it mentions
 ---only others.
 ---@param id integer
@@ -4201,14 +4233,18 @@ end
 ---@param before? table<huddle.GroupTask, table> tasks of the edited message, with their fields before the edit
 ---@param raw? boolean see `raw` of a message
 ---@param continues? string thread that the first task of its agent goes on with
+---@param join? boolean try to send a single instruction in the current turn
 ---@return boolean, string?
-function Group:_post(text, edited, before, raw, continues)
+function Group:_post(text, edited, before, raw, continues, join)
   before = before or {}
   local trimmed = vim.trim(text or "")
   if trimmed == "" then
     return false, "message is empty"
   end
   local names, _, _, _, invalid, add, unbound, steps, obsolete_new = M.parse_mentions(trimmed, self:topic_names())
+  if join and (add or #steps ~= 1 or steps[1].name ~= self._threads[continues]) then
+    return false, "reply to one running task at a time; remove other agent mentions or /add"
+  end
   if obsolete_new then
     return false, ":new is no longer supported. Use @name for a fresh task or /reply #r12 to continue one"
   end
@@ -4542,6 +4578,14 @@ function Group:_post(text, edited, before, raw, continues)
     table.insert(self._items, last + i, { task = task })
   end
   self:_pump()
+  if join and fresh[1].state == "queued" then
+    local ok, err = self:send_now(fresh[1])
+    if ok then
+      return true
+    end
+    -- The message was accepted. Keep it queued and clear the input.
+    util.notify(err, vim.log.levels.INFO)
+  end
   self:_emit("prompt")
   return true
 end

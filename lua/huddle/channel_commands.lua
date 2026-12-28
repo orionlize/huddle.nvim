@@ -193,9 +193,13 @@ function M.commands.reset(home, rest)
 end
 
 function M.commands.reply(home, rest)
+  local target, body = rest:match("^(%S+)%s+(.+)$")
+  if target and (target:match("^@.+$") or target:match("^#t%d+$")) then
+    return home.session:reply_running(target, body)
+  end
   local id, text = rest:match("^#?r(%d+)%s+(.+)$")
   if not id then
-    return false, "name the answer and write the reply: /reply #r3 what about tabs?"
+    return false, "name the answer or running task: /reply #r3|@name|#t5 text"
   end
   return home.session:reply(tonumber(id), text)
 end

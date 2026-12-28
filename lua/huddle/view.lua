@@ -1331,7 +1331,11 @@ function View:reply_at_cursor()
     util.notify(name .. " is an internal workflow agent; mention an agent of this channel", vim.log.levels.INFO)
     return
   end
-  if not answer then
+  local live = task.live_id
+  if task.state == "queued" then
+    util.notify("this task is queued and has not started yet", vim.log.levels.INFO)
+    return
+  elseif not answer and not live then
     util.notify("this task has no answer to reply to yet", vim.log.levels.INFO)
     return
   end
@@ -1347,7 +1351,7 @@ function View:reply_at_cursor()
     util.notify("cannot continue " .. name .. ": its provider is not configured", vim.log.levels.INFO)
     return
   end
-  local draft_key = "#r" .. answer
+  local draft_key = live or "#r" .. answer
   self._reply_drafts = self._reply_drafts or setmetatable({}, { __mode = "k" })
   local drafts = self._reply_drafts[session] or {}
   self._reply_drafts[session] = drafts
@@ -1367,7 +1371,7 @@ function View:reply_at_cursor()
     height = 1,
     style = "minimal",
     border = "rounded",
-    title = string.format(" %s · reply to #r%d ", name, answer),
+    title = string.format(" %s · %s %s ", name, live and "add to" or "reply to", draft_key),
     footer = " ↵ send · <C-j> new line · <Esc><Esc> keep ",
   })
   local color = self._agent_groups[name]
@@ -1406,7 +1410,9 @@ function View:reply_at_cursor()
       -- The text would be a note.
       ok, err = false, name .. " was removed from this channel"
     end
-    if ok then
+    if ok and live then
+      ok, err = session:reply_running(live, text)
+    elseif ok then
       ok, err = session:reply(answer, text)
     end
     if not ok then
@@ -1414,7 +1420,9 @@ function View:reply_at_cursor()
       return
     end
     close()
-    util.notify("sent to " .. name, vim.log.levels.INFO)
+    if not live then
+      util.notify("sent to " .. name, vim.log.levels.INFO)
+    end
   end
   local function fit()
     if vim.api.nvim_win_is_valid(win) then
@@ -2046,7 +2054,9 @@ function View:_action_hints(title)
     if vim.startswith(title.block_id, "step_") and can_open(task) then
       add(km.toggle_block, self._open[task.id] and "fold" or "answer")
     end
-    if task.reply_id and not vim.startswith(task.detail or "", "Recalled") then
+    if task.live_id then
+      add(km.reply_answer, "add instruction")
+    elseif task.reply_id and not vim.startswith(task.detail or "", "Recalled") then
       add(km.refer_answer, "ref")
       if not task.bot and session.topics[task.name] then
         add(km.reply_answer, "reply")
@@ -3350,11 +3360,11 @@ function View:_setup_keymaps()
     end, "list the tasks of the channel")
     map("n", km.reply_answer, function()
       if not self:_task_range_at(vim.api.nvim_win_get_cursor(0)[1] - 1) then
-        util.notify("move the cursor to the title of an answer to reply to it", vim.log.levels.INFO)
+        util.notify("move the cursor to a running task or answer title", vim.log.levels.INFO)
         return
       end
       self:reply_at_cursor()
-    end, "reply to the answer at the cursor")
+    end, "add instructions or reply to the answer at the cursor")
     map("n", km.focus_topic, function()
       self:toggle_focus_at_cursor()
     end, "show only the agent at the cursor, or all")

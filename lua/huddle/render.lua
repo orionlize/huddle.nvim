@@ -802,7 +802,8 @@ function M.build_transcript(session, opts)
         lines[#lines + 1] = ""
       end
       local link = blk.link and string.format("[log](%s)", blk.link) or nil
-      local header = assistant_header .. (turn.reply_id and (" · #r" .. turn.reply_id) or "") .. (link and (" · " .. link) or "")
+      local ref = turn.live_id or turn.reply_id and ("#r" .. turn.reply_id)
+      local header = assistant_header .. (turn.reply_id and (" · #r" .. turn.reply_id) or "") .. (link and (" · " .. link) or "") .. (turn.live_id and (" · " .. turn.live_id) or "")
       title_row = #lines
       lines[#lines + 1] = header
       local used = title_hl(title_row, assistant_header, agent_group(speaker), provider, turn.provider and speaker)
@@ -820,8 +821,8 @@ function M.build_transcript(session, opts)
         }
       end
       local parts = {}
-      if turn.reply_id then
-        parts[#parts + 1] = { "#r" .. turn.reply_id }
+      if ref then
+        parts[#parts + 1] = { ref }
       end
       if blk.status == "running" then
         parts[#parts + 1] = { "live", "HuddleThinking", drop = 1 }
@@ -1294,7 +1295,9 @@ function M.build_transcript(session, opts)
     elseif blk.kind == "step" then
       local name = blk.agent .. (" "):rep(math.max(0, 12 - vim.fn.strdisplaywidth(blk.agent))) .. " "
       local parts = {}
-      if step and step.reply_id then
+      if step and step.live_id then
+        parts[#parts + 1] = { step.live_id }
+      elseif step and step.reply_id then
         parts[#parts + 1] = { "#r" .. step.reply_id }
       end
       if step and step.state == "over" and step.took then

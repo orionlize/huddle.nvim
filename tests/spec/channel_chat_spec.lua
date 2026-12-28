@@ -24,7 +24,7 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     local p = h.wait_prompt("mock_claude#01", 1)
     assert_true(p:find("note: use tabs", 1, true) and p:find('needs_reply="true">\n/add mock_claude pick', 1, true), p)
     h.has("## You\n/add mock_claude pick a name\n\n## mock_claude#01 · [log](huddle://mock_claude-01/")
-    h.has(")\nThinking...\n")
+    h.has(") · #t1\nThinking...\n")
 
     -- A second provider works at the same time; a reply waits until the session is free.
     assert_true(g:send_prompt("/add mock_codex and @mock_claude#01 more", "mock_claude#01"))
@@ -108,11 +108,11 @@ run_test("channel: agents show one status line, then their output; the rest is i
     claude:_on_event({ type = "thought_delta", text = "SECRET" })
     claude:_on_event({ type = "assistant_delta", text = "Let me look." })
     h.has("## mock_claude#01 · [log](")
-    h.has(")\nWriting...\n")
+    h.has(") · #t1\nWriting...\n")
     claude:_on_event({ type = "tool_call", id = "t", title = "Read\na.lua", status = "in_progress" })
-    h.has(")\nRead a.lua · 1 tool call\n")
+    h.has(") · #t1\nRead a.lua · 1 tool call\n")
     claude:_on_event({ type = "plan", entries = { { content = "one", status = "completed" }, { content = "two", status = "in_progress" } } })
-    h.has(")\n[2/2] two · Read a.lua · 1 tool call\n")
+    h.has(") · #t1\n[2/2] two · Read a.lua · 1 tool call\n")
     claude:_on_event({ type = "tool_call", id = "t", status = "completed", raw_output = "OUT" })
     h.lacks("SECRET")
     h.lacks("Let me look")
@@ -356,10 +356,12 @@ run_test("channel: <localleader>a on a title replies in a small window, and @ is
     on_title()
     h.notes = {}
     press("<localleader>a")
-    assert_true(not is_open(), "no reply popup before an answer")
-    h.noted("no answer to reply to yet")
-
+    assert_true(is_open(), "can add instructions while running")
     h.done("mock_claude#01", "call it Foo")
+    press("ilate instruction<CR>")
+    h.noted("no running task")
+    assert_true(is_open() and vim.api.nvim_get_current_line() == "late instruction", "keep the unsent text")
+    press("<Esc>q")
     h.v:_set_prompt("my draft")
 
     -- @ on a task title keeps its normal Vim macro behavior and does not open a reply popup.

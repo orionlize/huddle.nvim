@@ -787,3 +787,68 @@ run_test("threads: a recalled message with several tasks for an agent is nowhere
     end
   end)
 end)
+
+run_test("threads: channel replies steer only the selected running turn", function()
+  with_group(function(h)
+    vim.api.nvim_set_current_buf(h.v.buf)
+    h.say("/add mock_codex:dev FIRST")
+    h.wait_prompt("dev", 1)
+    h.say("@dev SECOND")
+    h.wait_prompt("dev", 2)
+    local tasks = running(h, "dev")
+    local first, second = tasks[1].live_id, tasks[2].live_id
+    local sent = {}
+    for i, task in ipairs(tasks) do
+      local driver = task.member.driver
+      driver.can_steer = function() return true end
+      driver.joins_channel_turn = driver.can_steer
+      driver.steer = function(_, text)
+        sent[i] = text
+        return true
+      end
+    end
+    local function labels(line)
+      local result = {}
+      require("huddle.completion").get_completions(h.g, line, 0, #line, function(res)
+        for _, item in ipairs(res.items) do
+          result[#result + 1] = item.label
+        end
+      end)
+      return table.concat(result, ",")
+    end
+    assert_true(labels("/reply @") == "@dev")
+    assert_true(labels("/reply #t") == first .. "," .. second)
+    refused(h, "/reply @dev ambiguous", first .. ", " .. second)
+    refused(h, "/reply #t999 stale", "no running task")
+    h.say("/reply " .. second .. " check tests")
+    has(sent[2], "@dev check tests")
+    assert_true(not sent[1] and #h.prompts.dev == 2)
+    h.v:render_now()
+    vim.fn.cursor(1, 1)
+    assert_true(vim.fn.search("^## dev .*" .. first .. "$", "cW") > 0, h.text())
+    vim.api.nvim_feedkeys(vim.keycode("<localleader>aonly here<CR>"), "xt", false)
+    has(sent[1], "@dev only here")
+    lacks(sent[2], "only here")
+    assert_true(#h.prompts.dev == 2)
+    finish(h, tasks[1], "DONE")
+    refused(h, "/reply " .. first .. " stale", "no running task")
+    h.say("/reply @dev more")
+    has(sent[2], "@dev more")
+    assert_true(running(h, "dev")[1].live_id == second)
+    finish(h, tasks[2], "DONE")
+  end)
+end)
+
+run_test("threads: a running reply queues once on agy and continues the same session", function()
+  with_group(function(h)
+    h.say("/add mock_agy:dev FIRST")
+    h.wait_prompt("dev", 1)
+    h.say("/reply @dev SECOND")
+    h.noted("stays queued")
+    assert_true(h.v:get_prompt_text() == "" and #h.prompts.dev == 1)
+    h.done("dev", "DONE")
+    has(h.wait_prompt("dev", 2), "@dev SECOND")
+    assert_true(#h.prompts_by_key.dev == 2)
+    h.done("dev", "DONE")
+  end)
+end)

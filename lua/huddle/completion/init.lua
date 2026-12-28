@@ -62,7 +62,7 @@ local BUILTIN_COMMANDS = {
     { name = "context", description = "Show what the next prompt of an agent will have", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "focus", description = "Show only one agent, or all again", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
     { name = "rename", description = "Give this channel another name", argument_hint = "name", scope = "builtin", source = "builtin" },
-    { name = "reply", description = "Continue the session that wrote an answer, or mention another agent to share it", argument_hint = "#r1 text", scope = "builtin", source = "builtin" },
+    { name = "reply", description = "Continue an answer or add instructions to a running task", argument_hint = "#r1|@name|#t5 text", scope = "builtin", source = "builtin" },
     { name = "reset", description = "Give an agent a new session without its earlier messages", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "restore", description = "Bring back an archived channel", scope = "builtin", source = "builtin" },
     { name = "search", description = "Search all channels, also archived ones", argument_hint = "words from:agent in:channel since:3d until:2026-12-25", scope = "builtin", source = "builtin" },
@@ -1071,21 +1071,22 @@ end
 ---@param row0 integer
 ---@param col0 integer
 ---@return table[]? nil if there is no `#` at the cursor
-local function build_ref_items(group, line, row0, col0)
+local function build_ref_items(group, line, row0, col0, home)
   local before = line:sub(1, col0)
-  local start = before:match("()#r?%d*$")
+  local target = home and before:match("^%s*/reply%s+()[#@]%S*$")
+  local start = target or before:match("()#r?%d*$")
   if not start or before:match("^%s*>") or before:sub(start - 1, start - 1):match("[%w._%-@/#]") then
     return nil
   end
   local items = {}
-  for i, answer in ipairs(group:answers(200)) do
-    local label = "#r" .. answer.id
+  local function add(label, description, text)
+    local i = #items + 1
     items[i] = {
       label = label,
       filterText = label,
       kind = get_kinds().Reference,
-      labelDetails = { description = answer.from .. ": " .. answer.title },
-      documentation = { kind = "markdown", value = answer.text },
+      labelDetails = { description = description },
+      documentation = { kind = "markdown", value = text },
       sortText = string.format("!%04d", i),
       textEdit = {
         newText = label .. " ",
@@ -1095,6 +1096,26 @@ local function build_ref_items(group, line, row0, col0)
         },
       },
     }
+  end
+  if target and not before:sub(start):match("^#r") then
+    local seen = {}
+    for _, task in ipairs(group._tasks) do
+      if task.live_id then
+        local label = "@" .. task.name
+        if before:sub(start, start) == "#" then
+          add(task.live_id, label .. " · " .. task.msg.text:match("^[^\n]*"), task.msg.text)
+        elseif not seen[label] then
+          add(label, "running", task.msg.text)
+          seen[label] = true
+        end
+      end
+    end
+    if before:sub(start) ~= "#" then
+      return items
+    end
+  end
+  for _, answer in ipairs(group:answers(200)) do
+    add("#r" .. answer.id, answer.from .. ": " .. answer.title, answer.text)
   end
   return items
 end
@@ -1689,7 +1710,7 @@ function M.get_completions(session, line, row0, col0, callback, around)
     })
     return nil
   end
-  local refs = group and build_ref_items(group, line, row0, col0)
+  local refs = group and build_ref_items(group, line, row0, col0, home)
   if refs then
     callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = refs })
     return nil

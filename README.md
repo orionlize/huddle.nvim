@@ -397,6 +397,7 @@ A channel is a chat shared with all configured providers. `:Huddle` (or `:Huddle
 - **Add several agents at once**: `/add claude,codex compare the parsers` starts multiple agents concurrently in the same directory. A message can also contain multiple lines starting with `/add`; every agent in the message receives the full message.
 - **The card of a message to several agents**: Below such a message, `▸ Agents · 1/3 completed` has a line for each agent with what it is doing or how it ended, also after a restart. `za` on a line shows its answer or full error, and `za` on `▸ Agents` all of them; again folds them. The keys for the title of a task (`<CR>` for the log, `<localleader>a`, `#`, `<C-c>`, ...) work on the lines too. Permission requests and questions are shown in full while they wait for you, and going to an answer opens it. A message to one agent has no card.
 - **Start a task** with `@reviewer check the parser` or `@claude#01 check the docs` (`#1` and `#01` are equivalent). Each task starts a fresh session with the agent's configured role, model and effort. Give the same agent several tasks on separate lines to run them concurrently. The channel keeps one agent. The old `:new` suffix is rejected.
+- **Add instructions while an agent works** with `/reply @reviewer check the tests` or press `<localleader>a` on its running task. If several tasks are running for that agent, use the number on the title, e.g. `/reply #t5 check the tests`. The number lasts for that turn. Claude and Codex can take instructions immediately. Agents such as agy queue them in the same session.
 - **Continue a task** with `/reply #r12 explain the second finding`. This resumes the session that produced the answer, even after a restart. Replies to a busy session queue until its turn ends. A plain `@reviewer #r12 explain` starts fresh with a copy of the answer.
 - **List agents**: `/tasks` also lists the agents that have nothing to do, with their last answer. `@` on a line inserts the agent's mention into the channel prompt.
 - **Notes**: A message with no valid mention is saved as a note without starting any provider. There is no `@all`: name each agent that should answer. Only your mentions count — agents cannot call each other. Mentions inside quotes (`> `), code spans, code blocks, file paths (`@claude/file.lua`), or out-of-range numbers (`@claude#0`; valid range is `1`–`9999`) do not trigger agents.
@@ -579,7 +580,7 @@ completion = {
 | `n` | `<localleader>u` | `recall` | Channel: recall the message or answer at cursor |
 | `n` | `<localleader>r` | `retry` | Channel: retry or resume the task at cursor |
 | `n` | `<localleader>t` | `tasks` | Channel: open the task panel |
-| `n` | `<localleader>a` | `reply_answer` | Channel: on a task title, reply to its answer in a popup |
+| `n` | `<localleader>a` | `reply_answer` | Channel: on a task title, add instructions or reply to its answer in a popup |
 | `n` | `<localleader>z` | `focus_topic` | Channel: show only the agent at cursor, or all again |
 | `n` | `#` | `refer_answer` | Channel: on a task title or status line, append its `#r12` reference to the prompt |
 | `n` | `gf` | *(built-in)* | Channel & log: open task log on a title/status line, jump to `#r12`, or fall back to standard `gf` |
