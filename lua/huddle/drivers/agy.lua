@@ -869,11 +869,10 @@ end
 
 ---@param tc table
 ---@param cwd? string
----@return string? rule
----@return string? session_key
+---@return string? rule nil if nothing narrower than the whole tool is known
 local function derive_agy_permission_rule(tc, cwd)
   if type(tc) ~= "table" then
-    return nil, nil
+    return nil
   end
   local raw_in = type(tc.rawInput) == "table" and tc.rawInput or (type(tc.args) == "table" and tc.args or {})
   local tname = type(tc.name) == "string" and tc.name or ""
@@ -967,15 +966,7 @@ local function derive_agy_permission_rule(tc, cwd)
     end
   end
 
-  local session_key = rule
-  if not session_key then
-    if tname ~= "" then
-      session_key = "tool:" .. tname
-    elseif type(tc.title) == "string" and tc.title ~= "" then
-      session_key = "title:" .. tc.title
-    end
-  end
-  return rule, session_key
+  return rule
 end
 
 ---@param settings_path? string
@@ -1398,9 +1389,9 @@ function AgyDriver:_on_request(method, params, respond)
       end
     end
 
-    local rule, session_key = derive_agy_permission_rule(tc, self._opts.cwd)
+    local rule = derive_agy_permission_rule(tc, self._opts.cwd)
     local reads = self._pcfg.auto_allow_reads and readonly.request(tc.name, tc.rawInput or tc.args)
-    if allow_once_opt and (reads or (session_key and self._always_allowed_rules[session_key])) then
+    if allow_once_opt and (reads or (rule and self._always_allowed_rules[rule])) then
       respond({
         outcome = {
           outcome = "selected",
@@ -1410,14 +1401,14 @@ function AgyDriver:_on_request(method, params, respond)
       return
     end
 
-    if not has_allow_always and allow_once_opt then
+    -- Without a rule it would allow every later use of the tool, such as any command.
+    if rule and not has_allow_always and allow_once_opt then
       local synthetic = {
         optionId = "allow_always",
-        name = rule and ("Always allow: " .. rule) or "Always allow (session)",
+        name = "Always allow: " .. rule,
         kind = "allow_always",
         _agy_allow_once_id = allow_once_opt.optionId,
         _agy_rule = rule,
-        _agy_session_key = session_key,
       }
       table.insert(out_options, (allow_once_idx or 1) + 1, synthetic)
     end
@@ -1434,21 +1425,17 @@ function AgyDriver:_on_request(method, params, respond)
           return
         end
         if option._agy_allow_once_id then
-          if option._agy_session_key then
-            self._always_allowed_rules[option._agy_session_key] = true
-          end
-          if option._agy_rule then
-            local settings_path = resolve_agy_settings_path(self._pcfg, self._opts.cmd)
-            local ok_save, save_err = persist_agy_allow_rule(settings_path, option._agy_rule)
-            if ok_save then
-              util.log("agy_permission_saved", { path = settings_path, rule = option._agy_rule })
-            else
-              self:_emit({
-                type = "notice",
-                level = "warn",
-                text = "Allowed for this session, but failed to sync rule to agy settings: " .. tostring(save_err),
-              })
-            end
+          self._always_allowed_rules[option._agy_rule] = true
+          local settings_path = resolve_agy_settings_path(self._pcfg, self._opts.cmd)
+          local ok_save, save_err = persist_agy_allow_rule(settings_path, option._agy_rule)
+          if ok_save then
+            util.log("agy_permission_saved", { path = settings_path, rule = option._agy_rule })
+          else
+            self:_emit({
+              type = "notice",
+              level = "warn",
+              text = "Allowed for this session, but failed to sync rule to agy settings: " .. tostring(save_err),
+            })
           end
           respond({
             outcome = {
@@ -1529,14 +1516,19 @@ function AgyDriver:_on_request(method, params, respond)
 end
 
 ---@param desired table
----@param done fun()
-function AgyDriver:_apply_initial_overrides(desired, done)
+---@param mode_required boolean the mode was asked for, so without it the session must not go on: it may allow more
+---@param done fun(err?: table)
+function AgyDriver:_apply_initial_overrides(desired, mode_required, done)
   local steps = {}
   if type(desired.mode) == "string" and desired.mode ~= "" then
     local cur_mode = self._modes and self._modes.currentModeId
     if desired.mode ~= cur_mode then
       steps[#steps + 1] = function(next_step)
-        self:set_mode(desired.mode, function()
+        self:set_mode(desired.mode, function(err)
+          if err and mode_required then
+            done({ message = string.format("could not set mode %s: %s", desired.mode, tostring(err.message or err)) })
+            return
+          end
           next_step()
         end)
       end
@@ -1634,7 +1626,8 @@ function AgyDriver:_open_session(resume_session_id, cb)
   }
 
   local is_resume = type(resume_session_id) == "string" and resume_session_id ~= ""
-  if not is_resume and (type(desired.mode) ~= "string" or desired.mode == "") then
+  local is_default_mode = not is_resume and (type(desired.mode) ~= "string" or desired.mode == "")
+  if is_default_mode then
     desired.mode = DEFAULT_MODE
   end
   local method = "session/new"
@@ -1670,7 +1663,11 @@ function AgyDriver:_open_session(resume_session_id, cb)
       return
     end
     self:_apply_session_state(sess_res or {})
-    self:_apply_initial_overrides(desired, function()
+    self:_apply_initial_overrides(desired, not is_default_mode, function(mode_err)
+      if mode_err then
+        cb(mode_err, nil)
+        return
+      end
       cb(nil, {
         session_id = self._session_id,
         modes = self._modes,

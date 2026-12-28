@@ -1204,14 +1204,15 @@ end
 
 ---@param tool_name string
 ---@param input any
----@return table
+---@return table? update nil for a command without a rule of its own: the rule would allow every command
 local function build_fallback_permission_update(tool_name, input)
   local rule = { toolName = tool_name }
-  if (tool_name == "Bash" or tool_name == "PowerShell") and type(input) == "table" and type(input.command) == "string" then
-    local prefix, is_prefix = util.extract_command_prefix(input.command)
-    if prefix and prefix ~= "" then
-      rule.ruleContent = is_prefix and (prefix .. ":*") or prefix
+  if tool_name == "Bash" or tool_name == "PowerShell" then
+    local prefix, is_prefix = util.extract_command_prefix(type(input) == "table" and input.command or nil)
+    if not prefix or prefix == "" then
+      return nil
     end
+    rule.ruleContent = is_prefix and (prefix .. ":*") or prefix
   end
   return {
     type = "addRules",
@@ -1221,30 +1222,62 @@ local function build_fallback_permission_update(tool_name, input)
   }
 end
 
+-- What a rule without content covers.
+local EVERY_USE = { Bash = ", every command", PowerShell = ", every command", WebFetch = ", every site" }
+
+local DESTINATIONS = {
+  userSettings = "in all projects",
+  projectSettings = "in this project (shared settings)",
+  localSettings = "in this project",
+  session = "in this session",
+}
+
+---@param update table
+---@return string[] what it changes
+local function describe_permission_update(update)
+  local out = {}
+  if update.type == "setMode" and type(update.mode) == "string" then
+    out[1] = "mode " .. update.mode
+  elseif update.type == "addRules" or update.type == "replaceRules" or update.type == "removeRules" then
+    local verb = update.type == "replaceRules" and "replace rules with " or update.type == "removeRules" and "remove rule " or ""
+    if type(update.behavior) == "string" and (update.behavior ~= "allow" or update.type == "removeRules") then
+      verb = verb .. update.behavior .. " "
+    end
+    for _, rule in ipairs(type(update.rules) == "table" and update.rules or {}) do
+      local tool = type(rule) == "table" and tostring(rule.toolName) or tostring(rule)
+      local content = type(rule) == "table" and type(rule.ruleContent) == "string" and rule.ruleContent or ""
+      out[#out + 1] = verb .. tool .. (content ~= "" and "(" .. content .. ")" or EVERY_USE[tool] or "")
+    end
+  elseif update.type == "addDirectories" or update.type == "removeDirectories" then
+    for _, dir in ipairs(type(update.directories) == "table" and update.directories or {}) do
+      out[#out + 1] = (update.type == "removeDirectories" and "remove directory " or "directory ") .. tostring(dir)
+    end
+  end
+  -- Never leave out what is sent.
+  return #out > 0 and out or { vim.json.encode(update) }
+end
+
+---All that is sent if the option is chosen, by where it is kept.
 ---@param suggestions table[]
 ---@return string
 local function format_permission_suggestions_label(suggestions)
-  local first = type(suggestions) == "table" and suggestions[1] or nil
-  if type(first) ~= "table" then
-    return "Always allow"
-  end
-  if first.type == "setMode" and type(first.mode) == "string" and first.mode ~= "" then
-    return "Always allow (mode: " .. first.mode .. ")"
-  end
-  if (first.type == "addRules" or first.type == "replaceRules") and type(first.rules) == "table" and type(first.rules[1]) == "table" then
-    local r = first.rules[1]
-    local tname = type(r.toolName) == "string" and r.toolName or nil
-    local content = type(r.ruleContent) == "string" and r.ruleContent ~= "" and r.ruleContent or nil
-    if tname and content then
-      return string.format("Always allow: %s(%s)", tname, content)
-    elseif tname then
-      return "Always allow: " .. tname
+  local places, changes = {}, {}
+  for _, update in ipairs(suggestions) do
+    if type(update) ~= "table" then
+      update = { type = tostring(update) }
     end
+    local dest = type(update.destination) == "string" and update.destination or nil
+    local place = dest and " " .. (DESTINATIONS[dest] or "in " .. dest) or ""
+    if not changes[place] then
+      places[#places + 1] = place
+      changes[place] = {}
+    end
+    vim.list_extend(changes[place], describe_permission_update(update))
   end
-  if first.type == "addDirectories" and type(first.directories) == "table" and type(first.directories[1]) == "string" then
-    return "Always allow directory: " .. first.directories[1]
-  end
-  return "Always allow"
+  local parts = vim.tbl_map(function(place)
+    return "always allow" .. place .. ": " .. table.concat(changes[place], ", ")
+  end, places)
+  return (table.concat(parts, "; "):gsub("^a", "A"):gsub("%s*[\r\n]+%s*", " "))
 end
 
 -- The CLI allows a page only by its site, so research would ask again for each new one.
@@ -1361,20 +1394,21 @@ function ClaudeDriver:_handle_control_request(msg)
     local suggestions = (type(req.permission_suggestions) == "table" and #req.permission_suggestions > 0)
         and req.permission_suggestions
       or { build_fallback_permission_update(tool_name, req.input) }
-    local options = {
-      { optionId = "allow", name = "Allow", kind = "allow_once" },
-      {
+    local options = { { optionId = "allow", name = "Allow", kind = "allow_once" } }
+    if #suggestions > 0 then
+      local rule = web_rule(tool_name, suggestions)
+      options[2] = {
         optionId = "allow_always",
         name = format_permission_suggestions_label(suggestions),
         kind = "allow_always",
         _suggestions = suggestions,
-        _rule = web_rule(tool_name, suggestions),
-      },
-      { optionId = "deny", name = "Deny", kind = "reject_once" },
-    }
-    if tool_name == "WebFetch" and options[2]._rule ~= "WebFetch" then
-      table.insert(options, 3, vim.deepcopy(ALL_SITES))
+        _rule = rule,
+      }
+      if tool_name == "WebFetch" and rule ~= "WebFetch" then
+        options[3] = vim.deepcopy(ALL_SITES)
+      end
     end
+    options[#options + 1] = { optionId = "deny", name = "Deny", kind = "reject_once" }
 
     self:_emit({
       type = "permission",

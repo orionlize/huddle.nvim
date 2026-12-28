@@ -186,7 +186,7 @@ run_test("claude driver always provides CLI-synced allow_always with or without 
   assert_true(#events == 1 and events[1].type == "permission", "expected claude bash permission")
   local always_opt = events[1].options[2]
   assert_true(always_opt and always_opt.kind == "allow_always", "expected allow_always even without permission_suggestions")
-  assert_true(always_opt.name == "Always allow: Bash(pytest:*)", "unexpected claude bash label: " .. tostring(always_opt.name))
+  assert_true(always_opt.name == "Always allow in this project: Bash(pytest:*)", "unexpected claude bash label: " .. tostring(always_opt.name))
   events[1].respond(always_opt)
   local resp = sent[1] and sent[1].response and sent[1].response.response
   assert_true(resp and resp.behavior == "allow" and type(resp.updatedPermissions) == "table", "expected updatedPermissions in claude response")
@@ -237,9 +237,92 @@ run_test("claude driver always provides CLI-synced allow_always with or without 
       permission_suggestions = raw_suggestions,
     },
   }))
-  assert_true(events[1].options[2].name == "Always allow: Bash(git diff:*)", "unexpected suggestion label: " .. tostring(events[1].options[2].name))
+  assert_true(events[1].options[2].name == "Always allow in this project: Bash(git diff:*)", "unexpected suggestion label: " .. tostring(events[1].options[2].name))
   events[1].respond(events[1].options[2])
   assert_true(vim.deep_equal(sent[1].response.response.updatedPermissions, raw_suggestions), "claude should send permission_suggestions verbatim")
+end)
+
+run_test("claude: the always option shows all that it sends and is left out for a command without a rule", function()
+  local function ask(tool, input, suggestions)
+    local event
+    local drv = drivers.get("claude").new({ cwd = root, provider_cfg = {}, on_event = function(ev) event = ev end })
+    drv:_on_line(vim.json.encode({ type = "control_request", request_id = "r", request = {
+      subtype = "can_use_tool", tool_name = tool, tool_use_id = "t", input = input, permission_suggestions = suggestions,
+    } }))
+    return event.options
+  end
+  local function label(suggestions)
+    return ask("Bash", { command = "x" }, suggestions)[2].name
+  end
+  local got = label({
+    { type = "addRules", behavior = "allow", destination = "localSettings", rules = { { toolName = "Bash", ruleContent = "npm test:*" }, { toolName = "Bash", ruleContent = "git push:*" } } },
+    { type = "setMode", mode = "acceptEdits", destination = "session" },
+    { type = "addDirectories", directories = { "/a", "/b" }, destination = "session" },
+    { type = "addRules", behavior = "allow", destination = "userSettings", rules = { { toolName = "Bash" } } },
+  })
+  assert_true(
+    got == "Always allow in this project: Bash(npm test:*), Bash(git push:*); always allow in this session: mode acceptEdits, directory /a, directory /b; always allow in all projects: Bash, every command",
+    got
+  )
+  got = label({ { type = "addRules", behavior = "allow", destination = "session", rules = { { toolName = "Bash", ruleContent = "a\nb" } } } })
+  assert_true(got == "Always allow in this session: Bash(a b)", got)
+  got = label({ { type = "newKind", value = 1 } })
+  assert_true(got:find("newKind", 1, true) ~= nil, "an unknown change must be shown: " .. got)
+
+  for _, tool in ipairs({ "Bash", "PowerShell" }) do
+    local opts = ask(tool, { command = 'python3 -c "print(1)"' })
+    assert_true(#opts == 2 and opts[1].kind == "allow_once" and opts[2].kind == "reject_once", vim.inspect(opts))
+  end
+  assert_true(ask("Edit", { file_path = "a" })[2].name == "Always allow in this project: Edit", "other tools keep the option")
+end)
+
+run_test("agy: a request without a rule has no always option and does not allow later ones", function()
+  local events = {}
+  local drv = drivers.get("agy").new({ cwd = root, provider_cfg = {}, on_event = function(ev) events[#events + 1] = ev end })
+  for _, cmd in ipairs({ 'python3 -c "print(1)"', "rm -rf ~/x\necho done", ("echo a | "):rep(20) .. "cat" }) do
+    local replied
+    drv:_on_request("session/request_permission", {
+      toolCall = { toolCallId = "t", name = "run_command", kind = "execute", title = "run_command", rawInput = { CommandLine = cmd } },
+      options = {
+        { optionId = "allow", name = "Allow", kind = "allow_once" },
+        { optionId = "deny", name = "Deny", kind = "reject_once" },
+      },
+    }, function(res) replied = res end)
+    local ev = table.remove(events)
+    assert_true(ev and not replied and #ev.options == 2, "must be asked for, once only: " .. cmd)
+    ev.respond(ev.options[1])
+    assert_true(replied.outcome.optionId == "allow", "allowed once")
+  end
+end)
+
+run_test("agy: a session does not start if the mode that was asked for cannot be set", function()
+  local function start(cfg, resume, refused)
+    local drv = drivers.get("agy").new({ cwd = root, provider_cfg = cfg, on_event = function() end })
+    local methods, err, info = {}, nil, nil
+    drv._client = {
+      is_running = function() return true end,
+      request = function(_, method, _, cb)
+        methods[#methods + 1] = method
+        if refused[method] then
+          cb({ message = "refused" })
+        else
+          cb(nil, { sessionId = "s", modes = { currentModeId = "yolo", availableModes = { { id = "yolo" }, { id = "default" } } } })
+        end
+      end,
+    }
+    drv:_open_session(resume, function(e, i) err, info = e, i end)
+    return err, info, methods
+  end
+  local both = { ["session/set_mode"] = true, ["session/set_config_option"] = true }
+  for _, resume in ipairs({ false, "old" }) do
+    local err, info, methods = start({ mode = "default", model = "m" }, resume or nil, both)
+    assert_true(err and err.message:find("could not set mode default: refused", 1, true) and not info, vim.inspect(err))
+    assert_true(#methods == 3, "nothing more is sent: " .. vim.inspect(methods))
+  end
+  local err, info = start({ mode = "default" }, nil, { ["session/set_mode"] = true })
+  assert_true(not err and info, "the config option is enough")
+  err, info = start({}, nil, both)
+  assert_true(not err and info, "no mode was asked for")
 end)
 
 run_test("claude: always allowing a site or every site also answers the waiting requests it covers", function()

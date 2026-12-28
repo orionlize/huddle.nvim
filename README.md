@@ -216,7 +216,7 @@ The channel shows a run as one card: the goal, a line for each step with what it
 
 `deepresearch` runs on `agy`, or on another installed provider without it. As on `agy` in general, its read-only roles are then an instruction rather than a sandbox (see [the known limitation](#roles)). `workflows = { deepresearch = { provider = "claude" } }` in `setup()` changes the provider for all its steps, or `provider = false` clears it so `roles.researcher.provider` or `review_provider` applies.
 
-In read-only roles, web searches and pages are not asked for (see [Roles](#roles)). `agy` has no tool to open a page, so its researchers are told to use `curl` instead of scripts; a script is still asked for. For Claude in other roles, **Always allow: WebFetch(domain:…)** is only for that site. **Always allow in this project: WebFetch, every site** ends the questions for pages, also for later agents: it adds `WebFetch` to `.claude/settings.local.json`, which other Claude sessions in the project use too. Both also answer the requests in the channel that are waiting already and that they cover.
+In read-only roles, web searches and pages are not asked for (see [Roles](#roles)). `agy` has no tool to open a page, so its researchers are told to use `curl` instead of scripts; a script is still asked for. For Claude in other roles, **Always allow in this project: WebFetch(domain:…)** is only for that site. **Always allow in this project: WebFetch, every site** ends the questions for pages, also for later agents: it adds `WebFetch` to `.claude/settings.local.json`, which other Claude sessions in the project use too. Both also answer the requests in the channel that are waiting already and that they cover.
 
 ```lua
 opts = {
