@@ -141,8 +141,8 @@ local HELP_SECTIONS = {
 }
 
 local HELP_SYNTAX = {
-  { "@name task", "Give an agent a task" },
-  { "after:name", "Behind @name: start when that other agent has finished, with its answer" },
+  { "@name task", "Start a task in a fresh session. Use /reply #r12 to continue a session" },
+  { "after:name", "Wait for earlier tasks of the named agent and receive their answers" },
   { "#r1", "Refer to an answer, so that the agent gets it" },
   { "role: model: effort:", "Settings of a new agent, after its name in /add" },
   { "text without @name", "A note that the agents see with their next task" },

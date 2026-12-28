@@ -40,6 +40,8 @@ end)
 
 run_test(":Huddle runs subcommands and completes them", function()
   local function complete(line) return vim.fn.getcompletion(line, "cmdline") end
+  assert_true(vim.deep_equal(complete("Huddle "), { "channel", "chat", "log", "next", "ref", "resume", "skill" }), vim.inspect(complete("Huddle ")))
+  assert_true(vim.deep_equal(complete("Huddle ch"), { "channel", "chat" }), vim.inspect(complete("Huddle ch")))
   assert_true(vim.deep_equal(complete("Huddle re"), { "ref", "resume" }), vim.inspect(complete("Huddle re")))
   assert_true(vim.deep_equal(complete("Huddle chat mock_c"), { "mock_claude", "mock_codex" }), "providers")
   assert_true(vim.deep_equal(complete("1,2Huddle resume mock_a"), { "mock_agy" }), "providers after a range")
@@ -99,6 +101,9 @@ run_test("debug log file records trace and redacts secrets", function()
 end)
 
 run_test("util.extract_command_prefix generalizes safe tools and keeps dangerous/complex commands exact", function()
+  for _, cmd in ipairs({ "git -C . status", "git --no-pager diff", "kubectl -n prod get pods", "sudo git -C . status", "timeout 10 python3 -c x", "nice git status", "env timeout 10 sh" }) do
+    assert_true(util.extract_command_prefix(cmd) == nil, cmd)
+  end
   local p, is_p = util.extract_command_prefix("pytest -q tests/run_tests.lua")
   assert_true(p == "pytest" and is_p == true, "expected pytest prefix, got " .. tostring(p))
 
@@ -108,8 +113,15 @@ run_test("util.extract_command_prefix generalizes safe tools and keeps dangerous
   p, is_p = util.extract_command_prefix("npm run test -- --watch")
   assert_true(p == "npm run test" and is_p == true, "expected npm run test prefix, got " .. tostring(p))
 
+  p, is_p = util.extract_command_prefix("sudo npm run test -- --watch")
+  assert_true(p == "sudo npm run test" and is_p, "include the wrapped script name")
+  for _, cmd in ipairs({ "npm run", "npm run --silent test", "sudo npm run", "sudo npm run --silent test", "env pnpm run -s test" }) do
+    p, is_p = util.extract_command_prefix(cmd)
+    assert_true(p == nil and is_p == false, cmd)
+  end
+
   p, is_p = util.extract_command_prefix("sudo pacman -Syu")
-  assert_true(p == "sudo pacman" and is_p == true, "expected sudo pacman prefix, got " .. tostring(p))
+  assert_true(p == nil and not is_p, "do not approve all sudo pacman operations")
 
   p, is_p = util.extract_command_prefix("rm -rf /tmp/foo")
   assert_true(p == "rm -rf /tmp/foo" and is_p == false, "expected exact rm command, got " .. tostring(p))

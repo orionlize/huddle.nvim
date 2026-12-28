@@ -47,7 +47,7 @@ run_test("channel: a message can be edited while an agent has not started on it"
     refused("/add mock_codex b2", "has to stay in it")
     refused("/add mock_claude a, @mock_codex#07 b2", "there is no topic")
     refused("/add mock_claude,mock_codex a #r9 b2", "no answer #r9")
-    refused("/add mock_claude a\n/add mock_codex after:mock_claude b\n/add mock_agy after:mock_codex c @mock_codex after:mock_agy", "would wait for a task that waits for it")
+    refused("/add mock_claude a\n/add mock_codex after:mock_agy b\n/add mock_agy after:mock_codex c", "whose task comes later in the message")
     h.say("/add mock_claude,mock_codex @mock_claude a @mock_codex after:mock_claude b2")
     local p = h.wait_prompt("mock_codex#01", 1)
     assert_true(p:find('edited="true" needs_reply="true">\n/add mock_claude,mock_codex @mock_claude a @mock_codex after:mock_claude b2', 1, true) and p:find("A_DONE", 1, true), p)
@@ -64,8 +64,8 @@ run_test("channel: a message can be edited while an agent has not started on it"
     assert_true(not h.v._edit and h.notes[#h.notes]:find("no message is waiting", 1, true) ~= nil, vim.inspect(h.notes))
 
     -- <C-c> in the prompt leaves the message as it was; the later task of the topic does not overtake it.
-    h.say("@mock_codex#01 c")
-    h.say("@mock_codex#01 d")
+    h.go_on("@mock_codex#01 c")
+    h.go_on("@mock_codex#01 d")
     press(edit, "@mock_codex#01 c")
     h.v:append_prompt_text("typed")
     h.done("mock_codex#01", "B_DONE")
@@ -113,22 +113,22 @@ run_test("channel: editing a blocked message, and cancelling during an edit", fu
     h.say("/add mock_claude a")
     h.wait_prompt("mock_claude#01", 1)
     g.members["mock_claude#01"].driver.cancel = function() h.finish["mock_claude#01"](nil, { stop_reason = "cancelled" }) end
-    h.say("/add mock_codex after:mock_claude b")
+    h.say("/add mock_codex after:mock_claude#01 b")
     g:cancel_topic("mock_claude#01")
     wait_for(function() return not g._running["mock_claude#01"] end, 5000, "cancelled")
     vim.wait(30)
 
     -- With the same after: it stays blocked; without it, it runs.
-    edit("/add mock_codex after:mock_claude b")
-    h.say("/add mock_codex after:mock_claude b2")
+    edit("/add mock_codex after:mock_claude#01 b")
+    h.say("/add mock_codex after:mock_claude#01 b2")
     h.has("Blocked: mock_claude#01 cancelled.")
-    edit("/add mock_codex after:mock_claude b2")
+    edit("/add mock_codex after:mock_claude#01 b2")
     h.say("/add mock_codex b3")
     local p = h.wait_prompt("mock_codex#01", 1)
     assert_true(p:find("/add mock_codex b3", 1, true) ~= nil, p)
 
     -- Cancelling the task ends the edit, but what was typed stays.
-    h.say("@mock_codex#01 c")
+    h.go_on("@mock_codex#01 c")
     edit("@mock_codex#01 c")
     h.v:append_prompt_text("more")
     g:cancel_named("@mock_codex#01")
@@ -154,22 +154,22 @@ run_test("channel: an edit keeps the tasks that its after: meant", function()
     h.wait_prompt("mock_claude#01", 1)
     h.say("/add mock_codex a")
     h.wait_prompt("mock_codex#01", 1)
-    h.say("@mock_claude#01 after:mock_codex b")
+    h.go_on("@mock_claude#01 after:mock_codex#01 b")
     local kept = g.messages[#g.messages]
-    h.say("@mock_claude#01 c")
+    h.go_on("@mock_claude#01 c")
     local added = g.messages[#g.messages]
     h.done("mock_codex#01", "FIRST_ANSWER")
-    h.say("@mock_codex#01 again")
+    h.go_on("@mock_codex#01 again")
     h.wait_prompt("mock_codex#01", 2)
 
     -- A refused edit in between changes nothing. The first task is over, and it is still the one that is meant.
-    assert_true(not edit(kept, "@mock_claude#01 after:mock_codex b #r99"), "refused")
-    assert_true(edit(kept, "@mock_claude#01 after:mock_codex b2"), "edited")
+    assert_true(not edit(kept, "@mock_claude#01 after:mock_codex#01 b #r99"), "refused")
+    assert_true(edit(kept, "@mock_claude#01 after:mock_codex#01 b2"), "edited")
     -- An `after:` that an edit adds is about what is unfinished then.
-    assert_true(edit(added, "@mock_claude#01 after:mock_codex c2"), "after: added")
+    assert_true(edit(added, "@mock_claude#01 after:mock_codex#01 c2"), "after: added")
     h.done("mock_codex#01", "SECOND_ANSWER")
     assert_true(edit(added, "@mock_claude#01 c3"), "after: removed")
-    local ok, err = edit(added, "@mock_claude#01 after:mock_codex c4")
+    local ok, err = edit(added, "@mock_claude#01 after:mock_codex#01 c4")
     assert_true(not ok and err:find("use #r2 instead of after:", 1, true) ~= nil and added.text == "@mock_claude#01 c3", tostring(err))
     g:end_edit(added)
     assert_true(edit(added, "@mock_claude#01 c4 #r2"), "with the id")
@@ -207,7 +207,7 @@ run_test("channel: edits of equal messages, and edits after a failed write, are 
     vim.uv.hrtime = function() return now_ns end
     local ok, err = pcall(function()
       for _ = 1, 3 do
-        h.say("@mock_claude#01 same")
+        h.go_on("@mock_claude#01 same")
       end
     end)
     os.time, vim.uv.hrtime = time, hrtime
@@ -245,8 +245,8 @@ run_test("channel: an edit from the prompt does not guess between several waitin
     local g = h.g
     h.say("/add mock_claude a")
     h.wait_prompt("mock_claude#01", 1)
-    h.say("/add mock_codex after:mock_claude b")
-    h.say("/add mock_agy after:mock_claude c")
+    h.say("/add mock_codex after:mock_claude#01 b")
+    h.say("/add mock_agy after:mock_claude#01 c")
     h.v:append_prompt_text("my draft")
     vim.api.nvim_set_current_buf(h.v.buf)
     h.v:focus_prompt(false)
@@ -265,14 +265,14 @@ run_test("channel: what a message waits for can end or go on during an edit", fu
       h.say("/add mock_claude a")
       h.wait_prompt("mock_claude#01", 1)
       h.g.members["mock_claude#01"].driver.cancel = function() h.finish["mock_claude#01"](nil, { stop_reason = "cancelled" }) end
-      h.say("/add mock_codex after:mock_claude b")
+      h.say("/add mock_codex after:mock_claude#01 b")
       vim.api.nvim_set_current_buf(h.v.buf)
       h.v:focus_prompt(false)
       h.v:edit_message()
       assert_true(h.v._edit ~= nil, "editing")
       function h.still_editing()
         vim.wait(30)
-        assert_true(h.v._edit ~= nil and h.v:get_prompt_text() == "/add mock_codex after:mock_claude b", "still editing")
+        assert_true(h.v._edit ~= nil and h.v:get_prompt_text() == "/add mock_codex after:mock_claude#01 b", "still editing")
         assert_true(not h.prompts["mock_codex#01"], "on hold")
         h.has("On hold while you edit the message")
       end
@@ -284,7 +284,7 @@ run_test("channel: what a message waits for can end or go on during an edit", fu
   case(function(h)
     h.finish["mock_claude#01"]("boom")
     h.still_editing()
-    h.say("/add mock_codex after:mock_claude b2")
+    h.say("/add mock_codex after:mock_claude#01 b2")
     h.has("Not run: mock_claude#01 did not finish")
     assert_true(not h.prompts["mock_codex#01"] and #h.g._tasks == 0, "dropped")
   end)
@@ -310,7 +310,7 @@ run_test("channel: what a message waits for can end or go on during an edit", fu
     assert_true(h.g:retry_named("mock_claude#01"), "retried")
     h.wait_prompt("mock_claude#01", 2)
     h.still_editing()
-    h.say("/add mock_codex after:mock_claude b2")
+    h.say("/add mock_codex after:mock_claude#01 b2")
     h.has("Waiting for mock_claude#01")
     h.done("mock_claude#01", "SECOND_TRY")
     assert_true(h.wait_prompt("mock_codex#01", 1):find("SECOND_TRY", 1, true) ~= nil, "gets the new answer")
@@ -322,7 +322,7 @@ run_test("channel: an edit survives /clear in the prompt, another channel, and a
     local g, v = h.g, h.v
     h.say("/add mock_claude a")
     h.wait_prompt("mock_claude#01", 1)
-    h.say("/add mock_codex after:mock_claude b")
+    h.say("/add mock_codex after:mock_claude#01 b")
     vim.api.nvim_set_current_buf(v.buf)
     v:focus_prompt(false)
     v:edit_message()
@@ -332,9 +332,9 @@ run_test("channel: an edit survives /clear in the prompt, another channel, and a
     vim.wait(30)
     assert_true(v.session == g and #g.messages == 2, "not cleared")
     assert_true(v._edit ~= nil and v:get_prompt_text() == "/clear", "still editing")
-    assert_true(g.messages[2].text == "/add mock_codex after:mock_claude b", "not changed")
+    assert_true(g.messages[2].text == "/add mock_codex after:mock_claude#01 b", "not changed")
 
-    v:_set_prompt("/add mock_codex after:mock_claude b2")
+    v:_set_prompt("/add mock_codex after:mock_claude#01 b2")
     local other = bc.open_channel({ cwd = h.cwd, channel = "other" })
     table.insert(h.views, other)
     assert_true(other ~= v and not other._edit, "only in its own channel")
@@ -347,10 +347,10 @@ run_test("channel: an edit survives /clear in the prompt, another channel, and a
     assert_true(not h.prompts["mock_codex#01"], "on hold while hidden")
 
     assert_true(bc.open_channel({ cwd = h.cwd }) == v, "the same chat")
-    assert_true(v._edit ~= nil and v:get_prompt_text() == "/add mock_codex after:mock_claude b2", v:get_prompt_text())
+    assert_true(v._edit ~= nil and v:get_prompt_text() == "/add mock_codex after:mock_claude#01 b2", v:get_prompt_text())
     v:submit()
     local p = h.wait_prompt("mock_codex#01", 1)
-    assert_true(p:find("/add mock_codex after:mock_claude b2", 1, true) and p:find("A_DONE", 1, true), p)
+    assert_true(p:find("/add mock_codex after:mock_claude#01 b2", 1, true) and p:find("A_DONE", 1, true), p)
   end)
 end)
 
@@ -403,13 +403,13 @@ do
       assert_true(names(msg.to) == "mock_claude#01" and #g._tasks == 2, names(msg.to))
       assert_true(names(claude.deps) == "mock_agy#01", "asked alone again")
     end)
-    -- `after:all` includes an agent that has started on the same message.
+    -- `after:` can wait for an agent that has started on the same message.
     with_mocks(function(h)
       h.say("/add mock_agy")
       h.say("/add mock_claude,mock_codex @mock_claude x @mock_codex after:mock_claude y")
       h.wait_prompt("mock_claude#01", 1)
       local msg = h.g.messages[2]
-      assert_true(h.edit(msg, "@mock_claude#01 x @mock_codex#01 after:all z"))
+      assert_true(h.edit(msg, "@mock_claude#01 x @mock_codex#01 after:mock_claude#01 z"))
       local deps = names(h.task(msg, "mock_codex#01").deps)
       assert_true(deps == "mock_claude#01", deps)
     end)
@@ -424,7 +424,7 @@ do
       h.say("/add mock_agy busy")
       h.wait_prompt("mock_agy#01", 1)
       h.say("/add mock_claude")
-      h.say("@mock_claude#01 after:mock_agy#01 @mock_codex#01 after:mock_agy#01 x #r1")
+      h.go_on("@mock_claude#01 after:mock_agy#01 @mock_codex#01 after:mock_agy#01 x #r1")
       local msg = g.messages[#g.messages]
       local path = h.group.log_path(h.cwd)
       local function snapshot()
@@ -452,7 +452,7 @@ do
         ["/add mock_claude y #r99"] = "no answer #r99",
         ["@mock_claude#01 y #r1 #r99"] = "no answer #r99",
         ["/add mock_claude after:mock_agy#77 y"] = "no topic mock_agy#77",
-        ["/add mock_claude after:mock_codex y\n/add mock_codex after:mock_claude z"] = "would wait for a task that waits for it",
+        ["/add mock_claude after:mock_codex y\n/add mock_codex after:mock_claude z"] = "whose task comes later in the message",
       }) do
         local ok, err = h.edit(msg, text)
         assert_true(not ok and err:find(why, 1, true) ~= nil, text .. ": " .. tostring(err))

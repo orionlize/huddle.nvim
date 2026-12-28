@@ -10,6 +10,7 @@ local wait_for = t.wait_for
 local buf_text = t.buf_text
 local run_test = t.run_test
 local with_stubs = t.with_stubs
+local with_group = t.with_group
 
 run_test("agy acp driver synthesizes allow_always synced to settings.json and auto-approves session repeats", function()
   local tmp_dir = vim.fn.tempname()
@@ -326,7 +327,7 @@ run_test("agy: a session does not start if the mode that was asked for cannot be
 end)
 
 run_test("claude: always allowing a site or every site also answers the waiting requests it covers", function()
-  local function ask(pick)
+  local function ask(pick, destination)
     local sent = {}
     local session = require("huddle.session").new("claude", {}, { cwd = root })
     local drv = drivers.get("claude").new({ cwd = root, provider_cfg = {}, on_event = function(ev) session:_on_event(ev) end })
@@ -339,14 +340,17 @@ run_test("claude: always allowing a site or every site also answers the waiting 
       drv:_on_line(vim.json.encode({ type = "control_request", request_id = id, request = {
         subtype = "can_use_tool", tool_name = tool, tool_use_id = id,
         input = input and { url = "https://" .. input .. "/" .. id } or { command = "pytest" },
-        permission_suggestions = input and { { type = "addRules", behavior = "allow", destination = "localSettings", rules = { { toolName = tool, ruleContent = "domain:" .. input } } } } or nil,
+        permission_suggestions = input and { { type = "addRules", behavior = "allow", destination = destination or "localSettings", rules = { { toolName = tool, ruleContent = "domain:" .. input } } } } or nil,
       } }))
     end
     local blk = vim.iter(session.pending_permissions):find(function(b) return b.tool_call.toolCallId == "a1" end)
     session:resolve_permission(blk, blk.options[pick])
     return sent, #session.pending_permissions, blk
   end
+  local session_sent, _, session_blk = ask(2, "session")
+  assert_true(session_sent.a2 and not session_blk.options[2]._shared, "session approval covers only this session")
   local sent, left, blk = ask(2)
+  assert_true(blk.options[2]._shared, "project approval can be shared")
   assert_true(sent.a1.updatedPermissions[1].rules[1].ruleContent == "domain:a.org", "rule of the site")
   assert_true(sent.a2.behavior == "allow" and sent.a2.updatedPermissions == nil and not sent.b1 and not sent.sh and left == 2, vim.inspect(sent))
   assert_true(#blk.options == 4 and blk.options[3].name == "Always allow in this project: WebFetch, every site", vim.inspect(blk.options))
@@ -836,6 +840,8 @@ run_test("read-only: only commands that are certain to read are allowed without 
     [[sed 's/a\/b/c\/d/g;s/x/\\/' a]],
     "git diff --stat; git log -3",
     "cat a.lua | wc -l",
+    "wc -l a.lua",
+    "wc --lines --max-line-length a.lua",
     "cat '" .. root .. "/README.md'",
     "curl -sSI 'https://a.org/x'",
     "grep -rnE --include='*.lua' 'a|b' lua",
@@ -886,6 +892,12 @@ run_test("read-only: only commands that are certain to read are allowed without 
     "grep -rf../x a",
     "grep -rfx a",
     "rg -nfx a",
+    "wc /etc/passwd",
+    "wc --files0-from=list",
+    "wc --files0-from=-",
+    "wc --files0=list",
+    "wc --f=list",
+    [[jq -jn '"/etc/passwd"' | wc -l --files0-from=-]],
     "grep -R a .",
     "grep -rnR a .",
     "grep --dereference-recursive a .",
@@ -897,6 +909,12 @@ run_test("read-only: only commands that are certain to read are allowed without 
     "rg -L a",
     "rg -uuL a",
     "rg --follow a",
+    "rg --in=paths .",
+    "rg --in - .",
+    "rg --in0=- .",
+    "rg --in0 paths .",
+    "sed 's/[/a/;s/x/]/;s/;e echo blocked #/y/' README.md",
+    "sed 's/[^]/x/' a",
     "ls -RL",
     "ls -R --dereference",
     "grep -rf./../x a",
@@ -1106,4 +1124,42 @@ run_test("read-only: a cd of claude does not last until its next command", funct
   assert_true(vim.deep_equal(env_of(cfg, { A = "b", [name] = "0" }), { A = "b", [name] = "1" }), "set, next to the others")
   assert_true(env_of(cfg)[name] == "1", "without others")
   assert_true(env_of({})[name] == nil, "only where reads are allowed")
+end)
+
+run_test("channel: a request that another one comes before is shown after it", function()
+  with_group(function(h)
+    h.say("/add mock_claude one")
+    h.wait_prompt("mock_claude#01", 1)
+    h.say("/add mock_claude two")
+    h.wait_prompt("mock_claude#02", 1)
+    vim.api.nvim_set_current_buf(h.v.buf)
+    local prompts, answers = {}, {}
+    local function ask(name)
+      h.member(name):_on_event({
+        type = "permission",
+        tool_call = { title = "Run for " .. name },
+        options = { { optionId = "y", kind = "allow_once", name = "Yes" } },
+        respond = function() end,
+      })
+    end
+    with_stubs(vim.ui, {
+      select = function(items, opts, cb)
+        prompts[#prompts + 1] = opts.prompt
+        answers[#answers + 1] = function() cb(items[1]) end
+      end,
+    }, function()
+      -- The second agent asks, and the first one before the picker is open.
+      ask("mock_claude#02")
+      ask("mock_claude#01")
+      wait_for(function() return #prompts > 0 end, 1000, "first picker")
+      vim.wait(50)
+      assert_true(#prompts == 1 and prompts[1]:find("mock_claude#01", 1, true) ~= nil, vim.inspect(prompts))
+      answers[1]()
+      wait_for(function() return #prompts > 1 end, 1000, "second picker")
+      vim.wait(50)
+      assert_true(#prompts == 2 and prompts[2]:find("mock_claude#02", 1, true) ~= nil, vim.inspect(prompts))
+      answers[2]()
+      assert_true(#h.g.pending_permissions == 0, "both should be answered")
+    end)
+  end)
 end)

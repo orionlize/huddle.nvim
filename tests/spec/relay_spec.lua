@@ -99,6 +99,11 @@ run_test("review sends the last exchange to a restricted reviewer", function()
     assert_true(dst ~= src and dst.session.provider_name == provider, "reviewer should open: " .. provider)
     local cfg = dst._resolved.provider_cfg
     assert_true((cfg.initial_mode or cfg.permission_mode or cfg.mode) == mode, "review mode for " .. provider)
+    if provider == "mock_claude" then
+      -- Its command is a custom one, which gets no other flags.
+      local cmd = table.concat(dst.session.driver._transport._opts.cmd, " ")
+      assert_true(cmd:find("--permission-mode manual", 1, true) ~= nil, "claude review must be started in manual mode: " .. cmd)
+    end
     if provider == "mock_codex" then
       local d = dst.session.driver
       assert_true(d._sandbox == "read-only" and d._approval_policy == "on-request", "codex review must stay read-only")

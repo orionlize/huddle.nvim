@@ -484,6 +484,8 @@ function View:_maybe_auto_prompt()
       return
     end
     if session.pending_permissions[1] ~= blk then
+      -- In a channel, another request can come before it. It is shown once that one is answered.
+      blk._auto_prompted = false
       return
     end
     if vim.api.nvim_get_current_buf() ~= self.buf then
@@ -851,7 +853,24 @@ function View:_set_prompt(text)
   self:append_prompt_text(text)
 end
 
----Cancel the turn. In a channel, cancel the task whose name or status line is at the cursor, or all if there is none.
+---In a channel, the id of the workflow run whose card title is at a row.
+---@param row0 integer
+---@return string?
+function View:_workflow_run_at(row0)
+  if not self._group then
+    return nil
+  end
+  for _, r in ipairs(self._ranges) do
+    local run_id = r.block_id:match("^fold_(.*)")
+    local card = run_id and self.session.cards[run_id]
+    if card and not card.is_message and row0 >= r.start_row and row0 <= r.end_row then
+      return run_id
+    end
+  end
+  return nil
+end
+
+---Cancel the turn. In a channel, cancel the task or workflow at the cursor, or else the latest unfinished task or workflow.
 ---In the prompt, while a sent message is edited, leave the edit instead.
 function View:cancel_at_cursor()
   if self._log_of then
@@ -865,11 +884,25 @@ function View:cancel_at_cursor()
     self:focus_prompt(false)
     return
   end
-  local range = self:_task_range_at(vim.api.nvim_win_get_cursor(0)[1] - 1)
-  if not range then
+  local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local range = self:_task_range_at(row0)
+  if range then
+    if not self.session:cancel_task(self.session.turn_of[range.block_id]) then
+      util.notify("this task is already over; move the cursor off its title to cancel the latest task or workflow", vim.log.levels.INFO)
+    end
+    return
+  end
+  local run_id = self:_workflow_run_at(row0)
+  if run_id then
+    if not self.session:cancel_run(run_id) then
+      util.notify("this workflow is already over; move the cursor off its title to cancel the latest task or workflow", vim.log.levels.INFO)
+    end
+    return
+  end
+  if self._group then
+    self.session:cancel_latest()
+  else
     self.session:cancel()
-  elseif not self.session:cancel_task(self.session.turn_of[range.block_id]) then
-    util.notify("this task is already over; move the cursor off its title to cancel all tasks", vim.log.levels.INFO)
   end
 end
 
@@ -936,7 +969,15 @@ function View:_open_key(block_id)
   return task and task.id or block_id
 end
 
----Whether only the line of its step stands for a block of a run.
+---Whether a step has more to show than its line.
+---@param task? huddle.GroupTask
+---@return boolean
+local function can_open(task)
+  -- The line has only the start of a long error.
+  return task ~= nil and (task.output ~= nil or task.outcome == "failed")
+end
+
+---Whether only the line of its step stands for a block of a run, or of a message to several agents.
 ---@param block_id string
 ---@return boolean
 function View:_is_folded(block_id)
@@ -944,11 +985,15 @@ function View:_is_folded(block_id)
   if not card or self._open[card.id] or self._open[self:_open_key(block_id)] then
     return false
   end
+  if not task then
+    return not card.is_message
+  end
   -- The user has to see what waits for an answer.
-  return not task or not (task == card.answer or (task.state == "running" and task.member.pending_permissions[1]))
+  return not (task == card.answer or (task.state == "running" and task.member.pending_permissions[1]))
 end
 
 ---The blocks of a channel, with a card for each run of a workflow instead of the messages and answers of its steps.
+---Below a message to several agents, a card has their answers.
 ---@return huddle.Block[]? nil for all
 function View:_blocks_with_cards()
   if next(self.session.card_of) == nil then
@@ -957,15 +1002,19 @@ function View:_blocks_with_cards()
   local out, shown = {}, {}
   for _, blk in ipairs(self.session.blocks) do
     local card = self.session.card_of[blk.id]
-    if card and not shown[card] then
+    local is_new = card and not shown[card]
+    if is_new and card.is_message then
+      out[#out + 1] = blk
+    end
+    if is_new then
       shown[card] = true
       card.title.expanded = self._open[card.id]
-      vim.list_extend(out, { card.goal, card.title })
+      vim.list_extend(out, card.is_message and { card.title } or { card.goal, card.title })
       for _, step in ipairs(self._open[card.id] and {} or card.steps) do
         out[#out + 1] = step.block
       end
     end
-    if not self:_is_folded(blk.id) then
+    if not (is_new and card.is_message) and not self:_is_folded(blk.id) then
       out[#out + 1] = blk
     end
   end
@@ -989,7 +1038,8 @@ function View:_visible_blocks()
     elseif task then
       return not task.bot and task.name == focus
     elseif blk.kind == "user" then
-      return not self.session.card_of[blk.id] and (#(blk.to or {}) == 0 or vim.list_contains(blk.to, focus))
+      local card = self.session.card_of[blk.id]
+      return (not card or card.is_message) and (#(blk.to or {}) == 0 or vim.list_contains(blk.to, focus))
     end
     return blk.level ~= "info"
   end, self.session.blocks)
@@ -1009,7 +1059,7 @@ function View:_reveal(block_id)
   end
   if not self._focus and self:_is_folded(block_id) then
     local task = self.session.turn_of[block_id]
-    if task and not task.output then
+    if task and not can_open(task) then
       return "step_" .. task.id
     end
     self._open[self:_open_key(block_id)] = true
@@ -1017,7 +1067,7 @@ function View:_reveal(block_id)
   return block_id
 end
 
----In a channel, open or close the run or the step of a workflow at the cursor.
+---In a channel, open or close the card at the cursor, or the answer of one of its lines.
 ---@return boolean
 function View:_toggle_card_at_cursor()
   if not self._group or self._focus then
@@ -1036,8 +1086,12 @@ function View:_toggle_card_at_cursor()
   local id, key = range.block_id, nil
   if range.step then
     local task = self.session.turn_of[id]
-    if not task or not task.output then
+    if not can_open(task) then
       util.notify("this step has no answer", vim.log.levels.INFO)
+      return true
+    elseif not self.session.card_of[task.id] then
+      -- It also answers a later message to this agent alone, and is shown there.
+      self:goto_block(task.id)
       return true
     end
     key = task.id
@@ -1113,7 +1167,7 @@ function View:_show_unread()
   local tasks = {}
   for _, blk in ipairs(self.session.blocks) do
     local task = self.session.turn_of[blk.id]
-    if task and task.id == blk.id and (task.seq or 0) > self._read_seq and not task.resumed_by and task.outcome ~= "cancelled" and task.outcome ~= "skipped" and not self:_is_folded(blk.id) then
+    if task and task.id == blk.id and (task.seq or 0) > self._read_seq and not task.resumed_by and task.outcome ~= "cancelled" and task.outcome ~= "skipped" and (not self:_is_folded(blk.id) or self.session.card_of[blk.id].is_message) then
       tasks[#tasks + 1] = task
     end
   end
@@ -1259,10 +1313,9 @@ local function with_mention(mention, text)
   return mention .. sep .. text
 end
 
----In a channel, reply to the topic of the title at the cursor in a small window. The prompt is not used.
+---In a channel, reply to the answer of the title at the cursor in a small window. The prompt is not used.
 ---Text that is not sent is there again the next time.
----@param to_answer? boolean refer to the answer of the title
-function View:reply_at_cursor(to_answer)
+function View:reply_at_cursor()
   local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
   local range = self:_task_range_at(row0)
   if not range then
@@ -1271,12 +1324,6 @@ function View:reply_at_cursor(to_answer)
   local session = self.session
   local task = session.turn_of[range.block_id]
   local name, answer = task.name, task.reply_id
-  local mention = "@" .. name
-  if to_answer and not answer then
-    util.notify("this task has no answer to reply to yet", vim.log.levels.INFO)
-    return
-  end
-  local draft_key = to_answer and "#r" .. answer or name
   if task.summary_of then
     util.notify(string.format("#r%d is the result of the workflow %s; refer to it in a message to an agent of this channel", answer, name), vim.log.levels.INFO)
     return
@@ -1284,14 +1331,23 @@ function View:reply_at_cursor(to_answer)
     util.notify(name .. " is an internal workflow agent; mention an agent of this channel", vim.log.levels.INFO)
     return
   end
+  if not answer then
+    util.notify("this task has no answer to reply to yet", vim.log.levels.INFO)
+    return
+  end
+  if vim.startswith(task.detail or "", "Recalled") then
+    util.notify(string.format("the answer #r%d was recalled", answer), vim.log.levels.INFO)
+    return
+  end
   if not session.topics[name] then
     util.notify(name .. " was removed from this channel", vim.log.levels.INFO)
     return
   end
-  if group_mod.parse_mentions(mention, session:topic_names())[1] ~= name then
+  if group_mod.parse_mentions("@" .. name, session:topic_names())[1] ~= name then
     util.notify("cannot continue " .. name .. ": its provider is not configured", vim.log.levels.INFO)
     return
   end
+  local draft_key = "#r" .. answer
   self._reply_drafts = self._reply_drafts or setmetatable({}, { __mode = "k" })
   local drafts = self._reply_drafts[session] or {}
   self._reply_drafts[session] = drafts
@@ -1311,7 +1367,7 @@ function View:reply_at_cursor(to_answer)
     height = 1,
     style = "minimal",
     border = "rounded",
-    title = to_answer and string.format(" %s · reply to #r%d ", name, answer) or string.format(" %s · quick reply ", name),
+    title = string.format(" %s · reply to #r%d ", name, answer),
     footer = " ↵ send · <C-j> new line · <Esc><Esc> keep ",
   })
   local color = self._agent_groups[name]
@@ -1350,10 +1406,8 @@ function View:reply_at_cursor(to_answer)
       -- The text would be a note.
       ok, err = false, name .. " was removed from this channel"
     end
-    if ok and to_answer then
+    if ok then
       ok, err = session:reply(answer, text)
-    elseif ok then
-      ok, err = session:send_prompt(with_mention(mention, text))
     end
     if not ok then
       util.notify(err or "failed to send reply", vim.log.levels.WARN)
@@ -1989,16 +2043,13 @@ function View:_action_hints(title)
     if writer.member or writer.log_url then
       add(km.send, "log")
     end
-    if not task.bot and session.topics[task.name] then
-      add(km.mention_topic, "reply")
-    end
-    if vim.startswith(title.block_id, "step_") and task.output then
+    if vim.startswith(title.block_id, "step_") and can_open(task) then
       add(km.toggle_block, self._open[task.id] and "fold" or "answer")
     end
-    if task.reply_id and task.detail ~= "Recalled" then
+    if task.reply_id and not vim.startswith(task.detail or "", "Recalled") then
       add(km.refer_answer, "ref")
       if not task.bot and session.topics[task.name] then
-        add(km.reply_answer, "reply to it")
+        add(km.reply_answer, "reply")
       end
     end
     if task.paused then
@@ -2646,7 +2697,7 @@ local function is_jump_target(target, blk)
   elseif target == "change" then
     return blk.files ~= nil or blk.changes ~= nil or (blk.kind == "tool_call" and blk.tool_kind == "edit")
   end
-  return (blk.kind == "tool_call" and blk.status == "failed") or ((blk.kind == "notice" or blk.kind == "status") and blk.level == "error")
+  return (blk.kind == "tool_call" and blk.status == "failed") or ((blk.kind == "notice" or blk.kind == "status" or blk.kind == "step") and blk.level == "error")
 end
 
 ---@param target "prompt"|"change"|"error"
@@ -2854,7 +2905,7 @@ function View:_send_agent_command(cmd, text)
       return true, string.format("/%s is a command of the channel, not of %s. Use it in #%s", cmd, self.session.provider_name, self._log_of._channel)
     end
   end
-  local ok, err = self._log_of.session:send_command(self.session.group_name, text)
+  local ok, err = self._log_of.session:send_command(self.session.group_key, text)
   return true, not ok and err or nil
 end
 
@@ -2874,9 +2925,9 @@ function View:_handle_slash_command(trimmed)
   if cmd == "clear" and rest == "" then
     if self._log_of then
       -- To the agent it is the same, and the channel keeps its messages.
-      local ok, err = self._log_of.session:reset_named(self.session.group_name)
+      local ok, err = self._log_of.session:reset_thread(self.session.group_key)
       if ok then
-        local fresh = self._log_of.session.members[self.session.group_name]
+        local fresh = self._log_of.session.members[self.session.group_key]
         local log = fresh and self._log_of._logs[fresh]
         if log and log ~= self then
           -- After submit() is done with this buffer.
@@ -3064,7 +3115,7 @@ function View:submit()
       ok, err = false, self.session.group_name .. " is an internal workflow agent"
     end
     if ok then
-      ok, err = self._log_of.session:send_prompt(with_mention(self._log_of.session:mention_of(self.session), trimmed))
+      ok, err = self._log_of.session:send_prompt(with_mention("@" .. self.session.group_name, trimmed), self.session.group_key)
     end
   elseif self:_is_disconnected() and trimmed ~= "" then
     ok, err = self:_reconnect(text)
@@ -3302,12 +3353,12 @@ function View:_setup_keymaps()
         util.notify("move the cursor to the title of an answer to reply to it", vim.log.levels.INFO)
         return
       end
-      self:reply_at_cursor(true)
+      self:reply_at_cursor()
     end, "reply to the answer at the cursor")
     map("n", km.focus_topic, function()
       self:toggle_focus_at_cursor()
     end, "show only the agent at the cursor, or all")
-    -- Off the titles, the keys keep their meaning, with the count and the keys typed after them (`3@q`).
+    -- Off the titles, `#` keeps its meaning, with the count (`2#`).
     local function map_title(lhs, method, desc)
       if lhs then
         vim.keymap.set("n", lhs, function()
@@ -3318,7 +3369,6 @@ function View:_setup_keymaps()
         end, { buffer = buf, silent = true, expr = true, desc = "huddle: " .. desc })
       end
     end
-    map_title(km.mention_topic, "reply_at_cursor", "reply to the topic of the title")
     map_title(km.refer_answer, "refer_at_cursor", "refer to the answer of the title")
   end
 

@@ -62,7 +62,7 @@ local BUILTIN_COMMANDS = {
     { name = "context", description = "Show what the next prompt of an agent will have", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "focus", description = "Show only one agent, or all again", argument_hint = "[@topic]", scope = "builtin", source = "builtin" },
     { name = "rename", description = "Give this channel another name", argument_hint = "name", scope = "builtin", source = "builtin" },
-    { name = "reply", description = "Reply to the agent of an answer, with a reference to it", argument_hint = "#r1 text", scope = "builtin", source = "builtin" },
+    { name = "reply", description = "Continue the session that wrote an answer, or mention another agent to share it", argument_hint = "#r1 text", scope = "builtin", source = "builtin" },
     { name = "reset", description = "Give an agent a new session without its earlier messages", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "restore", description = "Bring back an archived channel", scope = "builtin", source = "builtin" },
     { name = "search", description = "Search all channels, also archived ones", argument_hint = "words from:agent in:channel since:3d until:2026-12-25", scope = "builtin", source = "builtin" },
@@ -1106,6 +1106,8 @@ end
 ---@return table[]? nil if the cursor is not in one
 local function build_add_items(line, row0, col0)
   local list = line:sub(1, col0):match("^%s*/[aA][dD][dD]%s+(.*)$")
+  -- Only separators before the current word shrink, so its byte length still gives the edit range.
+  list = list and list:gsub("，", ",")
   local word = list and list:match("[^%s,]*$")
   local done = list and vim.trim(list:sub(1, #list - #word))
   if not list or (done ~= "" and done:sub(-1) ~= ",") then
@@ -1417,18 +1419,30 @@ function M.parse_after(line, col0, names)
     return nil
   end
   local start, list = before:match("^.*()after:([^%s:]*)$")
+  if not start then
+    start, list = before:match("^.*()after：([^%s:]*)$")
+  end
   if not start or before:sub(start - 1, start - 1):match("[%w._%-@/]") then
     return nil
   end
   local group = require("huddle.group")
-  local done, at, current = list:match("^(.-)(@?)([%w._%-#]*)$")
+  local done, token = list:match("^(.*，)(.*)$")
+  local prefix, at, current = (token or list):match("^(.-)(@?)([%w._%-#\128-\255]*)$")
+  done = (done or "") .. prefix
   local parsed = group.parse_after_list(done, names)
-  if (done ~= "" and done:sub(-1) ~= ",") or parsed.len ~= #done then
+  if (done ~= "" and done:sub(-1) ~= "," and not vim.endswith(done, "，")) or parsed.len ~= #done then
     return nil
   end
   -- Replace the whole name that the cursor is in, but not a word that only happens to follow.
   local rest = line:sub(col0 + 1)
   local tail = rest:match(at == "" and current == "" and "^@?[%w._%-#]*" or "^[%w._%-#]*"):gsub("%.+$", "")
+  -- Consume non-ASCII text only when it is part of a known name.
+  for _, name in ipairs(names or group.names_by_length()) do
+    if vim.startswith(name, current) and vim.startswith(rest, name:sub(#current + 1)) and #name > #current + #tail then
+      tail = name:sub(#current + 1)
+      break
+    end
+  end
   if current == "" and #group.parse_after_list(tail, names).names == 0 then
     tail = ""
   end
@@ -1463,7 +1477,7 @@ local function build_after_items(group, own, after, line, row0, col0, around)
   end
   local before = vim.list_extend(vim.list_slice(around.above), { line:sub(1, after.start_col0) })
   local items = {}
-  for i, agent in ipairs(group:waitable_agents(table.concat(lines, "\n"), table.concat(before, "\n"), own)) do
+  for i, agent in ipairs(group:waitable_agents(table.concat(before, "\n"), own)) do
     if not vim.tbl_contains(after.listed, agent.name) then
       items[#items + 1] = {
         label = agent.name,

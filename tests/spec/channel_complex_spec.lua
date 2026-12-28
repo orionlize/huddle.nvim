@@ -11,7 +11,7 @@ end
 local checked = { steps = {
   { agent = "dev", role = "developer", prompt = "{goal}" },
   { agent = "reviewer", role = "reviewer", after = "dev", prompt = "Review this: {goal}" },
-  { agent = "tester", role = "tester", after = "dev", prompt = "Test this: {goal}" },
+  { agent = "tester", role = "developer", after = "dev", prompt = "Test this: {goal}" },
   { agent = "dev", after = { "reviewer", "tester" }, prompt = "Fix what was found" },
 } }
 local feature = "/workflow checked mock_claude:dev mock_codex:reviewer mock_agy:tester "
@@ -66,7 +66,7 @@ t.run_test("channel: independent checks start as their own inputs arrive, then j
   local workflows = { checkout = { steps = {
     { agent = "api", provider = "mock_claude", prompt = "Implement API: {goal}" },
     { agent = "ui", provider = "mock_codex", prompt = "Implement UI: {goal}" },
-    { agent = "browser", provider = "mock_agy", role = "tester", after = "ui", prompt = "Test checkout" },
+    { agent = "browser", provider = "mock_agy", role = "developer", after = "ui", prompt = "Test checkout" },
     { agent = "audit", provider = "mock_codex", role = "reviewer", after = "api", prompt = "Review payment" },
     { agent = "api", after = { "browser", "audit" }, prompt = "Resolve findings" },
   } } }
@@ -147,7 +147,7 @@ t.run_test("channel: after reopening, only failures without later work of their 
     end
     h.say("/add mock_claude:dev role:developer resume interrupted uploads")
     h.say("/add mock_codex:reviewer role:reviewer after:dev review")
-    h.say("/add mock_agy:tester role:tester after:dev test")
+    h.say("/add mock_agy:tester role:developer after:dev test")
     h.say("@dev after:reviewer,tester fix")
     h.wait_prompt("dev", 1)
     h.done("dev", "UPLOAD_PATCH")

@@ -17,7 +17,7 @@ From the user's request, identify:
 - **Stages & topology**:
   - Linear chain (`a → b → c`)
   - Conditional gate / loop (`verdicts` + `when`, e.g. `dev → reviewer → dev`)
-  - Parallel fan-out + fan-in (`a, b, c → verifier` with `after = { "a", "b", "c" }` and `tolerant = true`)
+  - Parallel fan-out + fan-in (`reader → a, b, c → verifier` with `fork = "reader"` when same-provider agents read the same data, and `after = { "reader", "a", "b", "c" }` with `tolerant = true`)
   - Deterministic Lua pipeline (`input` / `output` hooks)
 - **Permissions**: which stages edit files vs. read-only review/research/planning.
 - **Result**: which step(s) produce the final `#r` **Workflow Summary** (`result = true`), or whether a final `summary = {}` step should synthesize all answers.
@@ -31,7 +31,7 @@ Before writing code, locate where `huddle.nvim` is configured:
 1. Check Neovim config directories (`~/.config/nvim`, `$XDG_CONFIG_HOME/nvim`) with `rg -n "huddle" ~/.config/nvim` (or inspect `lua/huddle/config.lua` if editing the `huddle.nvim` plugin repository itself).
 2. Read the user's existing `opts.providers`, `opts.default_provider`, `opts.review_provider`, `opts.roles`, and `opts.workflows` so you:
    - Only reference configured provider names (`agy`, `claude`, `codex`, or custom aliases).
-   - Reuse built-in roles (`developer`, `tester`, `committer`, `reviewer`, `researcher`, `critic`, `planner`, `investigator`) when they fit.
+   - Reuse built-in roles (`developer`, `reviewer`, `researcher`, `critic`, `planner`, `investigator`) when they fit.
    - Customize built-in workflows (`feature`, `bugfix`, `plan`, `review`, `deepresearch`, `design`) via `agents = { ... }` rather than duplicating their `steps`.
 
 ### 3. Author the Workflow & Roles
@@ -71,6 +71,7 @@ opts = {
 | `tolerant` | `boolean` | If `true`, the step still runs when an agent in `after` failed. Useful on fan-in / verifier steps after parallel agents. |
 | `result` | `boolean` | The last answered step with `result = true` becomes the channel's `#r` **Workflow Summary**. If no step sets `result`, steps without `verdicts` are used. |
 | `fresh` | `boolean` | **First step of an agent only.** Starts a fresh session each run (recommended for independent reviewers/critics). Cannot be set in `workflow.agents`. |
+| `fork` | `string` | **First step of an agent only.** Name of an agent in `after`: starts with a copy of its session so shared data is read and cached once instead of written separately by every agent. Requires the same effective `provider`, `role`, `model`, and `effort`; otherwise it silently falls back to a new session (duplicating cache) and gets the answer. Cannot be set in `workflow.agents`. |
 | `provider`, `role`, `model`, `effort` | `string` | **First step of an agent only** (or in `workflow.agents.<name>`). Never repeat on later steps of the same `agent`. |
 | `input` | `fun(run): string?, string?, string?` | Replaces default `after` input. Return `(text)` to run the agent with `text`; `(nil, skip_reason)` to skip; `(nil, nil, answer)` to finish the step immediately with `answer` and no agent call. `run` has `{ goal = string, answers = { [agent] = { text = string, data = table? } } }`. |
 | `output` | `fun(text?, run): string?, table?` | Transforms what the channel shows and stores structured `data` for later `input` hooks. Returning `nil` prompts the agent once to correct the format (`text` is `nil` if the agent failed). |
@@ -81,7 +82,7 @@ For standalone role creation, permission presets, and validation details, use th
 
 Built-in roles:
 - Read-only (`permission = "read-only"`): `reviewer`, `researcher`, `critic`, `planner`, `investigator`.
-- Write/default: `developer`, `tester`, `committer` (defaults to `provider = "agy"`).
+- Write/default: `developer`.
 
 Custom role fields:
 ```lua
@@ -125,8 +126,9 @@ For each agent's first step:
 
 #### Validation Pitfalls (`workflows.get()` Rejects These)
 
-- Setting `provider`, `role`, `model`, `effort`, or `fresh` on a **second** step of the same `agent`.
-- Setting `fresh` inside `workflow.agents.<name>`.
+- Setting `provider`, `role`, `model`, `effort`, `fresh`, or `fork` on a **second** step of the same `agent`.
+- Setting `fresh` or `fork` inside `workflow.agents.<name>`.
+- Setting `fork` to an agent that is not in the `after` of the same step.
 - Naming an agent in `workflow.agents` that does not appear in `steps` or `summary`.
 - Referencing self or a later-step agent in `after`.
 - Using an agent in `when` that is not in `after`, or a verdict not declared on an earlier step of that agent.
@@ -136,8 +138,14 @@ For each agent's first step:
 #### Design Principles
 
 - **Keep the common path cheap**: 1–2 calls by default; gate deeper investigation or revision with `verdicts` + `when`.
-- **Isolate independent checks**: set `fresh = true` and a read-only role on reviewers, critics, and verifiers.
+- **Isolate independent checks**: set a read-only role on reviewers, critics, and verifiers; use `fresh = true` for standalone checks, or `fork = "reader"` when multiple same-provider checks read the same material.
 - **Make the summary clean**: set `result = true` on deliverable steps so `#r12` holds the actual deliverable rather than a short verdict-only gate.
+- **Mandatory `fork` caching for same-provider shared reads**: whenever two or more agents in a workflow run on the **same provider** and read the same data (diff, files, docs, logs, or shared context), you **MUST** put a neutral read-only `reader` step first to read the shared material once without judging (or only divide it if it is large, see below), and configure every same-provider consumer step (including fan-in/verifier steps that also need that material) with `fork = "reader"`, `"reader"` in `after`, and `tolerant = true`. Do **not** let each same-provider agent start a separate session and independently write the same data into duplicate prompt caches.
+  - **Match settings for cache hits**: `reader` and every step that sets `fork = "reader"` **MUST** have the same effective `provider`, `role`, `model`, and `effort`; if any differ, `fork` falls back to a fresh session and duplicates cache writes. Do not set `fresh = true` on forked steps.
+  - **Avoid re-reading in prompts**: instruct `reader` to read each shared piece once without judging or editing, and instruct forked steps to read only what is not already in context (`Read only what you do not have yet`).
+  - **Keep independence & cross-provider boundaries**: never fork from an agent whose own work is being reviewed or verified (only fork from a neutral `reader`). Cache cannot be shared across different providers; if agents intentionally use different providers, only group same-provider agents sharing the same data under a shared `reader`.
+  - **Keep `reader` small**: every request of every copy pays again for all that `reader` has read, also from the cache. Let it read only what all copies need. If the shared material is large (more than about 500 changed lines or 30k tokens), let `reader` only list and divide it, and give each copy its own part, as the built-in `review` does with `checks.survey` and `checks.part`. This takes precedence over reading everything once.
+  - **Few requests**: tell agents to put independent reads and commands into one request, and let one agent do a small task alone (`verdicts` + `when`) instead of starting the parallel steps.
 - **Handle parallel partial failures**: add `tolerant = true` on fan-in steps waiting on multiple parallel agents.
 
 ### 4. Ready-to-Adapt Templates
@@ -199,21 +207,31 @@ opts = function(_, opts)
   local checks = require("huddle.checks")
   opts.workflows = vim.tbl_extend("force", opts.workflows or {}, {
     audit = {
-      description = "Check API compatibility and performance in parallel, then verify findings",
+      description = "Read a small shared diff once or divide a large one, check API compatibility and performance in parallel via fork, then verify findings",
       steps = {
+        {
+          agent = "reader",
+          role = "reviewer",
+          fresh = true,
+          prompt = "Other agents will audit this change for different aspects:\n\n{goal}\n\nThey go on from copies of your session. Without judging or changing files, look at the size of the diff first. Up to about 500 changed lines, read it once. If it is larger, do not read it: list the files and say which of them matter for API compatibility and which for performance. Answer briefly with the scope, the command that shows the diff, and the files belonging to the change.",
+        },
         {
           agent = "api",
           role = "reviewer",
-          fresh = true,
-          prompt = "Check only API compatibility and breaking changes for:\n\n{goal}\n\nGive concrete findings with file:line.",
+          fork = "reader",
+          after = "reader",
+          tolerant = true,
+          prompt = "Check only API compatibility and breaking changes for:\n\n{goal}\n\nRead only what you do not have yet. Give concrete findings with file:line.",
           verdicts = { findings = "at least one finding", clean = "no finding" },
           output = checks.verdict,
         },
         {
           agent = "perf",
           role = "reviewer",
-          fresh = true,
-          prompt = "Check only performance regressions and hot-path allocations for:\n\n{goal}\n\nGive concrete findings with file:line.",
+          fork = "reader",
+          after = "reader",
+          tolerant = true,
+          prompt = "Check only performance regressions and hot-path allocations for:\n\n{goal}\n\nRead only what you do not have yet. Give concrete findings with file:line.",
           verdicts = { findings = "at least one finding", clean = "no finding" },
           output = checks.verdict,
         },
@@ -221,10 +239,10 @@ opts = function(_, opts)
           agent = "verifier",
           result = true,
           role = "reviewer",
-          fresh = true,
-          after = { "api", "perf" },
+          fork = "reader",
+          after = { "reader", "api", "perf" },
           tolerant = true,
-          prompt = "Verify every finding against the code for:\n\n{goal}\n\nKeep confirmed findings with file:line and smallest fix; briefly note refuted ones.",
+          prompt = "Verify every finding against the code for:\n\n{goal}\n\nRead only the code referenced by findings that you do not have yet. Keep confirmed findings with file:line and smallest fix; briefly note refuted ones.",
           input = checks.findings({ "api", "perf" }),
         },
       },
@@ -260,10 +278,11 @@ workflows = {
 ### 5. Validate and Hand Off
 
 After editing the configuration:
-1. Validate the workflow definition with headless Neovim when possible (loading the user's config or testing the Lua table against `require("huddle.workflows").get("<name>")` and `require("huddle.workflows").summary("<name>")`).
-2. Tell the user to restart Neovim to load the new configuration, since the running instance keeps the old `setup()` options (`workflows.get()` does not hot-reload). Unfinished channel tasks are paused by a restart and continue with `/retry`.
-3. After restarting, tell the user to run `:checkhealth huddle` to verify all configured roles and workflows.
-4. Give the exact invocation examples:
+1. Audit the draft for duplicate cache writes: confirm that any two or more same-provider steps reading the same shared data use a shared read-only `reader` step + `fork = "reader"`, with `"reader"` in each forked step's `after`, `tolerant = true`, and matching effective `provider`, `role`, `model`, and `effort`.
+2. Validate the workflow definition with headless Neovim when possible (loading the user's config or testing the Lua table against `require("huddle.workflows").get("<name>")` and `require("huddle.workflows").summary("<name>")`).
+3. Tell the user to restart Neovim to load the new configuration, since the running instance keeps the old `setup()` options (`workflows.get()` does not hot-reload). Unfinished channel tasks are paused by a restart and continue with `/retry`.
+4. After restarting, tell the user to run `:checkhealth huddle` to verify all configured roles and workflows.
+5. Give the exact invocation examples:
    - Run: `/workflow <name> <goal>`
    - Override providers for one run: `/workflow <name> codex:<agent> <goal>`
    - Inspect timing/token stats: `/workflow stats <name>`

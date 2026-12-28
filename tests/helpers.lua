@@ -102,7 +102,7 @@ local function with_group(fn)
       m.driver.send_prompt = function(_, p, cb)
         h.prompts[label] = h.prompts[label] or {}
         table.insert(h.prompts[label], p)
-        h.finish[label] = cb
+        h.finish[label], h.members[label] = cb, m
         h.prompts_by_key[key] = h.prompts_by_key[key] or {}
         table.insert(h.prompts_by_key[key], p)
         h.finish_by_key[key] = cb
@@ -111,7 +111,8 @@ local function with_group(fn)
     end
   end
   function h.member(name)
-    return h.g.members[name] or h.members[name]
+    -- The one that got a prompt last: each task has a session of its own.
+    return h.members[name] or h.g.members[name]
   end
   function h.running(name)
     if h.g._running[name] then
@@ -127,6 +128,14 @@ local function with_group(fn)
     h.v:clear_prompt()
     h.v:append_prompt_text(text)
     h.v:submit()
+  end
+  -- As a reply does: the first agent goes on in the session of its last task, instead of a new one.
+  function h.go_on(text)
+    local name = h.group.parse_mentions(text, h.g:topic_names())[1]
+    h.v:clear_prompt()
+    local ok, err = h.g:send_prompt(text, h.g:last_thread(name))
+    if not ok then vim.notify("huddle: " .. err) end
+    return ok, err
   end
   function h.wait_prompt(name, n)
     wait_for(function() return h.prompts[name] and #h.prompts[name] == n end, 5000, name .. " prompt " .. n)
@@ -144,7 +153,15 @@ local function with_group(fn)
     h.finish[name](nil, { stop_reason = "end_turn" })
     vim.wait(30)
   end
+  -- Open the cards of messages to several agents, as with `za`, also those that come later.
+  function h.show_answers()
+    h.answers_shown = true
+    h.text()
+  end
   function h.text()
+    for id, card in pairs(h.answers_shown and h.g.cards or {}) do
+      h.v._open[id] = card.is_message or h.v._open[id]
+    end
     h.v:render_now()
     return buf_text(h.v.buf)
   end

@@ -52,7 +52,7 @@ run_test("roles: permissions, model, and instructions reach the CLI and the prom
       off = false,
     })
     local ok, err = pcall(function()
-      refused(h, "/add mock_claude role:nobody x", "there is no role nobody; choose from broken, committer, critic, developer, fast, investigator, planner, researcher, reviewer, tester")
+      refused(h, "/add mock_claude role:nobody x", "there is no role nobody; choose from broken, critic, developer, fast, investigator, planner, researcher, reviewer")
       refused(h, "/add mock_claude role:off x", "there is no role off")
       refused(h, "/add mock_claude role:broken x", 'unknown permission "root"')
       refused(h, "/add mock_claude role: x", "role: needs a value")
@@ -96,7 +96,7 @@ run_test("roles: permissions, model, and instructions reach the CLI and the prom
       vim.wait(50)
       h.has("Failed: there is no role reviewer")
       assert_true(not h.prompts.cr, "not started")
-      assert_true(vim.deep_equal(labels(h.g, "/add mock_claude role:f"), { "broken", "committer", "critic", "developer", "fast", "investigator", "planner", "researcher", "tester" }), "completion")
+      assert_true(vim.deep_equal(labels(h.g, "/add mock_claude role:f"), { "broken", "critic", "developer", "fast", "investigator", "planner", "researcher" }), "completion")
     end)
     config.options.roles = saved
     assert_true(ok, tostring(err))
@@ -145,44 +145,46 @@ run_test("roles: researcher and critic enforce read-only settings and instructio
   end)
 end)
 
-run_test("roles: committer defaults to agy and injects git commit instructions", function()
+run_test("roles: the default ones are those of the default workflows, and none picks a provider", function()
+  local used = {}
+  for _, workflow in pairs(config.defaults.workflows) do
+    for _, step in ipairs(workflow.steps) do
+      if step.role then
+        used[step.role] = true
+      end
+    end
+  end
+  local names = vim.tbl_keys(config.defaults.roles)
+  table.sort(names)
+  assert_true(vim.deep_equal(names, { "critic", "developer", "investigator", "planner", "researcher", "reviewer" }), vim.inspect(names))
+  for _, name in ipairs(names) do
+    assert_true(used[name], name .. " is used by no workflow")
+    assert_true(config.defaults.roles[name].provider == nil, name .. " has a provider")
+  end
+end)
+
+run_test("roles: the provider of a role is that of its workflow steps", function()
   with_group(function(h)
-    local roles = require("huddle.roles")
     local workflows = require("huddle.workflows")
-    local providers = require("huddle.providers")
-
-    local role, err = roles.get("committer")
-    assert_true(role ~= nil, tostring(err))
-    assert_true(role.provider == "agy", "default provider should be agy: " .. tostring(role.provider))
-    assert_true(role.permission == nil, "committer should not force read-only")
-
-    h.say("/add mock_agy:git role:committer commit the staged changes")
-    local p = h.wait_prompt("git", 1)
-    has(p, 'Your role in this channel is "committer".')
-    has(p, "Create clean git commits without changing project files.")
-    lacks(p, "You have read-only access")
-
-    t.with_stubs(config.options.workflows, {
-      commit_only = {
-        steps = {
-          { agent = "git", role = "committer", prompt = "Commit: {goal}" },
-        },
-      },
-    }, function()
-      t.with_stubs(providers, {
-        resolve = function(name)
-          return name == "agy" and { cmd = { "true" } } or nil, "missing " .. name
-        end,
+    t.with_stubs(config.options.roles, { committer = { provider = "agy", instructions = "Commit." }, summary = { model = "opus" } }, function()
+      t.with_stubs(config.options.workflows, {
+        own = { steps = { { agent = "git", role = "committer", prompt = "{goal}" }, { agent = "sum", role = "summary", prompt = "x" } } },
       }, function()
-        local steps, serr = workflows.steps(h.g, "commit_only", "save changes")
-        assert_true(steps ~= nil and #steps == 1, tostring(serr))
-        assert_true(steps[1].provider == "agy", "workflow step should use committer default provider agy: " .. tostring(steps[1].provider))
-        assert_true(steps[1].options.role == "committer", vim.inspect(steps[1].options))
+        t.with_stubs(config.options, { default_provider = "claude" }, function()
+          t.with_stubs(require("huddle.providers"), {
+            resolve = function(name)
+              return (name == "agy" or name == "claude") and { cmd = { "true" } } or nil, "missing " .. name
+            end,
+          }, function()
+            local steps, err = workflows.steps(h.g, "own", "x")
+            assert_true(steps ~= nil and #steps == 2, tostring(err))
+            assert_true(steps[1].provider == "agy" and steps[1].options.role == "committer", vim.inspect(steps[1]))
+            -- A user's own role with the name of an earlier default inherits nothing.
+            assert_true(steps[2].provider == "claude", vim.inspect(steps[2]))
+          end)
+        end)
       end)
     end)
-
-    h.g:cancel()
-    vim.wait(50)
   end)
 end)
 
@@ -251,6 +253,7 @@ end)
 
 run_test("retry: a failed task runs again, and so does what was dropped because of it", function()
   with_group(function(h)
+    h.show_answers()
     local g = h.g
     h.say("/add mock_claude:a,mock_codex:b,mock_agy:c @a one @b after:a two @c after:b three")
     h.wait_prompt("a", 1)
@@ -349,7 +352,7 @@ run_test("retry: a CLI that does not start, with its queue", function()
       return m, err
     end
     h.say("/add mock_claude:dev first")
-    h.say("@dev second")
+    h.go_on("@dev second")
     ready({ message = "no luck" })
     wait_for(function() return not g:is_busy() end, 1000, "settled")
     h.say("/retry")
@@ -369,7 +372,7 @@ run_test("resume: unfinished tasks come back paused after a restart, with what t
     h.wait_prompt("a", 1)
     h.g.members.a:_on_event({ type = "session", session_id = "s-a" })
     h.done("a", "FIRST")
-    h.say("@a two\n/add mock_codex:b after:a three\n/add mock_agy:c after:b four")
+    h.go_on("@a two\n/add mock_codex:b after:a three\n/add mock_agy:c after:b four")
     h.wait_prompt("a", 2)
     h.say("/add mock_codex:z zzz")
     h.wait_prompt("z", 1)
@@ -390,7 +393,7 @@ run_test("resume: unfinished tasks come back paused after a restart, with what t
     h.has("Interrupted when Neovim was closed")
 
     -- Other work of a paused agent is not held up.
-    h.say("@a aside")
+    h.go_on("@a aside")
     local p = h.wait_prompt("a", 1)
     lacks(p, "ended early")
     assert_true(h.g.members.a.resume_id == "s-a", "session")
@@ -664,7 +667,7 @@ run_test("pin: pinned messages are in every prompt, and stay after /clear and a 
     h.say("/add mock_codex:b two")
     has(h.wait_prompt("b", 1), "DESIGN")
     h.done("b", "B")
-    h.say("@a three")
+    h.go_on("@a three")
     has(h.wait_prompt("a", 2), "Lua 5.1")
     h.done("a", "THREE")
 
@@ -672,7 +675,7 @@ run_test("pin: pinned messages are in every prompt, and stay after /clear and a 
     local max = h.group.MAX_UNREAD_BYTES
     h.group.MAX_UNREAD_BYTES = 10
     h.say("some note")
-    h.say("@a four")
+    h.go_on("@a four")
     p = h.wait_prompt("a", 3)
     h.group.MAX_UNREAD_BYTES = max
     has(p, "Lua 5.1")
@@ -698,12 +701,12 @@ run_test("pin: pinned messages are in every prompt, and stay after /clear and a 
     g = h.g
     assert_true(#g:pins() == 2, "saved")
     refused(h, "/unpin something", "/unpin takes ids")
-    h.say("@a five")
+    h.go_on("@a five")
     has(h.wait_prompt("a", 1), "Lua 5.1")
     h.done("a", "FIVE")
     h.say("/unpin all")
     assert_true(#g:pins() == 0, "unpinned")
-    h.say("@a six")
+    h.go_on("@a six")
     p = h.wait_prompt("a", 2)
     lacks(p, "The user has pinned")
     has(p, "are no standing requirements now")

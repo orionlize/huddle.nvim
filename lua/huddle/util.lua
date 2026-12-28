@@ -263,9 +263,10 @@ function M.format_secs(secs)
   return string.format("%dh %02dm", math.floor(secs / 3600), math.floor(secs / 60) % 60)
 end
 
----Tokens and cost in short, such as "↑45.2k ↓1.2k · $0.12". A "+" says that a part of it has no known cost.
+---Tokens and cost in short, such as "↑5.2k ⟳40.0k ↓1.2k · $0.12". `↑` leaves out what came from the cache (`⟳`), which
+---costs much less. A "+" after the cost says that a part of it has no known cost.
 ---@param usage? huddle.Usage
----@param long? boolean with the time and the share of the cache
+---@param long? boolean with the time, and "(+40.0k cached)" instead of "⟳40.0k", for places with more room than a title
 ---@return string "" if nothing is known
 function M.usage_label(usage, long)
   local parts = {}
@@ -273,8 +274,8 @@ function M.usage_label(usage, long)
     parts[#parts + 1] = M.format_secs(usage.secs)
   end
   if usage and usage.input + usage.output > 0 then
-    local cached = long and usage.input > 0 and usage.cached > 0 and string.format(" (%d%% cached)", math.floor(100 * usage.cached / usage.input)) or ""
-    parts[#parts + 1] = string.format("↑%s%s ↓%s", M.format_tokens(usage.input), cached, M.format_tokens(usage.output))
+    local cached = usage.cached > 0 and string.format(long and " (+%s cached)" or " ⟳%s", M.format_tokens(usage.cached)) or ""
+    parts[#parts + 1] = string.format("↑%s%s ↓%s", M.format_tokens(math.max(0, usage.input - usage.cached)), cached, M.format_tokens(usage.output))
   end
   if usage and usage.cost and usage.cost > 0 then
     parts[#parts + 1] = M.format_cost(usage.cost) .. (usage.partial and "+" or "")
@@ -558,6 +559,21 @@ function M.extract_command_prefix(cmd)
     return nil, false
   end
 
+  if base == "timeout" or base == "nice" then
+    return nil, false
+  end
+  local function subcommand_prefix(tool, index)
+    if not is_plain_subcommand(tokens[index]) then
+      return nil, false
+    end
+    if RUN_SUBCOMMAND_TOOLS[tool] and tokens[index] == "run" then
+      index = index + 1
+      if not is_plain_subcommand(tokens[index]) then
+        return nil, false
+      end
+    end
+    return table.concat(tokens, " ", 1, index), true
+  end
   if WRAPPER_COMMANDS[base] then
     local second = tokens[2]
     if is_plain_executable(second) then
@@ -568,8 +584,11 @@ function M.extract_command_prefix(cmd)
         end
         return nil, false
       end
-      if SUBCOMMAND_TOOLS[sbase] and is_plain_subcommand(tokens[3]) then
-        return first .. " " .. second .. " " .. tokens[3], true
+      if WRAPPER_COMMANDS[sbase] then
+        return nil, false
+      end
+      if SUBCOMMAND_TOOLS[sbase] then
+        return subcommand_prefix(sbase, 3)
       end
       return first .. " " .. second, true
     end
@@ -580,13 +599,7 @@ function M.extract_command_prefix(cmd)
   end
 
   if SUBCOMMAND_TOOLS[base] then
-    if is_plain_subcommand(tokens[2]) then
-      if RUN_SUBCOMMAND_TOOLS[base] and tokens[2] == "run" and is_plain_subcommand(tokens[3]) then
-        return first .. " " .. tokens[2] .. " " .. tokens[3], true
-      end
-      return first .. " " .. tokens[2], true
-    end
-    return first, true
+    return subcommand_prefix(base, 2)
   end
 
   if is_plain_executable(first) then

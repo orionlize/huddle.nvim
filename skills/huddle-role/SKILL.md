@@ -34,7 +34,7 @@ Before writing code, locate where `huddle.nvim` is configured:
    - Only reference configured provider names (`agy`, `claude`, `codex`, or custom aliases) in `role.provider`.
    - Reuse or tweak built-in roles when they already fit:
      - Read-only (`permission = "read-only"`): `researcher`, `critic`, `reviewer`, `planner`, `investigator`.
-     - Default permission: `developer`, `tester` (instructions only), `committer` (`provider = "agy"`, git commits).
+     - Default permission: `developer` (instructions only).
    - Remember that `setup()` deep-merges `opts.roles` with the defaults (`vim.tbl_deep_extend("force", ...)`). Customizing an existing built-in role preserves its unspecified fields; set a field to `false` to clear an inherited value (`permission = false`, `instructions = false`, `provider = false`, `model = false`, `effort = false`, `providers = { claude = false }`), or set `<name> = false` to disable a built-in role completely.
    - Check the `lazy.nvim` spec shape: if the spec uses `opts = function(_, opts) ... end`, add to `opts.roles` inside that function rather than adding a second `opts` key, and never `require("huddle.*")` at the top level of a `lazy.nvim` plugin spec file.
 
@@ -61,8 +61,8 @@ opts = {
     reviewer = { effort = "high" },
     -- Clear an inherited field on a built-in role:
     planner = { permission = false },
-    -- Disable a built-in role (make sure no enabled workflow still uses it):
-    tester = false,
+    -- Disable a built-in role (make sure no enabled workflow still uses it; `design` uses this one):
+    critic = false,
   },
 }
 ```
@@ -100,7 +100,7 @@ When an agent starts with a role, settings merge from lowest to highest priority
 
 #### How `role.provider` Interacts with Channels vs. Workflows
 
-- **Channel `/add`**: you always specify the provider explicitly (e.g. `/add agy:git role:committer`). `role.provider` does not pick the provider for `/add`, though it prevents a single-provider `role.model` from leaking to other providers.
+- **Channel `/add`**: you always specify the provider explicitly (e.g. `/add codex:cr role:reviewer`). `role.provider` does not pick the provider for `/add`, though it prevents a single-provider `role.model` from leaking to other providers.
 - **Workflow `/workflow`**: when a step has `role = "<name>"` and no explicit CLI, `workflow.agents`, or step `provider`:
   - If the role sets both `provider` and `model` (and the step sets no `model`), `role.provider` wins even over `workflow.provider`.
   - Otherwise: `workflow.provider` (unless `false`) → `role.provider` → `review_provider` (if `permission == "read-only"`) or `default_provider`.
@@ -137,8 +137,9 @@ opts = {
         claude = { model = "opus" },
       },
     },
-    tester = false,
+    critic = false, -- used by the built-in `design` workflow, so disable that too
   },
+  workflows = { design = false },
 }
 ```
 

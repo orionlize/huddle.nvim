@@ -84,16 +84,17 @@ end)
 
 run_test("usage: sums say when a part has no cost", function()
   local a, b = { input = 1000, cached = 900, output = 10, cost = 0.5, secs = 50 }, { input = 500, cached = 0, output = 10, secs = 20 }
-  assert_true(util.usage_label(a) == "↑1.0k ↓10 · $0.50", util.usage_label(a))
+  assert_true(util.usage_label(a) == "↑100 ⟳900 ↓10 · $0.50", util.usage_label(a))
   local sum = util.add_usage(a, b)
-  assert_true(util.usage_label(sum, true) == "1m 10s · ↑1.5k (60% cached) ↓20 · $0.50+", util.usage_label(sum, true))
-  assert_true(util.usage_label(util.add_usage(sum, a)) == "↑2.5k ↓30 · $1.00+", "stays partial")
+  assert_true(util.usage_label(sum, true) == "1m 10s · ↑600 (+900 cached) ↓20 · $0.50+", util.usage_label(sum, true))
+  assert_true(util.usage_label(util.add_usage(sum, a)) == "↑700 ⟳1.8k ↓30 · $1.00+", "stays partial")
   assert_true(util.usage_label(nil) == "" and util.usage_label(b) == "↑500 ↓10", "without a cost")
   assert_true(util.to_usage("x") == nil and util.to_usage({ input = "a" }).input == 0, "from a file")
 end)
 
 run_test("usage: a channel shows it for answers and agents, and keeps it", function()
   with_group(function(h)
+    h.show_answers()
     local function spend(name, usage)
       h.g.members[name]:_on_event({ type = "usage", used = 1, turn = usage })
     end
@@ -106,7 +107,7 @@ run_test("usage: a channel shows it for answers and agents, and keeps it", funct
     spend("b", { input = 3000, cached = 0, output = 1 })
     h.done("b", "B")
     -- A turn without an answer counts too.
-    h.say("@a again")
+    h.go_on("@a again")
     h.wait_prompt("a", 2)
     spend("a", { input = 500, cached = 0, output = 0, cost = 0.5 })
     h.g.members.a.session_id = "s" -- a CLI has one by then
@@ -114,19 +115,19 @@ run_test("usage: a channel shows it for answers and agents, and keeps it", funct
     vim.wait(50)
 
     local function check(when)
-      assert_true(util.usage_label(h.g:spent("a")) == "↑2.5k ↓200 · $1.00", when .. vim.inspect(h.g:spent("a")))
-      assert_true(util.usage_label(h.g:spent()) == "↑5.5k ↓201 · $1.00+", when .. vim.inspect(h.g:spent()))
-      h.v:render_now()
+      assert_true(util.usage_label(h.g:spent("a")) == "↑1.5k ⟳1.0k ↓200 · $1.00", when .. vim.inspect(h.g:spent("a")))
+      assert_true(util.usage_label(h.g:spent()) == "↑4.5k ⟳1.0k ↓201 · $1.00+", when .. vim.inspect(h.g:spent()))
+      h.text()
       local meta = {}
       for _, title in ipairs(h.v._titles) do
         for _, chunk in ipairs(title.meta) do
           meta[#meta + 1] = chunk[1]
         end
       end
-      assert_true(table.concat(meta):find("↑2.0k ↓200 · $0.50", 1, true) ~= nil, when .. table.concat(meta))
+      assert_true(table.concat(meta):find("↑1.0k ⟳1.0k ↓200 · $0.50", 1, true) ~= nil, when .. table.concat(meta))
       local lines = require("huddle.tasks").build(h.g:task_list())
       local text = table.concat(lines, "\n")
-      assert_true(text:find("↑2.5k (40% cached) ↓200 · $1.00", 1, true) ~= nil, when .. text)
+      assert_true(text:find("↑1.5k (+1.0k cached) ↓200 · $1.00", 1, true) ~= nil, when .. text)
     end
     check("live ")
     require("huddle.tasks").open(h.v)
@@ -144,5 +145,28 @@ run_test("usage: a channel shows it for answers and agents, and keeps it", funct
     assert_true(copy.session:spent() == nil, "a fork starts at zero")
     h.g:remove_named("a")
     assert_true(h.g:spent("a") == nil and h.g:spent().cost == 1, "what a removed agent has used stays in the total")
+  end)
+end)
+
+run_test("usage: an agent has the sum of all its sessions, also after a restart", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a one")
+    for i = 1, 2 do
+      if i == 2 then
+        h.say("@a two")
+      end
+      h.wait_prompt("a", i)
+      h.member("a"):_on_event({ type = "usage", used = 1, turn = { input = 1000, cached = 0, output = 100, cost = 0.25 } })
+      h.done("a", "A" .. i)
+    end
+    assert_true(vim.tbl_count(h.g.members) == 2, "two sessions")
+    for _, when in ipairs({ "live ", "after a restart " }) do
+      assert_true(util.usage_label(h.g:spent("a")) == "↑2.0k ↓200 · $0.50", when .. vim.inspect(h.g:spent("a")))
+      if when == "live " then
+        vim.api.nvim_buf_delete(h.v.buf, { force = true })
+        vim.wait(30)
+        h.open()
+      end
+    end
   end)
 end)

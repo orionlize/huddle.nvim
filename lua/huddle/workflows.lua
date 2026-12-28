@@ -172,7 +172,7 @@ function M.get(name)
       end
     end
     if agents[step.agent] then
-      if step.provider ~= nil or step.role ~= nil or step.model ~= nil or step.effort ~= nil or step.fresh ~= nil then
+      if step.provider ~= nil or step.role ~= nil or step.model ~= nil or step.effort ~= nil or step.fresh ~= nil or step.fork ~= nil then
         return bad(i, "has settings for %s, which only its first step can have", step.agent)
       end
     else
@@ -181,6 +181,8 @@ function M.get(name)
         return nil, string.format("the workflow %s has invalid settings for agent %s", name, step.agent)
       elseif type(cfg) == "table" and cfg.fresh ~= nil then
         return nil, string.format("the workflow %s cannot set fresh for agent %s", name, step.agent)
+      elseif type(cfg) == "table" and cfg.fork ~= nil then
+        return nil, string.format("the workflow %s cannot set fork for agent %s", name, step.agent)
       end
       local settings = agent_settings(workflow, step)
       for _, option in ipairs({ "role", "model", "effort" }) do
@@ -196,6 +198,9 @@ function M.get(name)
       end
       if step.fresh ~= nil and type(step.fresh) ~= "boolean" then
         return bad(i, "has a fresh that is not a boolean")
+      end
+      if step.fork ~= nil and not vim.tbl_contains(after_list(step), step.fork) then
+        return bad(i, "has a fork of %s, which is not in its after", tostring(step.fork))
       end
     end
     agents[step.agent] = vim.tbl_extend("force", agents[step.agent] or {}, step.verdicts or {})
@@ -341,7 +346,7 @@ function M.steps(group, name, goal, chosen)
         marks[before].tolerated_by = vim.list_extend(marks[before].tolerated_by or {}, { i })
       end
     end
-    local mark = { id = id, name = name, step = i, when = next(when) and when or nil, skip_if = next(when) and skip_if or nil, tolerant = step.tolerant == true or nil, goal = (needs_goal or i == 1) and goal or nil }
+    local mark = { id = id, name = name, step = i, when = next(when) and when or nil, skip_if = next(when) and skip_if or nil, tolerant = step.tolerant == true or nil, goal = (needs_goal or i == 1) and goal or nil, fork = step.fork }
     if i > #workflow.steps then
       mark.summary = true
     elseif has_result then

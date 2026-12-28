@@ -47,7 +47,7 @@ run_test("skills: bundled huddle-workflow skill exists with valid frontmatter an
   assert_true(type(found.argument_hint) == "string" and found.argument_hint ~= "", "argument-hint frontmatter missing")
 
   local body = table.concat(vim.fn.readfile(found.path), "\n")
-  for _, token in ipairs({ "workflows", "verdicts", "when", "after", "result", "fresh", "tolerant", "summary", "huddle.checks", "opts = function(_, opts)", "restart Neovim", ":checkhealth huddle" }) do
+  for _, token in ipairs({ "workflows", "verdicts", "when", "after", "result", "fresh", "fork", "tolerant", "summary", "huddle.checks", "opts = function(_, opts)", "restart Neovim", ":checkhealth huddle", 'fork = "reader"', 'after = { "reader", "api", "perf" }' }) do
     assert_true(body:find(token, 1, true) ~= nil, "SKILL.md missing workflow detail: " .. token)
   end
 end)

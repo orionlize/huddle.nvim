@@ -216,7 +216,7 @@ function M.channel_handoff(home, args)
       target:focus_prompt(false)
     end
     util.notify(string.format("handoff draft ready in #%s: edit it, then send", channel), vim.log.levels.INFO)
-  end)
+  end, group:last_thread(writer))
   if not task then
     return false, err
   end
@@ -273,7 +273,7 @@ local function start_log_handoff(source, provider, goal)
       target:focus_prompt(false)
     end
     util.notify("handoff draft ready: edit it, then send", vim.log.levels.INFO)
-  end)
+  end, source.session.group_key)
   if not task then
     util.notify(err or "failed to request handoff", vim.log.levels.WARN)
     return
@@ -351,10 +351,12 @@ local function start_review(source, provider)
   parts[#parts + 1] = "The user's request was:\n\n" .. quote(request)
   parts[#parts + 1] = "The other agent answered:\n\n" .. quote(answer)
   local cfg = config.options.providers[provider]
+  local permissions = roles.PERMISSIONS["read-only"][cfg.adapter or provider] or {}
   view_mod.open({
     provider = provider,
     cwd = source.session.cwd,
-    overrides = roles.PERMISSIONS["read-only"][cfg.adapter or provider],
+    -- As for a role, a custom command of claude gets the mode too.
+    overrides = vim.tbl_extend("force", permissions, { chosen_options = { permission_mode = permissions.permission_mode } }),
     initial_prompt = table.concat(parts, "\n\n"),
   })
 end

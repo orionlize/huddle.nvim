@@ -463,9 +463,32 @@ local function complete_skill(lead, args)
   end, candidates)
 end
 
----Every other first argument is the name of a channel.
+---@param lead string
+---@return string[]
+local function complete_channels(lead)
+  local matches = {}
+  for _, channel in ipairs(view_mod.channels(chat_cwd())) do
+    if vim.startswith(channel.name, lead) then
+      matches[#matches + 1] = channel.name
+    end
+  end
+  return matches
+end
+
 ---@type table<string, { run: fun(args: string[], opts: table), complete?: fun(lead: string, args: string[]): string[] }>
 local SUBCOMMANDS = {
+  channel = {
+    run = function(args)
+      if #args == 0 then
+        view_mod.select_channel(chat_cwd())
+      else
+        view_mod.open_channel({ cwd = chat_cwd(), channel = table.concat(args, " ") })
+      end
+    end,
+    complete = function(lead, args)
+      return #args == 1 and complete_channels(lead) or {}
+    end,
+  },
   chat = {
     run = function(args)
       view_mod.open({ provider = args[1] })
@@ -523,11 +546,6 @@ local function complete(lead, cmdline, pos)
   end
   local names = vim.tbl_keys(SUBCOMMANDS)
   table.sort(names)
-  for _, channel in ipairs(view_mod.channels(chat_cwd())) do
-    if not SUBCOMMANDS[channel.name] then
-      names[#names + 1] = channel.name
-    end
-  end
   return vim.tbl_filter(function(name)
     return vim.startswith(name, lead)
   end, names)
@@ -535,19 +553,26 @@ end
 
 function M.register()
   vim.api.nvim_create_user_command("Huddle", function(opts)
+    if #opts.fargs == 0 then
+      view_mod.select_channel(chat_cwd())
+      return
+    end
     local sub = SUBCOMMANDS[opts.fargs[1]]
     if sub then
       sub.run(vim.list_slice(opts.fargs, 2), opts)
-    elseif #opts.fargs == 0 then
-      view_mod.select_channel(chat_cwd())
     else
-      view_mod.open_channel({ cwd = chat_cwd(), channel = opts.args })
+      local names = vim.tbl_keys(SUBCOMMANDS)
+      table.sort(names)
+      util.notify(
+        "unknown subcommand '" .. tostring(opts.fargs[1]) .. "'; use " .. table.concat(names, ", "),
+        vim.log.levels.WARN
+      )
     end
   end, {
     nargs = "*",
     range = true,
     complete = complete,
-    desc = "Open or choose a channel (:Huddle [channel]), or run chat, resume, next, ref, log, or skill",
+    desc = "Choose a channel (:Huddle), or run channel, chat, resume, next, ref, log, or skill",
   })
 end
 

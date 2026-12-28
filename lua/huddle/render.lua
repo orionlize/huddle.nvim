@@ -610,7 +610,7 @@ local function channel_card(session)
     "after:name wait for it · /help all commands · /tasks · /search · /channel · /handoff · no mention: a note",
     "On a title: " .. keys({
       { km.send, "log" },
-      { km.mention_topic, "reply" },
+      { km.reply_answer, "reply" },
       { km.refer_answer, "refer" },
       { km.edit_message, "edit" },
       { km.send_now, "send now" },
@@ -872,9 +872,9 @@ function M.build_transcript(session, opts)
         dropped = " (mid-turn, not applied)",
       })[blk.steer]
       title_row = hdr_row
-      lines[#lines + 1] = "## You" .. (steer_label or "") .. (blk.recalled and " (recalled)" or blk.edited and " (edited)" or "")
+      lines[#lines + 1] = "## You" .. (steer_label or "") .. (blk.recalled and " (recalled)" or blk.edited and " (edited)" or blk.is_reply and " (reply)" or "")
       local used = title_hl(hdr_row, lines[hdr_row + 1], blk.recalled and "HuddleRecalled" or "HuddleUser")
-      local mark = blk.recalled and " · recalled" or blk.edited and " · edited"
+      local mark = blk.recalled and " · recalled" or blk.edited and " · edited" or blk.is_reply and " · reply"
       if mark then
         local to = #lines[hdr_row + 1]
         replace_text(hdr_row, to - #mark + 1, to, { { mark, "HuddleMeta" } })
@@ -1288,7 +1288,7 @@ function M.build_transcript(session, opts)
       lines[#lines + 1] = arrow .. " " .. blk.text
       hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #lines[start_row + 1], hl_group = "HuddleTitle" }
       if km.toggle_block then
-        local hint = M.key_label(km.toggle_block) .. (blk.expanded and " fold" or " show all messages")
+        local hint = M.key_label(km.toggle_block) .. (blk.expanded and " fold" or blk.is_message and " show all answers" or " show all messages")
         titles[#titles + 1] = { row = start_row, last_row = start_row, block_id = blk.id, meta = { { hint .. " ", "HuddleMeta" } }, room = width - vim.fn.strdisplaywidth(lines[start_row + 1]) - 3 }
       end
     elseif blk.kind == "step" then

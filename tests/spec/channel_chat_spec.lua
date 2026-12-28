@@ -11,6 +11,7 @@ local with_group = t.with_group
 
 run_test("channel: notes, mentions, shared history, queueing, restore, and clear", function()
   with_group(function(h)
+    h.show_answers()
     local group, g = h.group, h.g
     local mentions = group.parse_mentions("请@mock_claude看看, me@mock_agy @mock_agy/x.lua @mock_codex2 (@mock_codex). @mock_claude\n> @mock_agy")
     assert_true(vim.deep_equal(mentions, { "mock_claude", "mock_codex" }), vim.inspect(mentions))
@@ -25,8 +26,8 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     h.has("## You\n/add mock_claude pick a name\n\n## mock_claude#01 · [log](huddle://mock_claude-01/")
     h.has(")\nThinking...\n")
 
-    -- A second provider works at the same time; more work for a busy one is a separate task.
-    h.say("/add mock_codex and @mock_claude#01 more")
+    -- A second provider works at the same time; a reply waits until the session is free.
+    assert_true(g:send_prompt("/add mock_codex and @mock_claude#01 more", "mock_claude#01"))
     p = h.wait_prompt("mock_codex#01", 1)
     assert_true(p:find("- mock_claude#01 (in progress): /add mock_claude pick a name", 1, true) ~= nil, p)
     h.has("## mock_claude#01\nQueued")
@@ -39,7 +40,7 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     h.lacks("Queued")
 
     -- Cancelling ends the turn and drops queued work.
-    h.say("@mock_claude#01 later")
+    h.go_on("@mock_claude#01 later")
     g.members["mock_claude#01"].driver.cancel = function() h.finish["mock_claude#01"](nil, { stop_reason = "cancelled" }) end
     g:cancel()
     wait_for(function() return not g:is_busy() end, 5000, "cancelled")
@@ -50,7 +51,7 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     -- After a stop, the next mention starts a session that gets the whole chat.
     local claude = g.members["mock_claude#01"]
     g:stop()
-    h.say("@mock_claude#01 again")
+    h.go_on("@mock_claude#01 again")
     p = h.wait_prompt("mock_claude#01", 3)
     assert_true(g.members["mock_claude#01"] ~= claude and p:find("use tabs", 1, true) and p:find("call it Foo", 1, true), p)
     group.MAX_UNREAD_BYTES = 10
@@ -178,7 +179,7 @@ run_test("channel: logs of finished tasks open after a restart", function()
     h.wait_prompt("mock_claude#01", 1)
     h.g.members["mock_claude#01"]:_on_event({ type = "session", session_id = "saved-1" })
     h.done("mock_claude#01", "First answer.")
-    h.say("@mock_claude#01 two")
+    h.go_on("@mock_claude#01 two")
     h.wait_prompt("mock_claude#01", 2)
     h.done("mock_claude#01", "Second answer.")
     vim.api.nvim_buf_delete(h.v.buf, { force = true })
@@ -331,8 +332,9 @@ run_test("channel: # on a title refers to the answer", function()
   end)
 end)
 
-run_test("channel: @ on a title replies in a small window", function()
+run_test("channel: <localleader>a on a title replies in a small window, and @ is not mapped", function()
   with_group(function(h)
+    local config = require("huddle.config")
     local win = vim.api.nvim_get_current_win()
     vim.api.nvim_set_current_buf(h.v.buf)
     local function press(keys)
@@ -346,40 +348,92 @@ run_test("channel: @ on a title replies in a small window", function()
     local function is_open()
       return vim.api.nvim_win_get_config(0).relative ~= ""
     end
+    assert_true(config.options.keymaps.mention_topic == nil, "mention_topic keymap should be removed")
+    assert_true(next(vim.fn.maparg("@", "n", false, true)) == nil, "@ should not be mapped in channel")
+
     h.say("/add mock_claude pick a name")
     h.wait_prompt("mock_claude#01", 1)
+    on_title()
+    h.notes = {}
+    press("<localleader>a")
+    assert_true(not is_open(), "no reply popup before an answer")
+    h.noted("no answer to reply to yet")
+
     h.done("mock_claude#01", "call it Foo")
     h.v:_set_prompt("my draft")
 
+    -- @ on a task title keeps its normal Vim macro behavior and does not open a reply popup.
     on_title()
-    press("@why?<C-j>be brief<CR>")
+    local title_row = vim.api.nvim_win_get_cursor(0)[1]
+    vim.fn.setreg("q", "j")
+    press("@q")
+    assert_true(not is_open(), "@ must not open a reply popup on a title")
+    assert_true(vim.api.nvim_win_get_cursor(0)[1] == title_row + 1, "expected @q to run macro on title")
+
+    on_title()
+    press("<localleader>awhy?<C-j>be brief<CR>")
     assert_true(not is_open() and vim.api.nvim_get_current_win() == win, "should close")
     assert_true(vim.api.nvim_get_mode().mode == "n", vim.api.nvim_get_mode().mode)
     assert_true(vim.api.nvim_get_current_line():find("^## mock_claude#01") ~= nil, "should be back on the title")
     local p = h.wait_prompt("mock_claude#01", 2)
-    assert_true(p:find("@mock_claude#01 why?\nbe brief", 1, true) ~= nil, p)
+    assert_true(p:find("@mock_claude#01 #r1 why?\nbe brief", 1, true) ~= nil, p)
+    assert_true(#h.prompts_by_key["mock_claude#01"] == 2, "continues the answer session")
     assert_true(h.v:get_prompt_text() == "my draft", "the prompt is not touched")
 
     -- An empty reply is not sent. Unsent text comes back, also after leaving the window.
     on_title()
-    press("@<CR><Esc>")
+    press("<localleader>a<CR><Esc>")
     assert_true(is_open(), "should stay open")
     press("iand<Esc>")
     vim.api.nvim_set_current_win(win)
     wait_for(function() return #vim.api.nvim_list_wins() == 1 end, 1000, "closed when left")
     on_title()
-    press("@ then<Esc><Esc>")
+    press("<localleader>a then<Esc><Esc>")
     assert_true(not is_open(), "Esc should close")
     on_title()
-    -- It is queued, since the topic is busy.
-    press("@?<CR>")
-    h.has("@mock_claude#01 and then?")
+    -- It is queued, since the session is busy.
+    press("<localleader>a?<CR>")
+    h.has("@mock_claude#01 #r1 and then?")
     h.has("Queued")
-    on_title()
-    press("@<Esc>")
-    assert_true(is_open() and vim.api.nvim_get_current_line() == "", "a sent text is gone")
 
-    -- After /clear there is no such topic.
+    -- Recalling an answer prevents opening the reply popup on it, also after reopening the channel.
+    h.done("mock_claude#01", "BECAUSE")
+    h.wait_prompt("mock_claude#01", 3)
+    h.done("mock_claude#01", "THEN")
+    h.say("/recall #r3")
+    local function check_recalled(expect_time)
+      h.v:render_now()
+      vim.fn.cursor(1, 1)
+      assert_true(vim.fn.search("^## mock_claude#01 · #r3", "cW") > 0, h.text())
+      local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+      local range = h.v:_task_range_at(row0)
+      local task = h.g.turn_of[range.block_id]
+      if expect_time then
+        assert_true(task.detail ~= "Recalled" and vim.startswith(task.detail or "", "Recalled"), tostring(task.detail))
+      end
+      local hints = table.concat(h.v:_action_hints({ block_id = range.block_id }), " ")
+      assert_true(not hints:find("ref", 1, true) and not hints:find("reply", 1, true), "recalled hints: " .. hints)
+      h.notes = {}
+      press("<localleader>a")
+      assert_true(not is_open(), "no reply popup on recalled answer")
+      h.noted("was recalled")
+    end
+    check_recalled(false)
+
+    on_title()
+    press("<localleader>a<Esc>")
+    assert_true(is_open() and vim.api.nvim_get_current_line() == "", "a sent text is gone")
+    press("q")
+
+    vim.api.nvim_buf_delete(h.v.buf, { force = true })
+    vim.wait(30)
+    h.open()
+    vim.api.nvim_set_current_buf(h.v.buf)
+    check_recalled(true)
+
+    -- After /clear there is no such answer.
+    on_title()
+    press("<localleader>a<Esc>")
     press("ilate<Esc>")
     h.v:clear()
     press("<CR>")
@@ -519,11 +573,13 @@ end)
 
 run_test("channel: the cursor stays on an agent's title while its progress changes", function()
   with_group(function(h)
+    h.show_answers()
     local g = h.g
     h.say("/add mock_claude,mock_codex @mock_claude a @mock_codex b")
     h.wait_prompt("mock_claude#01", 1)
     h.wait_prompt("mock_codex#01", 1)
     vim.api.nvim_set_current_buf(h.v.buf)
+    h.text()
     local function tool(name, id)
       g.members[name]:_on_event({ type = "tool_call", id = id, title = "Step " .. id, status = "in_progress" })
       h.v:render_now()
@@ -588,7 +644,7 @@ run_test("channel: progress before the last tool call is not the output", functi
     -- The same after a permission request, and when the turn is cancelled or fails.
     for i, how in ipairs({ "permission", "cancelled", "failed" }) do
       local count = #g.messages
-      h.say("@mock_claude#01 " .. how)
+      h.go_on("@mock_claude#01 " .. how)
       h.wait_prompt("mock_claude#01", i + 1)
       claude = g.members["mock_claude#01"]
       claude:_on_event({ type = "assistant_delta", text = "PROGRESS " .. how })
@@ -613,7 +669,7 @@ run_test("channel: progress before the last tool call is not the output", functi
     claude = g.members["mock_claude#01"]
 
     -- Thinking after the answer does not hide it.
-    h.say("@mock_claude#01 again")
+    h.go_on("@mock_claude#01 again")
     h.wait_prompt("mock_claude#01", 5)
     claude = g.members["mock_claude#01"]
     claude:_on_event({ type = "assistant_delta", text = "Answer." })
@@ -711,7 +767,7 @@ run_test("channel: hidden group notifications and Huddle next priority", functio
       assert_true(vim.api.nvim_get_current_buf() == h.v.buf and not h.v._unseen, "Huddle next should open group and clear unseen")
 
       -- Failed task and permission request while hidden.
-      h.say("@mock_claude#01 fail_task")
+      h.go_on("@mock_claude#01 fail_task")
       h.wait_prompt("mock_claude#01", 2)
       vim.api.nvim_set_current_buf(other)
       h.notes = {}
@@ -721,7 +777,7 @@ run_test("channel: hidden group notifications and Huddle next priority", functio
       vim.cmd("Huddle next")
       assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "Huddle next should jump on failure")
 
-      h.say("@mock_claude#01 ask_task")
+      h.go_on("@mock_claude#01 ask_task")
       h.wait_prompt("mock_claude#01", 3)
       vim.api.nvim_set_current_buf(other)
       h.notes = {}
@@ -898,7 +954,8 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
     local ok, err = pcall(function()
       vim.api.nvim_set_current_buf(h.v.buf)
       shows("╭─ #main ─[^\n]*╮ *\n│ /add %w+ add an agent")
-      shows("│ On a title: ↵ log[^\n]*│ *\n╰─[^\n]*╯")
+      shows("│ On a title: ↵ log · \\a reply · # refer[^\n]*│ *\n╰─[^\n]*╯")
+      assert_true(not screen():find("@ reply", 1, true), "channel card must not advertise @ reply")
 
       h.say("remember the tabs")
       h.say("/add mock_claude:dev fix it")
@@ -908,10 +965,12 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
       vim.fn.search("^Thinking", "w")
       h.v:_update_hint()
       shows("<C%-c> cancel[^\n]*live · log ↗")
+      assert_true(not screen():find("@ reply", 1, true), "running title must not advertise @ reply")
       h.done("dev", ("word "):rep(40) .. "\n\nend")
       -- The status line is gone, and the cursor is where it was.
       assert_true(vim.startswith(vim.api.nvim_get_current_line(), "## dev · #r1"), vim.api.nvim_get_current_line())
-      shows("▎ [^\n]*dev %(mock_claude%) +↵ log · @ reply · # ref · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
+      shows("▎ [^\n]*dev %(mock_claude%) +↵ log · # ref · \\a reply · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
+      assert_true(not screen():find("@ reply", 1, true), "answer title must not advertise @ reply")
       -- Also in the second screen line, and in empty ones.
       shows("\n▎ word word[^\n]*\n▎ word word[^\n]*\n▎ +\n▎ end *\n")
       shows("You  → dev +%d%d:%d%d")

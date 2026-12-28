@@ -165,10 +165,20 @@ local function is_sed_print(script)
     local after = script:match("^%d+,?%d*p()", at)
     if not after and script:match("^s/", at) then
       after = at + 2
-      for _ = 1, 2 do
+      for part = 1, 2 do
         -- An escaped slash does not end the part.
         while script:match("^[^/]", after) do
-          after = after + (script:sub(after, after) == "\\" and 2 or 1)
+          local char = script:sub(after, after)
+          if part == 1 and char == "[" then
+            -- A slash in a bracket expression is not a delimiter. Accept only simple classes.
+            after = script:match("^%[%^?()", after)
+            after = script:match("^[^%[%]/\\]+%]()", after)
+            if not after then
+              return false
+            end
+          else
+            after = after + (char == "\\" and 2 or 1)
+          end
         end
         after = after + 1
       end
@@ -223,6 +233,8 @@ local function rg_reads(args)
     local flags = arg:match("^%-([^-eg][^eg]*)") or ""
     return flags:match("L") ~= nil
       or flags:match(".f") ~= nil
+      or arg:match("^%-%-in0?$") ~= nil
+      or arg:match("^%-%-in0?=") ~= nil
       or arg:match("^%-%-follow") ~= nil
       or arg:match("^%-%-pre") ~= nil
       or arg:match("^%-%-hostname%-bin") ~= nil
@@ -274,6 +286,18 @@ local function jq_reads(args)
   end)
 end
 
+-- Not `--files0-from`, whose list can name files outside the project. GNU wc also takes the start of an option, so only
+-- whole names count.
+local WC_OPTIONS = set({ "--bytes", "--chars", "--lines", "--max-line-length", "--words" })
+
+---@param args string[]
+---@return boolean
+local function wc_reads(args)
+  return vim.iter(args):all(function(arg)
+    return not arg:match("^%-%-") or WC_OPTIONS[arg] == true
+  end)
+end
+
 local SHELLS = set({ "bash", "/bin/bash", "/usr/bin/bash", "sh", "/bin/sh", "/usr/bin/sh", "zsh", "/bin/zsh", "/usr/bin/zsh" })
 
 local function always()
@@ -295,7 +319,7 @@ local COMMANDS = {
   sed = sed_reads,
   tail = always,
   tr = always,
-  wc = always,
+  wc = wc_reads,
 }
 
 -- Their words are never files.

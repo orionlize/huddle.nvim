@@ -19,10 +19,12 @@ end
 
 ---Capture the prompts of a channel that the test did not open with h.open().
 local function capture(h, view)
-  local c = { v = view, g = view.session, prompts = {}, finish = {}, starts = {} }
+  local c = { v = view, g = view.session, prompts = {}, finish = {}, starts = {}, members = {} }
   table.insert(h.views, view)
-  c.g._new_member = function(self, name, provider)
-    local m, e = h.group._Group._new_member(self, name, provider)
+  c.g._new_member = function(self, key, provider)
+    local m, e = h.group._Group._new_member(self, key, provider)
+    local name = m.group_name
+    c.members[name] = m
     c.starts[#c.starts + 1] = { name = name, resume = m.resume_id, fork_at = m.fork_at }
     m.driver.send_prompt = function(_, p, cb)
       c.prompts[name] = c.prompts[name] or {}
@@ -33,14 +35,13 @@ local function capture(h, view)
   end
   function c.say(text, n)
     local name = text:match("@(%S+)")
-    view:clear_prompt()
-    view:append_prompt_text(text)
-    view:submit()
+    -- As a reply to the last answer of the agent.
+    assert_true(c.g:send_prompt(text, c.g:last_thread(name)))
     wait_for(function() return c.prompts[name] and #c.prompts[name] == n end, 5000, name .. " prompt " .. n)
     return c.prompts[name][n]
   end
   function c.done(name, text)
-    c.g.members[name]:_on_event({ type = "assistant_delta", text = text })
+    c.members[name]:_on_event({ type = "assistant_delta", text = text })
     c.finish[name](nil, { stop_reason = "end_turn" })
     vim.wait(30)
   end
@@ -79,7 +80,7 @@ run_test("fork: agents go on in copies of their sessions, and the channels are s
     h.done("ag", "AG ONE")
     h.done("cl", "CL ONE")
     local ids = { cx = h.g.members.cx.session_id, ag = h.g.members.ag.session_id }
-    h.say("@cx UNFINISHED")
+    h.go_on("@cx UNFINISHED")
     h.wait_prompt("cx", 2)
 
     refused(h, h.v, "/fork a b", "a channel name has only")
@@ -146,6 +147,26 @@ run_test("fork: of a fork, without a name, and of agents whose session must not 
     local third = fork(h, "/fork clean", "clean")
     has(third.say("@cx hi", 1), "ONE")
     assert_true(third.starts[1].resume == nil, "a session that has read a recalled message is not copied")
+  end)
+end)
+
+run_test("fork: each session of an agent is copied", function()
+  with_group(function(h)
+    h.say("/add mock_codex:cx ONE")
+    h.wait_prompt("cx", 1)
+    h.done("cx", "A")
+    h.say("@cx TWO")
+    h.wait_prompt("cx", 2)
+    h.done("cx", "B")
+    local ids = {}
+    for key, member in pairs(h.g.members) do
+      ids[key] = member.session_id
+    end
+    assert_true(vim.tbl_count(ids) == 2, vim.inspect(ids))
+    local c = fork(h, "/fork both", "both")
+    for key, id in pairs(ids) do
+      assert_true((c.g._forks[key] or {}).id == id, key .. ": " .. vim.inspect(c.g._forks))
+    end
   end)
 end)
 
@@ -234,7 +255,7 @@ run_test("log: it has the commands of its agent, not those of the channel", func
     -- The CLI gets the command alone, in the order of the messages; also one that has a name like that of the channel.
     assert_true(send("/compact keep the API", 2) == "/compact keep the API", h.prompts.a[2])
     send("later", 2)
-    h.say("@a more")
+    h.go_on("@a more")
     h.done("a", "COMPACTED")
     has(h.wait_prompt("a", 3), "a note")
     lacks(h.prompts.a[3], "/compact")
@@ -257,7 +278,7 @@ run_test("log: it has the commands of its agent, not those of the channel", func
     vim.wait(30)
     h.prompts, h.finish = {}, {}
     h.open()
-    h.say("@a go")
+    h.go_on("@a go")
     has(h.wait_prompt("a", 1), "another note")
     h.done("a", "W")
 

@@ -1296,6 +1296,7 @@ local ALL_SITES = {
   name = "Always allow in this project: WebFetch, every site",
   kind = "allow_always",
   _rule = "WebFetch",
+  _shared = true,
   _suggestions = { { type = "addRules", behavior = "allow", destination = "localSettings", rules = { { toolName = "WebFetch" } } } },
 }
 
@@ -1407,12 +1408,14 @@ function ClaudeDriver:_handle_control_request(msg)
     local options = { { optionId = "allow", name = "Allow", kind = "allow_once" } }
     if #suggestions > 0 then
       local rule = web_rule(tool_name, suggestions)
+      local dest = rule and suggestions[1].destination
       options[2] = {
         optionId = "allow_always",
         name = format_permission_suggestions_label(suggestions),
         kind = "allow_always",
         _suggestions = suggestions,
         _rule = rule,
+        _shared = dest == "localSettings" or dest == "projectSettings" or dest == "userSettings",
       }
       if tool_name == "WebFetch" and rule ~= "WebFetch" then
         options[3] = vim.deepcopy(ALL_SITES)
