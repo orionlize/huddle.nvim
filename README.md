@@ -37,6 +37,7 @@ The video is older than some changes: `/reply` no longer opens a thread, and `/r
 - **Find your way in long channels**: `/focus` shows one agent, `/reply #r12` replies to the author of an answer, `/search` finds messages in all channels and the archive, and a channel that worked in the background opens at the first new answer.
 - **See and reset context**: `/context` shows the next prompt of an agent, `/reset` gives it a new session, and a warning appears when two agents edit one file at the same time.
 - **Multiple project channels, forking & handoffs**: Separate work across channels (`main`, `review`, `release`) with `:Huddle`, `/channel <name>`, `/fork [name]` (copying a channel together with each agent's CLI session), and `/handoff <channel> <goal>`. Work keeps running in background channels with winbar status, notifications, and `:Huddle next`.
+- **Sidebar & threads side by side**: `:Huddle sidebar` keeps the channels with their new answers at the left, and `o` on a task title opens its session at the right of the channel.
 - **Persistent across restarts**: Channel history, topic numbers, answer ids, and CLI sessions survive Neovim restarts — including reopening logs of finished tasks.
 
 ### Single-Agent Chats (`:Huddle chat [provider]`)
@@ -325,6 +326,7 @@ Or enable automatic linking on startup with `opts = { skills = { auto_install = 
 | --- | --- |
 | `:Huddle` | Open the channel panel of the current directory: status, new answers, and last messages |
 | `:Huddle channel [name]` | Open a channel of the current directory; without a name, open the channel panel |
+| `:Huddle sidebar` | Open or close the [channel sidebar](#multiple-channels--channel-handoffs) at the left |
 | `:Huddle chat [provider]` | Open a new single-provider chat in the current window |
 | `:Huddle resume [provider] [session_id]` | Resume a saved session (interactive picker for `agy`, `claude`, and `codex`, or pass `session_id` directly) |
 | `:Huddle next` | Jump to another chat or channel that needs an answer, or finished while not visible; if there is none, open a closed channel of the directory that has new answers |
@@ -482,12 +484,16 @@ Put `after:` behind the agent that should wait. For example, with `reviewer`, `i
 - **Answer references**: Every answer has an id (`#r12`) in its title. Writing `@codex#01 check #r12` includes that answer in `codex#01`'s prompt. Type `#` to complete answers with previews, or press `gf` on any `#r12` (in messages, answers, prompts, or logs) to jump to it (`<C-o>` returns).
 - **Quick reply (`<localleader>a`)**: On the title of an answer, press `<localleader>a` to open a small reply popup for that answer (`<CR>` sends, `<C-j>` inserts a newline, `<Esc><Esc>` / `<C-c>` / leaving closes while keeping unsent text). Your main channel prompt is untouched.
 - **Quick reference (`#`)**: On the title or status line of a task, press `#` to append `#r12` to your prompt and continue typing there. Repeat `#` on several titles to collect multiple references (`<C-o>` in Normal mode jumps back). Anywhere else in the buffer, `#` keeps its normal Vim behavior.
-- **Action hints**: Placing the cursor on one of your messages or on a task title/status line displays the available keys right in the title.
+- **Keys on the title line**: On the line of a title itself, `o` opens the thread at the right, `r` replies like `<localleader>a`, and `c` edits a waiting message like `<localleader>e`. Everywhere else, and in the prompt, they are the usual Vim commands. Set `title_thread`, `title_reply` or `title_edit` to `false` to turn one off.
+- **Action hints**: Placing the cursor on one of your messages or on a task title/status line displays the keys that work on that line right in the title.
 
 ### Agent logs & persistence
 
 - **Live status + full log**: Each task displays one live status line (step, tool, or wait) beneath its title, plus any open permission requests or questions. When finished, the provider's final output (after its last tool call) replaces the status line, and the right side of the title shows the answer id, duration, tokens/cost, edited file count, and time. (Failed, cancelled, or empty tasks keep their status line.)
 - **Inspecting logs**: Press `<CR>` or `gf` on a task title (`## claude#01 · #r12 · [log](...)`, rendered as `claude#01 … #r12 · log ↗`) to open the agent's full session log buffer, and `<C-o>` to return. The `huddle://...` link is the buffer name, so `:edit` works too. A prompt sent from an active log posts to the channel for that topic (queued if busy), and `<C-c>` cancels only that session. Slash commands in a log belong to that agent (not the channel): CLI commands such as `/compact` or `/context` are sent verbatim to its CLI in queue order with the result shown in the channel, `/clear` resets only that agent's session, and `/handoff` / `<localleader>h` open a new single-agent chat; channel commands (`/add`, `/cancel`, `/tasks`, etc.) are refused and must be run in the channel. Options like model and mode can be changed in a log with `<localleader>c` (`<localleader>v` is not available in channels/logs).
+- **Threads beside the channel (`o`)**: `o` on a title opens the same log in a split at the right, and the next `o` uses that split again; `<C-o>` there goes back to the log before. What you send there goes to the session of that task and shows in the channel. If the channel has less than 100 columns, the log opens in its window instead. Two kinds of logs are no threads to reply in:
+  - The log of a workflow step can only be read.
+  - The log of a task from before a restart is a separate chat, and what you write there does not reach the channel. Use `r` on the title to go on with that task.
 - **Reopening after restart**: Channel history is saved under `stdpath("state")/huddle/groups/` and restored when reopened (older chats upgrade `claude` to `claude#01` with sequential answer ids). Topics keep their numbers and resume saved CLI sessions (falling back to replaying topic messages if the CLI no longer has the session). Logs of finished tasks can still be opened via `<CR>` or `gf` after restarting Neovim; they resume as separate chats whose prompts do not post back to the channel.
 
 ### Editing, cancelling, recalling, removing & clearing
@@ -507,6 +513,10 @@ Put `after:` behind the agent that should wait. For example, with `reviewer`, `i
 - **Switch or create channels**: `/channel review` opens or creates `review` in the current window. `/channel` alone or `:Huddle` opens the channel panel. `main` holds messages from earlier group chats.
 - **Channel panel**: Two lines for each channel: what goes on in it (open questions, running and waiting tasks, new answers), and what it is about with its last message. `main` comes first, then the channels that were used last. `▲` needs your answer, a colored `●` has new answers or is running, `○` is idle.
   - `<CR>` opens the channel, `n` creates one, `t` changes what it is about, `m` marks it as read, `A` lists the archived ones, `q` closes. `/` searches as in any buffer.
+- **Sidebar (`:Huddle sidebar`)**: The same channels in a split at the left that stays open, one line each with the number of new answers. The one in use is highlighted. `main` comes first and the others are sorted by name, so that new messages do not move them. It is updated every second, and `sidebar_width` (default `30`) sets its width.
+  - `<CR>` or a double click opens a channel in the window beside it. `n`, `t`, `m` and `A` work as in the panel, and `q` or `:Huddle sidebar` closes it. There is one sidebar, which moves to the tab page where you open it.
+  - In a channel, `<M-Down>` and `<M-Up>` go to the next and previous one in the same order, also without the sidebar.
+  - Commands such as `:Huddle channel` and `:Huddle chat` never open in the sidebar or in the split of a thread, but in the window beside them.
 - **Description (`/about rewrite the parser`)**: Says what the channel is about, in one line of up to 200 characters, below its title and in the panel. `/about` alone lets you change it, and an empty text removes it. It is only for you: agents do not get it (use `/pin` for that). It is kept by `/rename`, `/fork`, `/clear`, `/archive`, and `/restore`.
 - **Isolation**: Each channel has its own messages, notes, topics, and answer ids (`claude#01` in `review` is separate from `claude#01` in `main`). Channel commands and `<C-c>` act only within the current channel. All channels edit the same working directory, and starting agents are informed about active tasks in other open channels.
 - **Search (`/search parser from:dev since:3d`)**: Finds messages that have all the words, in all channels of the directory and in the archive, newest first (up to 200). `from:` takes an agent, a provider, or `me`; `in:` a channel; `since:` and `until:` a date (`2026-12-25`) or how long ago (`12h`, `3d`, `2w`). Choosing one goes to it; archived ones open read-only. Recalled messages are not found.
@@ -585,7 +595,7 @@ completion = {
 | --- | --- | --- | --- |
 | `i` | `<C-s>` | `send_insert` | Send prompt |
 | `n` | `<CR>` | `send` | Send prompt (in prompt area) / open agent log (channel task header) / toggle Thought or Tool block |
-| `n` | `i` | `focus_prompt` | Jump to prompt and enter Insert mode (when in transcript) |
+| `n` | `i` | `focus_prompt` | Jump to prompt and enter Insert mode (when in transcript; `<C-o>` in Normal mode returns) |
 | `n` | `za` | `toggle_block` | Toggle Thought/Tool block or card, or the answer of one of its lines, at cursor |
 | `n` | `<C-c>` | `cancel` | Cancel active turn (channel: task or workflow at cursor, or latest unfinished task or workflow) |
 | `n` | `<localleader>p` | `approve_select` | Pick permission response (direct bindings `allow_once`, `allow_always`, `reject`, `reject_reason` default to `false`) |
@@ -603,6 +613,10 @@ completion = {
 | `n` | `<localleader>t` | `tasks` | Channel: open the task panel |
 | `n` | `<localleader>a` | `reply_answer` | Channel: on a task title, add instructions or reply to its answer in a popup |
 | `n` | `<localleader>z` | `focus_topic` | Channel: show only the agent at cursor, or all again |
+| `n` | `o` | `title_thread` | Channel: on the line of a title, open its log in a split at the right |
+| `n` | `r` | `title_reply` | Channel: on the line of a title, same as `reply_answer` |
+| `n` | `c` | `title_edit` | Channel: on the line of a title, same as `edit_message` |
+| `n` | `<M-Down>` / `<M-Up>` | `next_channel` / `prev_channel` | Channel: open the next / previous channel, in the order of the sidebar |
 | `n` | `#` | `refer_answer` | Channel: on a task title or status line, append its `#r12` reference to the prompt |
 | `n` | `gf` | *(built-in)* | Channel & log: open task log on a title/status line, jump to `#r12`, or fall back to standard `gf` |
 | `n` | `]]` / `[[` | `next_prompt` / `prev_prompt` | Next / previous message of yours |
