@@ -2347,14 +2347,29 @@ function View:open_thread_at_cursor()
   end
 end
 
+---In a channel, edit the message of the title at the cursor, and not another one that is waiting, as `edit_message` can.
+function View:edit_title_at_cursor()
+  local title = self:_title_at_cursor()
+  local edit = title and vim.iter(self:_title_actions(title)):find(function(item)
+    return item.id == "edit"
+  end)
+  if edit then
+    edit.run()
+  else
+    util.notify("only a message of yours that is waiting can be edited", vim.log.levels.INFO)
+  end
+end
+
 ---Actions available for a message/answer/ack/workflow title, shared by inline hints and the action menu.
 ---@param title huddle.Title
 ---@param include_commands? boolean include answer-targeted Bot commands (for the menu)
 ---@return huddle.TitleAction[]
 function View:_title_actions(title, include_commands)
   local km, session = config.options.keymaps, self.session
+  local short = self:_on_title_line(title) and { reply = km.title_reply, edit = km.title_edit } or {}
   local out = {}
   local function add(id, key, label, run, detail)
+    key = short[id] or key
     out[#out + 1] = { id = id, key = key, label = label, run = run, detail = detail }
   end
   local task = session.turn_of[title.block_id]
@@ -3944,6 +3959,8 @@ function View:_setup_keymaps()
       return self:_on_title_line(self:_title_at_cursor())
     end
     map_title(km.title_thread, on_title_line, "open_thread_at_cursor()", "open the thread of the title at the right")
+    map_title(km.title_reply, on_title_line, "reply_or_explain()", "reply to the answer of the title")
+    map_title(km.title_edit, on_title_line, "edit_title_at_cursor()", "edit the message of the title")
   end
 
   map("i", km.send_insert, function()

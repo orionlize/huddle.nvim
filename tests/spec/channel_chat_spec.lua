@@ -960,7 +960,7 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
     local ok, err = pcall(function()
       vim.api.nvim_set_current_buf(h.v.buf)
       shows("╭─ #main ─[^\n]*╮ *\n│ /add %w+ add an agent")
-      shows("│ On a title: ↵ log · o thread · \\a reply · # refer[^\n]*│ *\n╰─[^\n]*╯")
+      shows("│ On a title: ↵ log · o thread · r reply · # refer[^\n]*│ *\n╰─[^\n]*╯")
       assert_true(not screen():find("@ reply", 1, true), "channel card must not advertise @ reply")
 
       h.say("remember the tabs")
@@ -971,12 +971,12 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
       assert_true(info.running == 1 and info.agents[1].status == "running", vim.inspect(info))
       vim.fn.search("^## dev · #a1", "w")
       h.v:_update_hint()
-      shows("\\m menu · ↵ log · o thread · \\a add instruction · <C%-c> cancel[^\n]*#a1 · %d%d:%d%d")
+      shows("\\m menu · ↵ log · o thread · r add instruction · <C%-c> cancel[^\n]*#a1 · %d%d:%d%d")
       assert_true(not screen():find("@ reply", 1, true), "running ack title must not advertise @ reply")
       h.done("dev", ("word "):rep(40) .. "\n\nend")
       vim.fn.search("^## dev · #r1", "w")
       h.v:_update_hint()
-      shows("▎ [^\n]*dev %(mock_claude%) +\\m menu · ↵ log · o thread · # ref · \\a reply · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
+      shows("▎ [^\n]*dev %(mock_claude%) +\\m menu · ↵ log · o thread · # ref · r reply · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
       assert_true(not screen():find("@ reply", 1, true), "answer title must not advertise @ reply")
       -- Also in the second screen line, and in empty ones.
       shows("\n▎ word word[^\n]*\n▎ word word[^\n]*\n▎ +\n▎ end *\n")
@@ -1103,5 +1103,85 @@ run_test("usage changes the winbar without drawing the transcript", function()
     vim.wait(50)
     assert_true(renders == 0, "usage should not draw the transcript")
     vim.api.nvim_win_set_buf(0, h.v.buf)
+  end)
+end)
+
+run_test("titles: r, c, and o work on the line of a title only, and the hints follow the line", function()
+  with_group(function(h)
+    vim.api.nvim_set_current_buf(h.v.buf)
+    local function press(keys)
+      vim.api.nvim_feedkeys(vim.keycode(keys), "xt", false)
+    end
+    local function on(pattern, offset)
+      h.v:render_now()
+      vim.fn.cursor(1, 1)
+      assert_true(vim.fn.search(pattern, "cW") > 0, "missing: " .. pattern .. "\nin:\n" .. h.text())
+      vim.fn.cursor(vim.fn.line(".") + (offset or 0), 1)
+      vim.api.nvim_exec_autocmds("CursorMoved", { buffer = h.v.buf })
+    end
+    local function hint()
+      local title = assert(h.v._hinted, "a title has the hints")
+      local mark = vim.api.nvim_buf_get_extmark_by_id(h.v.buf, vim.api.nvim_get_namespaces().huddle_highlights, h.v._title_marks[title], { details = true })
+      return mark[3].virt_text[1][1]
+    end
+    local columns = vim.o.columns
+    vim.o.columns = 160
+    local ok, err = pcall(function()
+      h.say("/add mock_claude:dev fix it\nplease")
+      h.wait_prompt("dev", 1)
+      h.say("/add mock_codex:late after:dev then this\nand that")
+      h.v:clear_prompt()
+
+      -- The message that waits: its own line, and those of its text.
+      on("^/add mock_codex:late", -1)
+      while h.v:_title_at_cursor() and not h.v:_on_title_line(h.v:_title_at_cursor()) do
+        vim.fn.cursor(vim.fn.line(".") - 1, 1)
+      end
+      h.v:_update_hint()
+      assert_true(hint():find("c edit", 1, true) ~= nil, hint())
+      on("^and that")
+      assert_true(hint():find("\\e edit", 1, true) and not hint():find("c edit", 1, true), hint())
+      press("r")
+      press("o")
+      press("<Esc>")
+      assert_true(vim.api.nvim_get_current_buf() == h.v.buf and not h.v._edit and vim.api.nvim_win_get_config(0).relative == "", "nothing on the text")
+      press("cc")
+      press("<Esc>")
+      assert_true(not h.v._edit and h.v:get_prompt_text() == "", "c is the usual command there")
+
+      on("^/add mock_codex:late", 0)
+      vim.api.nvim_win_set_cursor(0, { h.v:_title_at_cursor().row + 1, 0 })
+      press("c")
+      assert_true(h.v._edit ~= nil and h.v:get_prompt_text() == "/add mock_codex:late after:dev then this\nand that", h.v:get_prompt_text())
+      h.v:cancel_at_cursor()
+      assert_true(not h.v._edit, "the edit is left")
+
+      on("^## dev")
+      h.notes = {}
+      press("c")
+      h.noted("only a message of yours")
+      h.done("dev", "ANSWER")
+      on("^## dev · #r1")
+      assert_true(hint():find("o thread", 1, true) and hint():find("r reply", 1, true), hint())
+      press("r")
+      assert_true(vim.api.nvim_win_get_config(0).relative ~= "", "a window for the reply")
+      press("<Esc>q")
+
+      -- In the prompt they are the usual commands.
+      local function prompt(text, keys, want)
+        h.v:_set_prompt(text)
+        h.v:focus_prompt(false)
+        press("0" .. keys)
+        assert_true(h.v:get_prompt_text() == want, keys .. ": " .. h.v:get_prompt_text())
+      end
+      prompt("abcdef", "3rX", "XXXdef")
+      prompt("one two three", "2cwnew<Esc>", "new three")
+      prompt("one two", '"acwx<Esc>', "x two")
+      assert_true(vim.fn.getreg("a") == "one", "register")
+      prompt("one", "otwo<Esc>", "one\ntwo")
+      h.v:clear_prompt()
+    end)
+    vim.o.columns = columns
+    assert_true(ok, tostring(err))
   end)
 end)

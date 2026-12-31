@@ -149,7 +149,9 @@ end
 ---@field focus_topic string|false
 ---@field refer_answer string|false
 ---@field actions string|false
----@field title_thread string|false only on the line of a title
+---@field title_thread string|false only on the line of a title, as are title_reply and title_edit
+---@field title_reply string|false
+---@field title_edit string|false
 ---@field next_prompt string|false
 ---@field prev_prompt string|false
 ---@field older_input string|false
@@ -603,6 +605,8 @@ M.defaults = {
     refer_answer = "#",
     actions = "<localleader>m",
     title_thread = "o",
+    title_reply = "r",
+    title_edit = "c",
     next_prompt = "]]",
     prev_prompt = "[[",
     older_input = "<C-p>",
