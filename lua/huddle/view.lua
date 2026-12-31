@@ -2865,8 +2865,9 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
       local last_vis = vim.fn.line("w$", win) - 1
       local in_prompt = row0 > sep_row
       local at_bottom = last_vis >= math.max(0, sep_row - 2)
-      if self._group and row0 < sep_row - 1 then
-        -- Status lines change all the time; the cursor could never get to a title if it had to follow them.
+      if row0 < sep_row - 1 then
+        -- The user is reading there. Output comes all the time, and the cursor could never get anywhere if it had to
+        -- follow it.
         at_bottom = false
       end
       win_states[#win_states + 1] = {
@@ -3879,6 +3880,8 @@ function View:_setup_keymaps()
       self:_sync_modifiable()
       vim.cmd("startinsert")
     else
+      -- `<C-o>` goes back to where the user was reading.
+      vim.cmd("normal! m'")
       self:focus_prompt(true)
     end
   end, "focus prompt")

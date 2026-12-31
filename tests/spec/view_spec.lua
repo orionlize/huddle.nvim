@@ -10,6 +10,7 @@ local assert_true = t.assert_true
 local wait_for = t.wait_for
 local buf_text = t.buf_text
 local run_test = t.run_test
+local with_group = t.with_group
 
 run_test("render closes unclosed code fence during streaming", function()
   local fake_session = {
@@ -1101,4 +1102,52 @@ run_test("quotes collect in the prompt, and hidden chats announce the end of a t
   vim.api.nvim_buf_delete(v.buf, { force = true })
   if other then pcall(vim.api.nvim_buf_delete, other, { force = true }) end
   assert_true(ok, tostring(err))
+end)
+
+run_test("view: output is followed only from the end, and <C-o> goes back after i", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a one")
+    h.wait_prompt("a", 1)
+    local member = h.member("a")
+    member:_on_event({ type = "assistant_delta", text = ("line\n\n"):rep(30) })
+    h.v:open_log(h.running("a"))
+    local log = require("huddle.view").get(vim.api.nvim_get_current_buf())
+
+    local chat = bc.open({ provider = "mock_codex", cwd = root })
+    wait_for(function() return chat.session.state == "idle" end, 5000, "codex session ready")
+    chat.session:_on_event({ type = "assistant_delta", text = ("line\n\n"):rep(30) })
+
+    for name, view in pairs({ log = log, chat = chat }) do
+      vim.api.nvim_set_current_buf(view.buf)
+      view:render_now()
+      local win = vim.api.nvim_get_current_win()
+      local function row() return vim.api.nvim_win_get_cursor(win)[1] end
+      local function write(text)
+        view.session:_on_event({ type = "assistant_delta", text = text })
+        view:render_now()
+      end
+      local sep = view:_get_sep_row()
+      -- The end of the text is in sight, but the cursor is not on it.
+      vim.api.nvim_win_set_cursor(win, { sep, 0 })
+      vim.cmd("normal! zb")
+      vim.api.nvim_win_set_cursor(win, { sep - 5, 0 })
+      write("more\n\nand more\n\n")
+      assert_true(view:_get_sep_row() > sep and row() == sep - 5, name .. ": stays while reading, at " .. row())
+
+      vim.api.nvim_win_set_cursor(win, { view:_get_sep_row(), 0 })
+      write("still\n\nmore\n\n")
+      assert_true(row() == view:_get_sep_row(), name .. ": follows from the last line")
+
+      view:focus_prompt(false)
+      write("the\n\nend\n\n")
+      assert_true(view:is_cursor_in_prompt(), name .. ": stays in the prompt")
+
+      vim.api.nvim_win_set_cursor(win, { 8, 0 })
+      vim.api.nvim_feedkeys(vim.keycode("i<Esc>"), "xt", false)
+      assert_true(view:is_cursor_in_prompt(), name .. ": i goes to the prompt")
+      vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "xt", false)
+      assert_true(row() == 8, name .. ": <C-o> goes back, to " .. row())
+    end
+    vim.api.nvim_buf_delete(chat.buf, { force = true })
+  end)
 end)
