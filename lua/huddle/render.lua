@@ -611,6 +611,7 @@ local function channel_card(session)
     "after:name wait for it · /help all commands · /tasks · /search · /channel · /handoff · no mention: a note",
     "On a title: " .. keys({
       { km.send, "log" },
+      { km.title_thread, "thread" },
       { km.reply_answer, "reply" },
       { km.refer_answer, "refer" },
       { km.edit_message, "edit" },

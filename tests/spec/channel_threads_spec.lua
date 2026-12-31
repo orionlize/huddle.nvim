@@ -852,3 +852,156 @@ run_test("threads: a running reply queues once on agy and continues the same ses
     h.done("dev", "DONE")
   end)
 end)
+
+---Run fn with a channel in a window that is wide enough for a thread at its side.
+local function with_wide_channel(fn)
+  with_group(function(h)
+    local columns = vim.o.columns
+    vim.cmd("silent! only")
+    vim.o.columns = 160
+    vim.api.nvim_set_current_buf(h.v.buf)
+    h.main = vim.api.nvim_get_current_win()
+    -- Press a key on the title that has a text in it.
+    function h.on_title(pattern, keys)
+      vim.api.nvim_set_current_win(h.main)
+      h.v:render_now()
+      vim.fn.cursor(1, 1)
+      assert_true(vim.fn.search(pattern, "cW") > 0, "missing: " .. pattern .. "\nin:\n" .. h.text())
+      vim.api.nvim_feedkeys(vim.keycode(keys or "o"), "xt", false)
+    end
+    function h.wins()
+      return #vim.api.nvim_tabpage_list_wins(0)
+    end
+    local ok, err = pcall(fn, h)
+    if vim.api.nvim_win_is_valid(h.main) then
+      vim.api.nvim_set_current_win(h.main)
+    end
+    vim.cmd("silent! only")
+    vim.o.columns = columns
+    assert_true(ok, tostring(err))
+  end)
+end
+
+run_test("threads: o opens logs in one split at the right, with jumps of its own", function()
+  with_wide_channel(function(h)
+    h.say("/add mock_claude:a ONE")
+    h.wait_prompt("a", 1)
+    h.say("/add mock_codex:b TWO")
+    h.wait_prompt("b", 1)
+    h.done("a", "FIRST")
+    local log_a, log_b = h.v._logs[h.member("a")], h.v._logs[h.member("b")]
+
+    h.on_title("^## a · #r1")
+    local win = vim.api.nvim_get_current_win()
+    assert_true(win ~= h.main and h.wins() == 2 and vim.api.nvim_get_current_buf() == log_a.buf, "a split with the log")
+    assert_true(vim.api.nvim_win_get_buf(h.main) == h.v.buf, "the channel stays")
+    assert_true(vim.api.nvim_win_get_width(win) == 72, "width: " .. vim.api.nvim_win_get_width(win))
+    vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "xt", false)
+    assert_true(vim.api.nvim_get_current_buf() == log_a.buf, "the channel is not in its jumps")
+
+    h.on_title("^## b")
+    assert_true(vim.api.nvim_get_current_win() == win and h.wins() == 2 and vim.api.nvim_get_current_buf() == log_b.buf, "the same split")
+    vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "xt", false)
+    assert_true(vim.api.nvim_get_current_buf() == log_a.buf, "back to the log before")
+
+    -- What is sent there is in the session of the task, and in the channel.
+    log_a:append_prompt_text("and now?")
+    log_a:submit()
+    h.wait_prompt("a", 2)
+    assert_true(#h.prompts_by_key.a == 2, "the same session")
+    h.done("a", "AGAIN")
+    h.has("and now?")
+    h.has("AGAIN")
+
+    -- The other keys still open it in place.
+    vim.api.nvim_win_close(win, true)
+    h.on_title("^## a · #r1", "<CR>")
+    assert_true(h.wins() == 1 and vim.api.nvim_get_current_buf() == log_a.buf, "<CR> opens it in place")
+    vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "xt", false)
+    assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "<C-o> returns")
+    h.done("b", "SECOND")
+
+    vim.o.columns = 99
+    h.on_title("^## a · #r1")
+    assert_true(h.wins() == 1 and vim.api.nvim_get_current_buf() == log_a.buf, "a narrow window is not split")
+  end)
+end)
+
+run_test("threads: o without a log, on a bot's ack, and after a restart", function()
+  with_wide_channel(function(h)
+    local function told(why)
+      h.noted(why)
+      assert_true(h.wins() == 1 and vim.api.nvim_get_current_win() == h.main, "no split")
+      h.notes = {}
+    end
+    h.say("just a note")
+    h.v:render_now()
+    vim.api.nvim_win_set_cursor(h.main, { h.v._titles[1].row + 1, 0 })
+    vim.api.nvim_feedkeys("o", "xt", false)
+    told("this message has no log")
+
+    h.say("/add mock_claude:a ONE")
+    h.wait_prompt("a", 1)
+    h.member("a"):_on_event({ type = "session", session_id = "saved-1" })
+    h.member("a"):_on_event({ type = "assistant_delta", text = "<ack>On it.</ack>" })
+    h.done("a", "FIRST")
+    h.on_title("^## a · #a1")
+    assert_true(h.wins() == 2 and vim.api.nvim_get_current_buf() == h.v._logs[h.member("a")].buf, "the log of a task that is over")
+    local title = vim.iter(h.v._titles):find(function(item) return item.block_id:find("ack", 1, true) or h.g:ack_of_block(item.block_id) end)
+    assert_true(vim.iter(h.v:_title_actions(title)):any(function(item) return item.id == "thread" end), "in the menu")
+
+    -- Deleting the buffer closes its window.
+    local function restart()
+      vim.api.nvim_set_current_win(h.main)
+      vim.cmd("silent! only")
+      vim.cmd("enew")
+      reopen(h)
+      h.main = vim.api.nvim_get_current_win()
+      vim.api.nvim_set_current_buf(h.v.buf)
+      assert_true(h.wins() == 1, "one window")
+    end
+    restart()
+    h.on_title("^## a · #r1")
+    local saved = require("huddle.view").get(vim.api.nvim_get_current_buf())
+    table.insert(h.views, saved)
+    assert_true(h.wins() == 2 and saved and not saved._log_of and saved ~= h.v, "a chat of its own in the split")
+    vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "xt", false)
+    assert_true(vim.api.nvim_get_current_buf() == saved.buf, "nothing to go back to")
+    vim.cmd("close")
+
+    -- If it cannot be opened, no empty split is left.
+    local config = require("huddle.config")
+    vim.fn.writefile({ vim.json.encode({ from = "z", provider = "gone", session_id = "s", id = 9, text = "Old." }) }, h.group.log_path(h.cwd), "a")
+    restart()
+    assert_true(not config.options.providers.gone, "not configured")
+    h.notes = {}
+    h.on_title("^## z")
+    told("unknown provider: gone")
+  end)
+end)
+
+run_test("threads: o on a workflow lets the user choose a step, whose log takes no messages", function()
+  with_wide_channel(function(h)
+    h.say("/feature add a flag")
+    wait_for(function() return next(h.finish) ~= nil end, 5000, "the first step")
+    local name = next(h.finish)
+    h.member(name):_on_event({ type = "assistant_delta", text = "<ack>On it.</ack>" })
+    h.done(name, "Result.\n\nVerdict: ready")
+    wait_for(function() return vim.tbl_count(h.finish) > 1 end, 5000, "the second step")
+    local ack = vim.iter(h.g.messages):find(function(msg) return msg.ack_of_run end)
+    assert_true(ack ~= nil, "an ack of the workflow")
+    local asked
+    t.with_stubs(vim.ui, { select = function(items, _, cb) asked = #items; cb(items[1]) end }, function()
+      h.on_title("#a" .. ack.ack_id)
+    end)
+    assert_true(asked and asked > 1, "asked for the step")
+    local log = require("huddle.view").get(vim.api.nvim_get_current_buf())
+    assert_true(h.wins() == 2 and log._log_of == h.v, "the log in the split")
+    h.notes = {}
+    local prompts = #h.prompts[name]
+    log:append_prompt_text("more")
+    log:submit()
+    h.noted("internal workflow agent")
+    assert_true(#h.prompts[name] == prompts, "nothing is sent")
+  end)
+end)

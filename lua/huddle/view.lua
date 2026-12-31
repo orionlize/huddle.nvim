@@ -69,6 +69,7 @@ local view_seq = 0
 ---@field private _read_seq integer channel: `seq` of the last task that the user has seen
 ---@field private _drawn_seq integer channel: `seq` of the last task that was over when the visible channel was drawn. Later than `_read_seq` if the focus hides answers
 ---@field private _unread? { id: string, count: integer } channel: where the unread answers start
+---@field private _hinted_line? boolean whether the keys in the hinted title are those for its own line
 ---@field private _unseen? boolean a turn ended while the chat was not visible
 local View = {}
 View.__index = View
@@ -999,22 +1000,23 @@ function View:cancel_at_cursor()
 end
 
 ---In a channel, open the log of the agent whose name or status line is at the cursor.
+---@param beside? boolean in the split of a thread, instead of this window
 ---@return boolean
-function View:open_log_at_cursor()
+function View:open_log_at_cursor(beside)
   local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
   local range = self:_task_range_at(row0)
   if range then
-    self:open_log(self.session.turn_of[range.block_id])
+    self:open_log(self.session.turn_of[range.block_id], beside)
     return true
   end
   local ack = self:_ack_at(row0)
   if ack and ack.ack_of_run then
-    self:open_run_log(ack.ack_of_run)
+    self:open_run_log(ack.ack_of_run, beside)
     return true
   elseif ack then
     local task = self.session:task_of_ack(ack.ack_id)
     if task then
-      self:open_log(task)
+      self:open_log(task, beside)
       return true
     end
   end
@@ -1033,12 +1035,13 @@ end
 
 ---Open the log of a step of a workflow run. The user selects the step if several have one.
 ---@param run_id string
-function View:open_run_log(run_id)
+---@param beside? boolean in the split of a thread
+function View:open_run_log(run_id, beside)
   local steps = self:_steps_with_log(run_id)
   if #steps == 0 then
     util.notify("no log: no step of this workflow has a session", vim.log.levels.INFO)
   elseif #steps == 1 then
-    self:open_log(steps[1].task)
+    self:open_log(steps[1].task, beside)
   else
     vim.ui.select(steps, {
       prompt = "Open log of",
@@ -1048,7 +1051,7 @@ function View:open_run_log(run_id)
       end,
     }, function(step)
       if step and not self._closed then
-        self:open_log(step.task)
+        self:open_log(step.task, beside)
       end
     end)
   end
@@ -1056,17 +1059,30 @@ end
 
 ---Open the log of the agent of a task, where it started to work on it.
 ---@param task huddle.GroupTask
-function View:open_log(task)
+---@param beside? boolean in the split of a thread, instead of this window
+function View:open_log(task, beside)
   -- The summary of a workflow has the log of the step that wrote it.
   task = task.source or task
   if not task.member then
     if task.log_url then
-      self:_open_saved_log(task)
+      if beside then
+        windows.in_thread(function()
+          self:_open_saved_log(task)
+        end)
+      else
+        self:_open_saved_log(task)
+      end
     elseif task.state == "over" and task.output then
       util.notify("no log: this answer was saved without its session", vim.log.levels.INFO)
     else
       util.notify("no log: this task has not started", vim.log.levels.INFO)
     end
+    return
+  end
+  if beside then
+    windows.in_thread(function()
+      self:open_log(task)
+    end)
     return
   end
   local log = self._logs[task.member]
@@ -1702,6 +1718,18 @@ function View:reply_at_cursor()
   vim.cmd("startinsert!")
 end
 
+---In a channel, reply to the title at the cursor, or tell that there is none.
+function View:reply_or_explain()
+  local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local ack = self:_ack_at(row0)
+  local has_ack_task = ack and not ack.ack_of_run and (self.session:task_of_ack(ack.ack_id) or self.session:answer_of_ack(ack.ack_id)) ~= nil
+  if not self:_task_range_at(row0) and not has_ack_task then
+    util.notify("move the cursor to a running task or answer title", vim.log.levels.INFO)
+    return
+  end
+  self:reply_at_cursor()
+end
+
 ---In a channel, add the answer (`#r12`) of the title at the cursor to the prompt, and go on typing there.
 ---`<C-o>` in Normal mode goes back to the title.
 function View:refer_at_cursor()
@@ -2305,6 +2333,20 @@ function View:_title_at_cursor()
   return found
 end
 
+---Whether the cursor is on the line of the title itself, where the keys without `<localleader>` work.
+---@param title? huddle.Title
+---@return boolean
+function View:_on_title_line(title)
+  return title ~= nil and vim.api.nvim_get_current_buf() == self.buf and vim.api.nvim_win_get_cursor(0)[1] - 1 == title.row
+end
+
+---In a channel, open the log of the title at the cursor in the split at the right, or tell that there is none.
+function View:open_thread_at_cursor()
+  if not self:open_log_at_cursor(true) then
+    util.notify("this message has no log", vim.log.levels.INFO)
+  end
+end
+
 ---Actions available for a message/answer/ack/workflow title, shared by inline hints and the action menu.
 ---@param title huddle.Title
 ---@param include_commands? boolean include answer-targeted Bot commands (for the menu)
@@ -2321,6 +2363,9 @@ function View:_title_actions(title, include_commands)
     if writer.member or writer.log_url then
       add("log", km.send, "log", function()
         self:open_log(task)
+      end)
+      add("thread", km.title_thread, "thread", function()
+        self:open_log(task, true)
       end)
     end
     if vim.startswith(title.block_id, "step_") and can_open(task) then
@@ -2382,6 +2427,9 @@ function View:_title_actions(title, include_commands)
         add("log", km.send, "log", function()
           self:open_run_log(run_id)
         end)
+        add("thread", km.title_thread, "thread", function()
+          self:open_run_log(run_id, true)
+        end)
       end
       local run_retryable = session:_retryable_of_run(run_id)
       if #run_retryable > 0 then
@@ -2401,12 +2449,16 @@ function View:_title_actions(title, include_commands)
       end
     else
       local ack_task = session:task_of_ack(ack.ack_id)
+      local writer = ack_task and (ack_task.source or ack_task)
+      if writer and (writer.member or writer.log_url) then
+        add("log", km.send, "log", function()
+          self:open_log(ack_task)
+        end)
+        add("thread", km.title_thread, "thread", function()
+          self:open_log(ack_task, true)
+        end)
+      end
       if ack_task and ack_task.state ~= "over" then
-        if ack_task.member or ack_task.log_url then
-          add("log", km.send, "log", function()
-            self:open_log(ack_task)
-          end)
-        end
         if ack_task.live_id then
           add("reply", km.reply_answer, "add instruction", function()
             self:goto_block(title.block_id)
@@ -2510,7 +2562,8 @@ function View:_action_hints(title)
     out[#out + 1] = render.key_label(km.actions) .. " menu"
   end
   for _, action in ipairs(actions) do
-    if action.key then
+    -- The thread has no other key, for the lines below the title.
+    if action.key and (action.id ~= "thread" or self:_on_title_line(title)) then
       out[#out + 1] = render.key_label(action.key) .. " " .. action.label
     end
   end
@@ -2606,7 +2659,9 @@ function View:_update_hint()
     return
   end
   local found = self:_title_at_cursor()
-  if found ~= self._hinted then
+  local on_line = self:_on_title_line(found)
+  if found ~= self._hinted or on_line ~= self._hinted_line then
+    self._hinted_line = on_line
     if self._hinted then
       self:_draw_title(self._hinted)
     end
@@ -3855,17 +3910,7 @@ function View:_setup_keymaps()
       require("huddle.tasks").open(self)
     end, "list the tasks of the channel")
     map("n", km.reply_answer, function()
-      local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
-      local has_ack_task = false
-      local ack = self:_ack_at(row0)
-      if ack and not ack.ack_of_run then
-        has_ack_task = (self.session:task_of_ack(ack.ack_id) or self.session:answer_of_ack(ack.ack_id)) ~= nil
-      end
-      if not self:_task_range_at(row0) and not has_ack_task then
-        util.notify("move the cursor to a running task or answer title", vim.log.levels.INFO)
-        return
-      end
-      self:reply_at_cursor()
+      self:reply_or_explain()
     end, "add instructions or reply to the answer at the cursor")
     map("n", km.focus_topic, function()
       self:toggle_focus_at_cursor()
@@ -3873,15 +3918,16 @@ function View:_setup_keymaps()
     map("n", km.actions, function()
       self:open_actions()
     end, "open actions menu for the message at the cursor")
-    -- Off the titles, `#` keeps its meaning, with the count (`2#`).
-    local function map_title(lhs, method, desc)
+    -- Off the titles, these keys keep their meaning, with the count (`2#`) and the register.
+    ---@param is_title fun(): boolean
+    ---@param call string method of the view, with its arguments
+    local function map_title(lhs, is_title, call, desc)
       if lhs then
         vim.keymap.set("n", lhs, function()
-          local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
-          if not self:_task_range_at(row0) and not self:_ack_at(row0) then
+          if not is_title() then
             return lhs:lower():find("leader>", 1, true) and "" or lhs
           end
-          return string.format("<Cmd>lua require('huddle.view').get(%d):%s()<CR>", buf, method)
+          return string.format("<Cmd>lua require('huddle.view').get(%d):%s<CR>", buf, call)
         end, { buffer = buf, silent = true, expr = true, desc = "huddle: " .. desc })
       end
     end
@@ -3890,7 +3936,14 @@ function View:_setup_keymaps()
         require("huddle.channel_sidebar").step(self._cwd, self._channel, dir)
       end, (dir > 0 and "next" or "previous") .. " channel")
     end
-    map_title(km.refer_answer, "refer_at_cursor", "refer to the answer of the title")
+    map_title(km.refer_answer, function()
+      local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+      return (self:_task_range_at(row0) or self:_ack_at(row0)) ~= nil
+    end, "refer_at_cursor()", "refer to the answer of the title")
+    local function on_title_line()
+      return self:_on_title_line(self:_title_at_cursor())
+    end
+    map_title(km.title_thread, on_title_line, "open_thread_at_cursor()", "open the thread of the title at the right")
   end
 
   map("i", km.send_insert, function()

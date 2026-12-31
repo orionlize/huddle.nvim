@@ -960,7 +960,7 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
     local ok, err = pcall(function()
       vim.api.nvim_set_current_buf(h.v.buf)
       shows("╭─ #main ─[^\n]*╮ *\n│ /add %w+ add an agent")
-      shows("│ On a title: ↵ log · \\a reply · # refer[^\n]*│ *\n╰─[^\n]*╯")
+      shows("│ On a title: ↵ log · o thread · \\a reply · # refer[^\n]*│ *\n╰─[^\n]*╯")
       assert_true(not screen():find("@ reply", 1, true), "channel card must not advertise @ reply")
 
       h.say("remember the tabs")
@@ -971,12 +971,12 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
       assert_true(info.running == 1 and info.agents[1].status == "running", vim.inspect(info))
       vim.fn.search("^## dev · #a1", "w")
       h.v:_update_hint()
-      shows("\\m menu · ↵ log · \\a add instruction · <C%-c> cancel[^\n]*#a1 · %d%d:%d%d")
+      shows("\\m menu · ↵ log · o thread · \\a add instruction · <C%-c> cancel[^\n]*#a1 · %d%d:%d%d")
       assert_true(not screen():find("@ reply", 1, true), "running ack title must not advertise @ reply")
       h.done("dev", ("word "):rep(40) .. "\n\nend")
       vim.fn.search("^## dev · #r1", "w")
       h.v:_update_hint()
-      shows("▎ [^\n]*dev %(mock_claude%) +\\m menu · ↵ log · # ref · \\a reply · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
+      shows("▎ [^\n]*dev %(mock_claude%) +\\m menu · ↵ log · o thread · # ref · \\a reply · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
       assert_true(not screen():find("@ reply", 1, true), "answer title must not advertise @ reply")
       -- Also in the second screen line, and in empty ones.
       shows("\n▎ word word[^\n]*\n▎ word word[^\n]*\n▎ +\n▎ end *\n")

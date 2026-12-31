@@ -4,6 +4,10 @@ local M = {}
 
 ---@alias huddle.Pane "sidebar"|"thread"
 
+---Columns that a window needs to have a thread at its side, and the part of them that the thread gets.
+local MIN_SPLIT_WIDTH = 100
+local THREAD_SHARE = 0.45
+
 ---Options that a pane has of its own. A split copies them, so a window that is made from a pane sets them back.
 local PANE_OPTIONS = {
   "number", "relativenumber", "signcolumn", "foldcolumn", "statuscolumn", "wrap", "cursorline", "cursorcolumn",
@@ -88,6 +92,45 @@ function M.main_win()
     vim.api.nvim_win_set_width(sidebar, math.min(width, vim.w[sidebar].huddle_width or width))
   end
   return win
+end
+
+---Run a function that shows a chat in the current window, in the split of a thread. The tab page has one such split, at
+---the right of the current window. If that is too narrow to be split, the function runs in the window itself.
+---@param show fun()
+function M.in_thread(show)
+  local thread = M.find("thread")
+  if thread then
+    vim.api.nvim_set_current_win(thread)
+    show()
+    return
+  end
+  local origin = vim.api.nvim_get_current_win()
+  local width = vim.api.nvim_win_get_width(origin)
+  if width < MIN_SPLIT_WIDTH or is_float(origin) or M.pane(origin) then
+    show()
+    return
+  end
+  local placeholder = vim.api.nvim_create_buf(false, true)
+  vim.bo[placeholder].bufhidden = "wipe"
+  local win = vim.api.nvim_open_win(placeholder, true, { split = "right", win = origin })
+  M.mark(win, "thread")
+  -- 'equalalways' can have changed it.
+  vim.api.nvim_win_set_width(win, math.floor(width * THREAD_SHARE))
+  local ok, err = pcall(show)
+  if vim.api.nvim_win_is_valid(win) then
+    if vim.api.nvim_win_get_buf(win) == placeholder then
+      vim.api.nvim_win_close(win, true)
+      vim.api.nvim_set_current_win(origin)
+    else
+      -- It has the jumps of the channel, and `<C-o>` would show that here.
+      vim.api.nvim_win_call(win, function()
+        vim.cmd("clearjumps")
+      end)
+    end
+  end
+  if not ok then
+    error(err, 0)
+  end
 end
 
 ---Leave a pane, or a floating window, before something is opened.
