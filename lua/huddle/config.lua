@@ -157,6 +157,8 @@ end
 ---@field prev_change string|false
 ---@field next_error string|false
 ---@field prev_error string|false
+---@field next_channel string|false
+---@field prev_channel string|false
 
 ---@class huddle.CompletionConfig
 ---@field enabled boolean
@@ -188,6 +190,7 @@ end
 ---@field notify_turn_end boolean notify when a turn ends in a chat that is not visible
 ---@field silence_notice_ms integer tell when the CLI of a working channel agent sends nothing for so long; 0 for never
 ---@field winbar boolean
+---@field sidebar_width integer columns of `:Huddle sidebar`
 ---@field avatars table<string, string> icon in titles: `user`, a provider or adapter name, or `agent` for all others
 ---@field log_file? string
 ---@field completion huddle.CompletionConfig
@@ -551,6 +554,7 @@ M.defaults = {
   notify_turn_end = true,
   silence_notice_ms = 600000,
   winbar = true,
+  sidebar_width = 30,
   avatars = {
     user = "\u{f007}", -- Nerd Font
     agy = "✦",
@@ -605,6 +609,8 @@ M.defaults = {
     prev_change = "[c",
     next_error = "]e",
     prev_error = "[e",
+    next_channel = "<M-Down>",
+    prev_channel = "<M-Up>",
   },
 }
 

@@ -496,6 +496,11 @@ local SUBCOMMANDS = {
       return #args == 1 and complete_channels(lead) or {}
     end,
   },
+  sidebar = {
+    run = function()
+      require("huddle.channel_sidebar").toggle(chat_cwd())
+    end,
+  },
   chat = {
     run = function(args)
       view_mod.open({ provider = args[1] })
@@ -580,7 +585,7 @@ function M.register()
     nargs = "*",
     range = true,
     complete = complete,
-    desc = "Choose a channel (:Huddle), or run channel, chat, resume, next, ref, log, or skill",
+    desc = "Choose a channel (:Huddle), or run channel, sidebar, chat, resume, next, ref, log, or skill",
   })
 end
 

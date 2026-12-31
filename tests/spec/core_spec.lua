@@ -40,7 +40,7 @@ end)
 
 run_test(":Huddle runs subcommands and completes them", function()
   local function complete(line) return vim.fn.getcompletion(line, "cmdline") end
-  assert_true(vim.deep_equal(complete("Huddle "), { "channel", "chat", "log", "next", "ref", "resume", "skill" }), vim.inspect(complete("Huddle ")))
+  assert_true(vim.deep_equal(complete("Huddle "), { "channel", "chat", "log", "next", "ref", "resume", "sidebar", "skill" }), vim.inspect(complete("Huddle ")))
   assert_true(vim.deep_equal(complete("Huddle ch"), { "channel", "chat" }), vim.inspect(complete("Huddle ch")))
   assert_true(vim.deep_equal(complete("Huddle re"), { "ref", "resume" }), vim.inspect(complete("Huddle re")))
   assert_true(vim.deep_equal(complete("Huddle chat mock_c"), { "mock_claude", "mock_codex" }), "providers")

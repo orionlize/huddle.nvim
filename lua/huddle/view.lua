@@ -3885,6 +3885,11 @@ function View:_setup_keymaps()
         end, { buffer = buf, silent = true, expr = true, desc = "huddle: " .. desc })
       end
     end
+    for dir, lhs in pairs({ [1] = km.next_channel, [-1] = km.prev_channel }) do
+      map("n", lhs, function()
+        require("huddle.channel_sidebar").step(self._cwd, self._channel, dir)
+      end, (dir > 0 and "next" or "previous") .. " channel")
+    end
     map_title(km.refer_answer, "refer_at_cursor", "refer to the answer of the title")
   end
 

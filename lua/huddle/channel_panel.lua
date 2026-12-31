@@ -21,7 +21,7 @@ M.current = nil
 
 ---@param entry huddle.ChannelEntry
 ---@return string icon, string group
-local function icon_of(entry)
+function M.icon_of(entry)
   if entry.asks then
     return "▲ ", "HuddlePermission"
   elseif entry.unread > 0 then
@@ -41,7 +41,7 @@ function M.build(list)
     width = math.max(width, vim.fn.strdisplaywidth(entry.name))
   end
   for _, entry in ipairs(list) do
-    local icon, group = icon_of(entry)
+    local icon, group = M.icon_of(entry)
     local head = icon .. "#" .. entry.name
     marks[#marks + 1] = { row = #lines, from = 0, to = #icon, group = group }
     marks[#marks + 1] = { row = #lines, from = #icon, to = #head, group = "HuddleTitle" }
@@ -93,7 +93,7 @@ end
 
 ---@param cwd string
 ---@param entry huddle.ChannelEntry
-local function mark_read(cwd, entry)
+function M.mark_read(cwd, entry)
   local view = require("huddle.view").find_channel(cwd, entry.name)
   if view then
     view:mark_read()
@@ -268,7 +268,7 @@ function M.open(cwd, name)
   map("m", function()
     local entry = at_cursor()
     if entry then
-      mark_read(cwd, entry)
+      M.mark_read(cwd, entry)
       reload()
     end
   end)
