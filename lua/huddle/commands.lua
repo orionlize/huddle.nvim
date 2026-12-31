@@ -4,6 +4,7 @@ local providers = require("huddle.providers")
 local skills = require("huddle.skills")
 local util = require("huddle.util")
 local view_mod = require("huddle.view")
+local windows = require("huddle.windows")
 
 local M = {}
 
@@ -289,6 +290,9 @@ local function resume_session(provider_name, session_id)
   if cur_view and (cur_view.session.is_group or cur_view.session.group) then
     -- Never replace a channel, or the log of one of its agents, with a resumed session.
     cur_view, target_buf = nil, nil
+  elseif windows.pane() then
+    -- The log of an earlier run is a chat of its own, and stays in its split too.
+    cur_view, target_buf = nil, nil
   end
 
   if session_id and session_id ~= "" then
@@ -358,8 +362,11 @@ local function insert_ref(opts)
   util.notify("inserted reference " .. ref, vim.log.levels.INFO)
 end
 
----@return string? working directory of the current chat, if the cursor is in one
+---@return string? working directory of the current chat or the sidebar, if the cursor is in one
 local function chat_cwd()
+  if windows.pane() == "sidebar" then
+    return vim.w.huddle_cwd
+  end
   local view = view_mod.get(vim.api.nvim_get_current_buf())
   return view and view.session.cwd or nil
 end
@@ -522,6 +529,7 @@ local SUBCOMMANDS = {
         util.notify("debug logging is disabled (set config.log_file in setup())", vim.log.levels.INFO)
         return
       end
+      windows.enter_main()
       vim.cmd.edit(vim.fn.fnameescape(path))
     end,
   },

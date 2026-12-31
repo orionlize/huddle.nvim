@@ -10,6 +10,7 @@ local providers = require("huddle.providers")
 local render = require("huddle.render")
 local session_mod = require("huddle.session")
 local util = require("huddle.util")
+local windows = require("huddle.windows")
 
 local M = {}
 
@@ -123,8 +124,11 @@ function M.goto_waiting(cwd)
   local win = vim.fn.win_findbuf(target)[1]
   if win then
     vim.api.nvim_set_current_win(win)
-  elseif not pcall(vim.api.nvim_set_current_buf, target) then
-    vim.cmd("sbuffer " .. target)
+  else
+    windows.enter_main()
+    if not pcall(vim.api.nvim_set_current_buf, target) then
+      vim.cmd("sbuffer " .. target)
+    end
   end
   if views_by_buf[target]:unread_count() > 0 then
     -- It was visible already, but the focus hides them.
@@ -224,8 +228,12 @@ local function attach_view(buf, buf_name, fields, warm_client)
   return self
 end
 
+---Show a chat in the current window. The log of a thread can stay in its split, but nothing replaces the sidebar.
 ---@param buf integer
 local function show_buf(buf)
+  if windows.pane() == "sidebar" then
+    windows.enter_main()
+  end
   if views_by_buf[buf] then
     views_by_buf[buf]:_restore_buffer()
   end
@@ -273,7 +281,7 @@ local function create_view(buf, name, fields, opts)
   return self
 end
 
----@param opts? { provider?: string, cwd?: string, load_session_id?: string, buf?: integer, warm_client?: table, overrides?: table, initial_prompt?: string, buf_name?: string, goto_output?: string }
+---@param opts? { provider?: string, cwd?: string, load_session_id?: string, buf?: integer, warm_client?: table, overrides?: table, initial_prompt?: string, buf_name?: string, goto_output?: string, stay?: boolean } `stay`: also in the split of a thread
 ---@return huddle.View?
 function M.open(opts)
   opts = opts or {}
@@ -319,6 +327,9 @@ function M.open(opts)
     return nil
   end
 
+  if not opts.stay then
+    windows.enter_main()
+  end
   return create_view(buf, provider_name, {
     _provider_name = provider_name,
     _resolved = resolved,
@@ -346,10 +357,12 @@ function M.open_channel(opts)
     if win ~= -1 then
       vim.api.nvim_set_current_win(win)
     else
+      windows.enter_main()
       show_buf(view.buf)
     end
     return view
   end
+  windows.enter_main()
   return create_view(nil, "channel-" .. channel, { _group = true, _provider_name = "group", _cwd = cwd, _channel = channel }, {})
 end
 
@@ -707,9 +720,6 @@ function View:goto_answer_at_cursor()
     return false
   end
   if kind == "a" then
-    if home ~= self then
-      show_buf(home.buf)
-    end
     home:goto_ack(id)
     return true
   end
@@ -725,9 +735,7 @@ function View:goto_answer_at_cursor()
     local task = home.session.turn_of[r.block_id]
     if task and task.id == r.block_id and task.reply_id == id then
       vim.cmd("normal! m'")
-      if home ~= self then
-        show_buf(home.buf)
-      end
+      home:show()
       -- The title, where the keys for the answer work.
       vim.api.nvim_win_set_cursor(0, { (r.title_row or r.anchor_row) + 1, 0 })
       vim.cmd("normal! zt")
@@ -761,6 +769,7 @@ function View:_open_saved_log(task)
     load_session_id = task.session_id,
     buf_name = vim.fn.bufexists(saved.url) == 0 and saved.url or nil,
     goto_output = task.output,
+    stay = true,
   })
   saved.view, saved.session = view, view and view.session
 end
@@ -1082,9 +1091,17 @@ function View:open_log(task)
   end
 end
 
----Show the chat in the current window.
+---Go to the window in the tab page that shows the chat, or show it in this one, but not in a pane.
 function View:show()
-  if vim.api.nvim_get_current_buf() ~= self.buf then
+  if vim.api.nvim_get_current_buf() == self.buf then
+    return
+  end
+  local win = vim.fn.bufwinid(self.buf)
+  if win ~= -1 then
+    vim.api.nvim_set_current_win(win)
+    vim.cmd("normal! m'")
+  else
+    windows.enter_main()
     show_buf(self.buf)
   end
 end
@@ -3357,7 +3374,7 @@ end
 ---Mention an agent in the prompt of the channel.
 ---@param name string
 function View:mention(name)
-  show_buf(self.buf)
+  self:show()
   self:append_prompt_text("@" .. name .. " ")
   self:focus_prompt(false)
 end
