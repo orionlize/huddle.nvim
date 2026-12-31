@@ -198,7 +198,10 @@ run_test("channel: channels are separate chats of one directory", function()
     for _, channel in ipairs(list) do
       channel.used = nil
     end
-    assert_true(vim.deep_equal(list, { { name = "main", status = "new answers" }, { name = "需求", status = "1 running" } }), vim.inspect(list))
+    assert_true(vim.deep_equal(list, {
+      { name = "main", status = "1 new", unread = 1, running = 0, asks = false, open = true },
+      { name = "需求", status = "1 running", unread = 0, running = 1, asks = false, open = true },
+    }), vim.inspect(list))
     h.lacks("MAIN_DONE")
     h.done("mock_claude#01", "SPEC")
     h.has("## mock_claude#01 · #r1")
@@ -208,18 +211,15 @@ run_test("channel: channels are separate chats of one directory", function()
     assert_true(items and #items == 2 and items[1].label == "main" and items[2].labelDetails.description == "this channel", vim.inspect(items))
     assert_true(items[1].textEdit.range.start.character == 9, vim.inspect(items[1].textEdit))
 
-    -- The picker, also for a new channel.
-    local orig_select, orig_input = vim.ui.select, vim.ui.input
-    vim.ui.select = function(all, opts, cb)
-      assert_true(vim.startswith(opts.format_item(all[1]), "#main — new answers — "), opts.format_item(all[1]))
-      cb(all[#all])
-    end
-    vim.ui.input = function(_, cb) cb("Review") end
-    local ok, err = pcall(function()
-      table.insert(h.views, switch("/channel", "project #review"))
-    end)
-    vim.ui.select, vim.ui.input = orig_select, orig_input
-    assert_true(ok, tostring(err))
+    -- The panel, also for a new channel.
+    h.say("/channel")
+    wait_for(function() return require("huddle.channel_panel").current end, 1000, "panel")
+    assert_true(vim.api.nvim_get_current_line():match("^● #main  +1 new$") ~= nil, vim.api.nvim_get_current_line())
+    with_stubs(vim.ui, { input = function(_, cb) cb("Review") end }, function() t.in_panel("n") end)
+    local review = view_mod.get(vim.api.nvim_get_current_buf())
+    table.insert(h.views, review)
+    assert_true(review._channel == "review", "a new channel from the panel")
+    h.v = review
     assert_true(vim.deep_equal(names(), { "main", "review", "需求" }), vim.inspect(names()))
 
     assert_true(switch("/channel main", "project #main") == main and main:get_prompt_text() == "main draft", "the draft is kept")
@@ -232,7 +232,7 @@ run_test("channel: channels are separate chats of one directory", function()
     main:clear()
     v = bc.open_channel({ cwd = h.cwd, channel = "需求" })
     table.insert(h.views, v)
-    assert_true(#v.session.messages == 2 and not v.session.messages[1].kept, "only main is cleared")
+    assert_true(#h.non_acks(v.session.messages) == 2 and not v.session.messages[1].kept, "only main is cleared")
     v.session:remove_named("all")
     v:clear()
     assert_true(v.session.channel == "需求" and #v.session.messages == 0, "still the same channel")
@@ -276,7 +276,7 @@ run_test("channel: /handoff has an agent draft the first message of a new channe
     refused("/handoff main go on", "already")
     refused("/handoff review @mock_claude#07 go on", "no topic mock_claude#07")
     refused("/handoff review check #r9", "no answer #r9")
-    assert_true(#main.session.messages == 4, "refused commands are not posted")
+    assert_true(#h.non_acks(main.session.messages) == 4, "refused commands are not posted")
 
     -- The last agent writes it, and the draft is for the same provider.
     h.say("/handoff review check 100% of it")
@@ -418,7 +418,7 @@ run_test("channel: multiple directories are completely isolated", function()
 
       h.say("/clear")
       assert_true(#h.v.session.messages == 1 and #vim.fn.readfile(h.group.log_path(h.cwd)) == 1, "group A cleared")
-      assert_true(#g_b.messages == 2 and vim.fn.filereadable(h.group.log_path(cwd_b)) == 1, "group B must remain intact")
+      assert_true(#h.non_acks(g_b.messages) == 2 and vim.fn.filereadable(h.group.log_path(cwd_b)) == 1, "group B must remain intact")
     end)
     config.options.auto_prompt_permissions = orig_auto
     assert_true(ok, tostring(err))
@@ -562,9 +562,9 @@ run_test("channel: recall removes queued tasks, waiting tasks and pending refere
     h.say("/add mock_codex:dev busy")
     h.wait_prompt("dev", 1)
     h.say("@dev DROP_QUEUED")
-    local queued = h.g.messages[#h.g.messages]
+    local queued = h.last_user()
     h.say("/add mock_agy:reader after:dev DROP_WAITING")
-    local waiting = h.g.messages[#h.g.messages]
+    local waiting = h.last_user()
     h.say("@dev KEEP_NEXT #r1")
     assert_true(h.g:recall({ queued, waiting }), "recall unsent messages")
     h.say("/recall #r1")
@@ -601,19 +601,14 @@ run_test("commands: open, complete and select channels in the current directory"
       assert_true(vim.deep_equal(vim.fn.getcompletion("Huddle channel n", "cmdline"), { "next" }), vim.inspect(vim.fn.getcompletion("Huddle channel n", "cmdline")))
       assert_true(#vim.fn.getcompletion("Huddle channel review ", "cmdline") == 0, "no completion after channel name")
 
-      with_stubs(vim.ui, { select = function(items, _, cb)
-        assert_true(vim.api.nvim_get_current_buf() == next_ch.buf, "nothing opens before the choice")
-        assert_true(items[1].name == "main", vim.inspect(items))
-        cb(items[1])
-      end }, function() vim.cmd("Huddle") end)
+      vim.cmd("Huddle")
+      assert_true(vim.fn.bufwinid(next_ch.buf) ~= -1, "nothing opens before the choice")
+      t.in_panel("<CR>")
       assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "reuses main")
 
-      with_stubs(vim.ui, { select = function(items, _, cb)
-        local target = vim.iter(items):find(function(item) return item.name == "review" end)
-        assert_true(target ~= nil, vim.inspect(items))
-        cb(target)
-      end }, function() vim.cmd("Huddle channel") end)
-      assert_true(vim.api.nvim_get_current_buf() == review.buf, "picker reused the named channel")
+      vim.cmd("Huddle channel")
+      t.in_panel("<CR>", "review")
+      assert_true(vim.api.nvim_get_current_buf() == review.buf, "panel reused the named channel")
 
       h.notes = {}
       vim.cmd("Huddle channel foo bar")

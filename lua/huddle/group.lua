@@ -1,4 +1,5 @@
 local changes = require("huddle.changes")
+local channel_meta = require("huddle.channel_meta")
 local config = require("huddle.config")
 local drivers = require("huddle.drivers")
 local providers = require("huddle.providers")
@@ -23,6 +24,16 @@ M.MAX_HANDOFF_BYTES = 16000
 
 local JOIN_HINT = [[
 The user sent this while you are working. Take it into account in your current turn. It does not replace your task, unless it says so. The channel still gets only the text you write after your last tool call, so that has to cover your task and this message.]]
+
+-- The agent decides whether a task should run in the background (with an immediate `<ack>` reply) or directly in card mode.
+local ACK_HINT = [[
+First decide whether this task is simple or complex:
+- If it is simple (a quick question, short explanation, or brief task that can be answered directly right away): do not write <ack>. Just handle it and respond directly.
+- If it is complex (multi-step work, file edits, running commands/tests, deep investigation, or anything that takes noticeable time): before anything else, also before your first tool call, reply to the user in one short sentence between <ack> and </ack>: what you have understood and will do first, and that you will tell them when it is done. Write it in the language of the user's message, as plain text, without results or questions. That moves the task to the background and shows your reply at once, unlike your other text before the final output. Then go on with the task in the same turn, and do not repeat it.]]
+
+local RUN_ACK_HINT = 'You are the first agent of the workflow "%s", so make this decision and sentence for the whole workflow, not only for your step.'
+
+local MAX_ACK_CHARS = 300
 
 local PART_HINT = "The message has several tasks for you, each with a session of its own. Yours is this one; leave the others to them:\n\n"
 
@@ -85,7 +96,15 @@ You were given this task before, and that attempt ended early (%s). Check what i
 ---@class huddle.GroupMessage
 ---@field from string "user" or the name of a topic, such as "claude#01"
 ---@field text string
----@field id? integer number of an answer, which the user refers to as `#r<id>`; nil for a step of a workflow
+---@field kind? "ack"|"answer" "ack" for a Bot acknowledgement message, "answer" for a final Bot reply
+---@field id? integer number of an answer, which the user refers to as `#r<id>`; nil for a step of a workflow or an ack
+---@field ack_id? integer number of a Bot ack message (`#a<id>`)
+---@field request_uid? string `uid` of the user request that an ack message acknowledges
+---@field ack_of_run? string workflow run id that an ack message acknowledges
+---@field generated? boolean the agent has written the text of this ack
+---@field reply_to_ack? integer `ack_id` of the Bot ack message that this answer replies to
+---@field status_reply? boolean true when synthesized in background mode for a task without final LLM text (failed/cancelled/dropped/no-output)
+---@field command? string original Bot slash command entered by the user (e.g. `/fix #r2`)
 ---@field step_id? string instead of `id` for the answer of a workflow step: `<run>/<step>`, with `.2` for the second answer. It is internal: the channel gets only the summary of the run
 ---@field summary_of? string id of the workflow run that this answer is the result of. There is one for each run, and a retry changes it
 ---@field result_step? string `step_id` of the answer that a summary has
@@ -137,6 +156,11 @@ You were given this task before, and that attempt ended early (%s). Check what i
 ---@field log_url? string name of the buffer that session is opened in
 ---@field live_id? string channel-local #t number, kept when another message joins the turn
 ---@field reply_id? integer id of its answer; nil for a step of a workflow
+---@field ack_id? integer id of its Bot ack message (`#a<id>`) in background mode
+---@field can_ack? boolean the agent may still switch this task (or workflow run) to background mode with `<ack>...</ack>`
+---@field prev_acks? { from_id?: string, stop_id: string, request_uid: string, task: huddle.GroupTask }[] earlier joined tasks still waiting for an ack before their steer block
+---@field strip_ack? boolean its text can have an `<ack>` that is no part of the answer
+---@field no_agent? boolean finished without sending to an agent (workflow step answered by `input`)
 ---@field summary_of? string workflow run that it shows the result of; no agent has such a task
 ---@field source? huddle.GroupTask for a summary: the step that wrote it
 ---@field refs? huddle.GroupMessage[] answers the user refers to
@@ -196,6 +220,8 @@ You were given this task before, and that attempt ended early (%s). Check what i
 ---@field card_of table<string, huddle.RunCard> run of a workflow, or message to several agents, that a block belongs to
 ---@field cards table<string, huddle.RunCard> by id of the run, or `msg_<uid>`
 ---@field messages huddle.GroupMessage[]
+---@field about? string what the user says the channel is about
+---@field private _read_id integer id of the last answer that the user has seen
 local Group = {}
 Group.__index = Group
 M._Group = Group
@@ -253,6 +279,13 @@ function M.is_control(msg)
   return (msg.added or msg.removed or msg.reset or msg.fresh or msg.renamed or msg.forked or msg.session) ~= nil
 end
 
+---Whether a message is a Bot acknowledgement posted when a task is accepted in background mode.
+---@param msg huddle.GroupMessage
+---@return boolean
+function M.is_ack(msg)
+  return msg.kind == "ack"
+end
+
 ---What identifies a message in the log and in the saved tasks.
 ---@param msg huddle.GroupMessage
 ---@return integer|string?
@@ -263,7 +296,7 @@ end
 ---@param msg huddle.GroupMessage
 ---@return boolean whether an agent wrote it as the answer to a message, also as a step of a workflow
 local function is_answer(msg)
-  return msg.from ~= "user" and not msg.summary_of
+  return msg.from ~= "user" and not msg.summary_of and not M.is_ack(msg)
 end
 
 ---Whether a message is something that was said in the channel and is still there. Of a workflow run, these are only the
@@ -272,15 +305,27 @@ end
 ---@return boolean
 function M.is_public(msg)
   local is_internal = msg.step_id or (type(msg.workflow) == "table" and msg.workflow.step ~= 1)
-  return not is_internal and not msg.recalled and not M.is_control(msg)
+  return not is_internal and not msg.recalled and not M.is_control(msg) and not M.is_ack(msg)
+end
+
+---Whether a message is an answer that the user has not seen.
+---@param msg huddle.GroupMessage
+---@param read integer id of the last answer that was seen
+---@return boolean
+local function is_unread(msg, read)
+  return msg.from ~= "user" and not M.is_ack(msg) and (msg.id or 0) > read and M.is_public(msg) and msg.outcome ~= "cancelled" and msg.outcome ~= "skipped"
 end
 
 ---@param msg huddle.GroupMessage a public one
 ---@return string text what the user wrote, also for the request of a workflow
 function M.public_text(msg)
+  if type(msg.command) == "string" and msg.command ~= "" then
+    return msg.command
+  end
   local mark = type(msg.workflow) == "table" and msg.workflow or nil
-  return mark and type(mark.goal) == "string" and string.format("/workflow %s %s", mark.name, mark.goal) or msg.text
+  return mark and type(mark.goal) == "string" and string.format("/%s %s", mark.name, mark.goal) or msg.text
 end
+Group.public_text = M.public_text
 
 ---@param path string
 ---@return huddle.GroupMessage[], table<huddle.GroupMessage, string> lines
@@ -428,7 +473,7 @@ end
 ---@return huddle.GroupMessage[], table<huddle.GroupMessage, string> lines
 function M.load_messages(path)
   local messages, saved = load_log(path)
-  local last_id = 0
+  local last_id, last_ack_id = 0, 0
   for _, msg in ipairs(messages) do
     if msg.from == "user" then
       msg.to = type(msg.to) == "table" and msg.to or nil
@@ -451,28 +496,45 @@ function M.load_messages(path)
       msg.forked = type(msg.forked) == "table" and type(msg.forked.at) == "table" and msg.forked or nil
       msg.session = type(msg.session) == "table" and msg.session or nil
       msg.workflow = to_workflow_mark(msg.workflow)
+      msg.command = type(msg.command) == "string" and msg.command or nil
       for i, name in ipairs(msg.to or {}) do
         -- Without a number it is not known which session got it.
         msg.to[i] = tostring(name):find("#", 1, true) and saved_topic_name(name) or name
       end
     else
+      msg.kind = (msg.kind == "ack" or msg.kind == "answer") and msg.kind or nil
+      msg.request_uid = type(msg.request_uid) == "string" and msg.request_uid or nil
+      msg.ack_of_run = type(msg.ack_of_run) == "string" and msg.ack_of_run or nil
+      msg.generated = msg.generated == true or nil
+      msg.reply_to_ack = type(msg.reply_to_ack) == "number" and msg.reply_to_ack or nil
+      msg.status_reply = msg.status_reply == true or nil
       msg.step_id = type(msg.step_id) == "string" and msg.step_id or nil
       msg.summary_of = type(msg.summary_of) == "string" and msg.summary_of or nil
       msg.steps = type(msg.steps) == "table" and msg.steps or nil
-      if not msg.summary_of then
-        msg.from = saved_topic_name(msg.from, msg.provider)
-      end
-      msg.thread = type(msg.thread) == "string" and msg.thread or nil
-      if msg.step_id then
+      if M.is_ack(msg) then
+        if not msg.ack_of_run then
+          msg.from = saved_topic_name(msg.from, msg.provider)
+        end
+        msg.thread = type(msg.thread) == "string" and msg.thread or nil
         msg.id = nil
+        msg.ack_id = type(msg.ack_id) == "number" and msg.ack_id > last_ack_id and msg.ack_id or last_ack_id + 1
+        last_ack_id = msg.ack_id
       else
-        -- Older versions did not save ids. Answers are only ever added, so counting gives the same ones each time.
-        msg.id = type(msg.id) == "number" and msg.id > last_id and msg.id or last_id + 1
-        last_id = msg.id
+        if not msg.summary_of then
+          msg.from = saved_topic_name(msg.from, msg.provider)
+        end
+        msg.thread = type(msg.thread) == "string" and msg.thread or nil
+        if msg.step_id then
+          msg.id = nil
+        else
+          -- Older versions did not save ids. Answers are only ever added, so counting gives the same ones each time.
+          msg.id = type(msg.id) == "number" and msg.id > last_id and msg.id or last_id + 1
+          last_id = msg.id
+        end
+        msg.refs = type(msg.refs) == "table" and msg.refs or nil
+        msg.data = type(msg.data) == "table" and msg.data or nil
+        msg.read_msgs = type(msg.read_msgs) == "table" and msg.read_msgs or nil
       end
-      msg.refs = type(msg.refs) == "table" and msg.refs or nil
-      msg.data = type(msg.data) == "table" and msg.data or nil
-      msg.read_msgs = type(msg.read_msgs) == "table" and msg.read_msgs or nil
     end
   end
   return messages, saved
@@ -665,6 +727,12 @@ end
 ---@return string text what it is about, for lists
 local function task_text(task)
   return task.part or task.msg.text
+end
+
+---@param task huddle.GroupTask
+---@return string text shown to the user in task lists and pickers
+local function shown_text(task)
+  return (not task.bot and task.msg and type(task.msg.command) == "string" and task.msg.command ~= "" and task.msg.command) or task_text(task)
 end
 
 ---@param name string that the user chose for an agent
@@ -1051,8 +1119,15 @@ function M.parse_mentions(text, topics)
 end
 
 local COMMANDS = {}
-for _, name in ipairs({ "add", "archive", "cancel", "channel", "clear", "context", "focus", "fork", "handoff", "help", "pin", "recall", "remove", "rename", "reply", "reset", "restore", "retry", "search", "tasks", "unpin", "workflow" }) do
+for _, name in ipairs({ "about", "add", "archive", "cancel", "channel", "clear", "context", "focus", "fork", "handoff", "help", "pin", "recall", "remove", "rename", "reply", "reset", "restore", "retry", "search", "stats", "tasks", "unpin" }) do
   COMMANDS[name] = true
+end
+
+---@return string[]
+local function custom_command_names()
+  return vim.tbl_filter(function(name)
+    return name:match("^%l[%l%d_-]*$") ~= nil
+  end, config.command_names())
 end
 
 ---@class huddle.Token
@@ -1081,8 +1156,10 @@ local function find_tokens(lines, topics)
   end, known))
   for i, line in ipairs(masked) do
     local pos = 1
-    local start, word, stop = line:match("^%s*()/(%a+)()")
-    if start and COMMANDS[word:lower()] and (stop > #line or line:match("^%s", stop)) then
+    local start, word, stop = line:match("^%s*()/([%a][%w_%-]*)()")
+    local lower = word and word:lower()
+    local is_custom = lower and config.command_source(lower) ~= nil and lower:match("^%l[%l%d_-]*$") ~= nil
+    if start and (COMMANDS[lower] or is_custom) and (stop > #line or line:match("^%s", stop)) then
       add(i, start, stop, "command")
       pos = stop
       local list = added[i]
@@ -1119,7 +1196,7 @@ local function find_tokens(lines, topics)
           add(i, at, pos, "mention", name)
         end
       elseif char == "#" then
-        local to = line:match("^#r%d+()", at)
+        local to = line:match("^#[ra]%d+()", at)
         if to and not continues_word(line:sub(to)) then
           pos = to
           add(i, at, to, "ref")
@@ -1151,7 +1228,7 @@ local token_cache, token_cache_size = {}, 0
 ---@param topics string[]
 ---@return huddle.Token[]
 function M.tokens(lines, topics)
-  local key = table.concat(topics, " ") .. "\n" .. table.concat(config.provider_names(), " ") .. "\n" .. table.concat(lines, "\n")
+  local key = table.concat(topics, " ") .. "\n" .. table.concat(config.provider_names(), " ") .. "\n" .. table.concat(custom_command_names(), " ") .. "\n" .. table.concat(lines, "\n")
   if not token_cache[key] then
     -- The transcript is rendered again and again while an agent works.
     if token_cache_size >= 500 then
@@ -1221,6 +1298,9 @@ function M.new(opts)
     _workflow_bots = {}, -- by `<run_id>:<agent>`: internal bots of workflows, kept out of channel topics
     _workflow_uids = {}, -- by user message uid: workflow run id
     _last_id = 0,
+    _last_ack_id = 0,
+    _run_acks = {}, -- by workflow run id: ack_id of the run's single Bot ack message
+    _pending_turn_end = nil,
     _session_ids = {},
     _forks = {}, -- by session key: { id, at } of the session that its first one here is a copy of. It is in another channel, or that of the workflow agent `branch`
     _used = {},
@@ -1283,6 +1363,12 @@ function M.new(opts)
         -- That was spent in the other channel.
         self._spent, self._spent_total = {}, nil
       end
+    elseif M.is_ack(msg) then
+      self:_show_message(msg)
+      self._last_ack_id = math.max(self._last_ack_id, msg.ack_id or 0)
+      if msg.ack_of_run and msg.ack_id then
+        self._run_acks[msg.ack_of_run] = msg.ack_id
+      end
     elseif msg.summary_of then
       -- What it took is in the answers of the steps already.
       self:_show_message(msg)
@@ -1308,15 +1394,106 @@ function M.new(opts)
     end
   end
   self:_restore_tasks()
+  self:_restore_read()
   self:_rebuild()
   -- From now on they belong to this Neovim.
   self:_save_tasks()
+  self:_save_read()
   return self
 end
 
 ---@return string file the messages are saved in
 function Group:path()
   return M.log_path(self.cwd, self.channel)
+end
+
+---Take over what is saved about the channel. Answers that came after the last one that was seen count as new.
+function Group:_restore_read()
+  local path = channel_meta.path(self:path())
+  local meta = channel_meta.load(path)
+  self.about = meta.about
+  -- Without a saved id, the channel is of an earlier version, or was copied. Nothing in it is new then.
+  self._read_id = math.min(meta.read or self._last_id, self._last_id)
+  self._saved_read, self._saved_unread = self._read_id, meta.unread or 0
+  if (meta.read or 0) > self._last_id and not self._foreign_tasks then
+    -- Otherwise the next answers would count as seen.
+    channel_meta.update(path, function(saved)
+      saved.read = self._last_id
+    end)
+  end
+  for _, item in ipairs(self._items) do
+    local task = item.task
+    if task and task.state == "over" and task.result and is_unread(task.result, self._read_id) then
+      self._over_seq = self._over_seq + 1
+      task.seq = self._over_seq
+    end
+  end
+end
+
+---@return integer number of answers that are new after a restart
+function Group:_count_unread()
+  local count = 0
+  for i = #self.messages, 1, -1 do
+    local msg = self.messages[i]
+    if msg.id and msg.id <= self._read_id then
+      break
+    elseif is_unread(msg, self._read_id) then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+---Save how far the user has read, if that has changed.
+function Group:_save_read()
+  if self._closed or self._foreign_tasks or vim.v.exiting ~= vim.NIL then
+    return
+  end
+  local unread = self:_count_unread()
+  if self._read_id == self._saved_read and unread == self._saved_unread then
+    return
+  end
+  local ok = channel_meta.update(channel_meta.path(self:path()), function(meta)
+    if (meta.read or 0) > self._read_id then
+      -- It was read in another Neovim.
+      self._read_id = math.min(meta.read, self._last_id)
+      unread = self:_count_unread()
+    end
+    meta.read = math.max(meta.read or 0, self._read_id)
+    meta.unread = unread > 0 and unread or nil
+  end)
+  if ok then
+    self._saved_read, self._saved_unread = self._read_id, unread
+  end
+end
+
+---The user has seen all answers.
+function Group:mark_read()
+  if self._read_id ~= self._last_id then
+    self._read_id = self._last_id
+    self:_save_read()
+  end
+end
+
+---Say what the channel is about. This is for the user; agents do not get it.
+---@param text string "" for nothing
+---@return boolean, string? err
+function Group:set_about(text)
+  local about, err = channel_meta.clean_about(text)
+  if not about then
+    return false, err
+  end
+  about = about ~= "" and about or nil
+  local path = channel_meta.path(self:path())
+  local ok = channel_meta.update(path, function(meta)
+    meta.about = about
+  end)
+  if not ok then
+    return false, "could not write " .. path
+  end
+  self.about = about
+  self:_emit("state")
+  return true
 end
 
 ---@return integer running, integer waiting number of tasks
@@ -1593,7 +1770,7 @@ function Group:_restore_got(answer, index, key)
   for i = 1, index do
     local msg = self.messages[i]
     local own_answer = self:_is_answer_of(msg, key) and i > self:_context_start(key)
-    if msg.from ~= "user" and (ids[message_key(msg)] or msg.pinned ~= nil or own_answer) then
+    if msg.from ~= "user" and not M.is_ack(msg) and (ids[message_key(msg)] or msg.pinned ~= nil or own_answer) then
       got[msg] = true
     end
   end
@@ -1705,11 +1882,375 @@ end
 ---@return huddle.GroupMessage?
 function Group:_answer(id)
   for i = #self.messages, 1, -1 do
-    if self.messages[i].id == id then
+    if self.messages[i].id == id and not M.is_ack(self.messages[i]) then
       return self.messages[i]
     end
   end
   return nil
+end
+
+---@param uid? string
+---@return huddle.GroupMessage? msg message of the user
+function Group:message_by_uid(uid)
+  if not uid then
+    return nil
+  end
+  for i = #self.messages, 1, -1 do
+    if self.messages[i].uid == uid then
+      return self.messages[i]
+    end
+  end
+  return nil
+end
+
+---@param id integer
+---@return huddle.GroupMessage?
+function Group:ack_by_id(id)
+  for i = #self.messages, 1, -1 do
+    if M.is_ack(self.messages[i]) and self.messages[i].ack_id == id then
+      return self.messages[i]
+    end
+  end
+  return nil
+end
+
+---@param block_id string
+---@return huddle.GroupMessage?
+function Group:ack_of_block(block_id)
+  for _, item in ipairs(self._items) do
+    if item.ack and item.block and item.block.id == block_id then
+      return item.ack
+    end
+  end
+  return nil
+end
+
+---@param task huddle.GroupTask?
+---@return huddle.GroupTask?
+local function follow_resumed(task)
+  while task and task.resumed_by do
+    task = task.resumed_by
+  end
+  return task
+end
+
+---@param ack_id integer
+---@return huddle.GroupTask?
+function Group:task_of_ack(ack_id)
+  for _, task in ipairs(self._tasks) do
+    if task.ack_id == ack_id then
+      return follow_resumed(task)
+    end
+  end
+  for i = #self._items, 1, -1 do
+    local task = self._items[i].task
+    if task and task.ack_id == ack_id then
+      return follow_resumed(task)
+    end
+  end
+  return self:answer_of_ack(ack_id)
+end
+
+---@param ack_id integer
+---@return huddle.GroupTask?
+function Group:answer_of_ack(ack_id)
+  for i = #self._items, 1, -1 do
+    local task = self._items[i].task
+    if task and task.result and not task.result.recalled and task.result.reply_to_ack == ack_id then
+      return task
+    end
+  end
+  local ack = self:ack_by_id(ack_id)
+  if ack and not ack.recalled and not ack.ack_of_run and ack.request_uid then
+    for i = #self._items, 1, -1 do
+      local task = self._items[i].task
+      local res = task and task.result
+      if res and not res.recalled and not res.summary_of and res.from == ack.from and res.thread == ack.thread and vim.tbl_contains(res.also_reply_to or {}, ack.request_uid) then
+        return task
+      end
+    end
+  end
+  return nil
+end
+
+---@return boolean
+function Group:_is_background()
+  return config.options.background_bots ~= false
+end
+
+---@param run_id? string
+---@return boolean
+function Group:_is_run_background(run_id)
+  return run_id ~= nil and self._run_acks[run_id] ~= nil
+end
+
+---@param task? huddle.GroupTask
+---@return boolean
+function Group:_is_task_background(task)
+  if not task then
+    return false
+  end
+  if task.summary_of then
+    return self:_is_run_background(task.summary_of)
+  end
+  if task.bot then
+    local run_id = (task.msg and task.msg.workflow and task.msg.workflow.id)
+      or (self._workflow_bots[task.bot] and self._workflow_bots[task.bot].run_id)
+      or (task.result and self:_answer_run_id(task.result))
+    return self:_is_run_background(run_id)
+  end
+  return task.ack_id ~= nil or (task.result ~= nil and task.result.reply_to_ack ~= nil)
+end
+
+---@param opts { from: string, provider?: string, thread?: string, request_uid?: string, ack_of_run?: string, text: string, generated?: boolean }
+---@return huddle.GroupMessage
+function Group:_post_ack(opts)
+  self._last_ack_id = self._last_ack_id + 1
+  local msg = {
+    from = opts.from,
+    kind = "ack",
+    ack_id = self._last_ack_id,
+    provider = opts.provider,
+    thread = opts.thread,
+    request_uid = opts.request_uid,
+    ack_of_run = opts.ack_of_run,
+    generated = opts.generated,
+    text = opts.text,
+  }
+  self:_record(msg)
+  self:_show_message(msg)
+  return msg
+end
+
+---@param task huddle.GroupTask
+---@return boolean can_ack, string? workflow_name
+function Group:_can_ack(task)
+  if not self:_is_background() or not task.msg or M.raw_command(task.msg, task.name) then
+    return false
+  end
+  if task.bot then
+    local mark = task.msg.workflow
+    if not mark or self._run_acks[mark.id] then
+      return false
+    end
+    for _, item in ipairs(self._items) do
+      local other = item.task
+      local omark = other and other ~= task and other.msg and other.msg.workflow
+      if omark and omark.id == mark.id and omark.step < mark.step then
+        if other.state ~= "over" or other.sent or (other.result ~= nil and not other.no_agent) then
+          return false
+        end
+      end
+    end
+    return true, mark.name == "user" and "workflow" or mark.name
+  end
+  return task.ack_id == nil
+end
+
+---@param workflow_name? string
+---@return string
+local function ack_hint(workflow_name)
+  return ACK_HINT .. (workflow_name and " " .. RUN_ACK_HINT:format(workflow_name) or "")
+end
+
+---Allow the agent to switch this task (or workflow run) to background mode by writing `<ack>...</ack>` first.
+---@param task huddle.GroupTask
+function Group:_expect_ack(task)
+  task.can_ack = self:_can_ack(task) or nil
+  -- If this session was already backgrounded earlier (e.g. a reused workflow step or resumed task), strip any repeated `<ack>`.
+  task.strip_ack = (self:_is_background() and self:_is_task_background(task) and task.msg ~= nil and not M.raw_command(task.msg, task.name)) or nil
+end
+
+---@param blocks huddle.Block[]
+---@param from integer
+---@param id? string
+---@return integer?
+local function find_block(blocks, from, id)
+  if not id then
+    return from
+  end
+  for i = #blocks, from, -1 do
+    if blocks[i].id == id then
+      return i
+    end
+  end
+  return nil
+end
+
+---Scan `blocks[from..to]` for an initial `<ack>...</ack>` before any tool call or non-ack text.
+---@param blocks huddle.Block[]
+---@param from integer
+---@param to integer
+---@return "ack"|"other"|"wait" status, string? ack_text
+local function scan_ack_window(blocks, from, to)
+  for i = from, to do
+    local blk = blocks[i]
+    if blk.parent_id or blk.kind == "thought" or blk.kind == "user" or blk.kind == "notice" then
+      -- Ignore subagent blocks, thoughts, prompt/steer headers, and notices before the agent decides.
+    elseif blk.kind == "tool_call" or blk.kind == "permission" or blk.kind == "plan" or blk.kind == "changes" then
+      return "other"
+    elseif blk.kind == "assistant" then
+      local text = vim.trim(blk.text or "")
+      if text ~= "" then
+        local body = vim.trim((text:match("^<ack>(.-)</ack>") or ""):gsub("%s+", " "))
+        if body ~= "" then
+          local cut, was_cut = util.truncate_chars(body, MAX_ACK_CHARS)
+          return "ack", was_cut and cut .. "..." or cut
+        end
+        if text:find("^<ack>.-</ack>") or not (vim.startswith(text, "<ack>") or vim.startswith("<ack>", text)) then
+          return "other"
+        end
+        return "wait"
+      end
+    end
+  end
+  return "wait"
+end
+
+---If the agent chose background mode by writing `<ack>...</ack>` first, post its ack and switch the task (or workflow run) to background mode.
+---@param task huddle.GroupTask?
+---@return boolean changed
+function Group:_take_ack(task)
+  if not task or (not task.can_ack and not task.prev_acks) or not task.sent then
+    return false
+  end
+  local blocks = task.member.blocks
+  local changed = false
+
+  -- First check any earlier joined task(s) whose prompt was still waiting for an ack when joined.
+  if task.prev_acks then
+    local kept = {}
+    for _, win in ipairs(task.prev_acks) do
+      local start_idx = find_block(blocks, task.first, win.from_id)
+      local stop_idx = find_block(blocks, task.first, win.stop_id)
+      if not start_idx or not stop_idx then
+        -- Stale window (e.g. session replaced).
+      elseif win.from_id and blocks[start_idx].kind == "user" and blocks[start_idx].steer == "waiting" then
+        kept[#kept + 1] = win
+      else
+        local status, ack_text = scan_ack_window(blocks, start_idx, stop_idx - 1)
+        if status == "ack" and ack_text then
+          if not task.recalled and not (win.task and win.task.msg and win.task.msg.recalled) then
+            task.strip_ack = true
+            local ack = self:_post_ack({
+              from = task.name,
+              provider = task.provider,
+              thread = task.thread,
+              request_uid = win.request_uid,
+              text = ack_text,
+              generated = true,
+            })
+            if win.task then
+              win.task.ack_id = ack.ack_id
+            end
+            if task.can_ack or not task.ack_id then
+              task.ack_id = ack.ack_id
+            end
+            changed = true
+          end
+        elseif status == "wait" and not (blocks[stop_idx].kind == "user" and blocks[stop_idx].steer == "applied") then
+          kept[#kept + 1] = win
+        end
+      end
+    end
+    task.prev_acks = #kept > 0 and kept or nil
+  end
+
+  if task.can_ack then
+    local from = find_block(blocks, task.first, task.first_id) or task.first
+    if not (task.first_id and blocks[from] and blocks[from].kind == "user" and blocks[from].steer == "waiting") then
+      local status, ack_text = scan_ack_window(blocks, from, #blocks)
+      if status == "ack" and ack_text then
+        task.can_ack = nil
+        if not task.recalled then
+          task.strip_ack = true
+          if task.bot then
+            local mark = task.msg and task.msg.workflow
+            if mark and not self._run_acks[mark.id] then
+              local wf_name = mark.name
+              local card = self.cards[mark.id]
+              local req_uid = card and card.steps[1] and card.steps[1].msg and card.steps[1].msg.uid or task.msg.uid
+              local ack = self:_post_ack({
+                from = wf_name == "user" and "workflow" or wf_name,
+                ack_of_run = mark.id,
+                request_uid = req_uid,
+                text = ack_text,
+                generated = true,
+              })
+              self._run_acks[mark.id] = ack.ack_id
+              changed = true
+            end
+          else
+            local ack = self:_post_ack({
+              from = task.name,
+              provider = task.provider,
+              thread = task.thread,
+              request_uid = task.msg.uid,
+              text = ack_text,
+              generated = true,
+            })
+            task.ack_id = ack.ack_id
+            changed = true
+          end
+        end
+      elseif status == "other" then
+        task.can_ack = nil
+      end
+    end
+  end
+
+  return changed
+end
+
+---@param task huddle.GroupTask
+function Group:_move_task_to_end(task)
+  for i, item in ipairs(self._items) do
+    if item.task == task then
+      if i < #self._items then
+        table.remove(self._items, i)
+        self._items[#self._items + 1] = item
+      end
+      return
+    end
+  end
+end
+
+---In background mode, post a persistent outcome reply referencing the task's ack when a task ends outside _settle
+---(e.g. cancelled while queued, failed to start, or dropped because a dependency failed).
+---@param task huddle.GroupTask
+function Group:_post_background_outcome(task)
+  if not self:_is_task_background(task) or task.bot or task.result or task.recalled or task.resumed_by or self._closed or vim.v.exiting ~= vim.NIL or not task.msg then
+    return
+  end
+  local has_output = task.output ~= nil
+  local text = task.output or task.detail or "Done"
+  task.output = text
+  task.ended_at = task.ended_at or os.time()
+  task.result = {
+    from = task.name,
+    kind = "answer",
+    thread = task.thread,
+    text = text,
+    outcome = task.outcome ~= "done" and task.outcome or nil,
+    status_reply = not has_output or nil,
+    provider = task.provider,
+    reply_to = task.msg.uid,
+    reply_to_ack = task.ack_id,
+    also_reply_to = task.joined and vim.tbl_map(function(msg)
+      return msg.uid
+    end, task.joined) or nil,
+    took = task.took,
+    usage = task.usage,
+    files = task.files and vim.tbl_map(function(file)
+      return { path = file.path, file = file.file, added = file.added, removed = file.removed, note = file.note }
+    end, task.files) or nil,
+  }
+  self:_number_answer(task, task.result)
+  self:_record(task.result)
+  self:_move_task_to_end(task)
+  if task.outcome == "failed" or task.outcome == "dropped" then
+    self._pending_turn_end = { speaker = task.name, outcome = task.outcome }
+  end
 end
 
 ---@param text string
@@ -1782,9 +2323,29 @@ function Group:_show_message(msg, bot)
     }
     return
   end
-  if msg.from == "user" then
+  if M.is_ack(msg) then
     self._items[#self._items + 1] = {
-      block = { id = self:_next_block_id(), kind = "user", text = msg.text, edited = msg.edited, recalled = msg.recalled, is_reply = msg.continues ~= nil or nil },
+      block = {
+        id = self:_next_block_id(),
+        kind = "ack",
+        from = msg.from,
+        provider = msg.provider,
+        ack_id = msg.ack_id,
+        text = msg.text,
+        time = msg.time,
+        recalled = msg.recalled,
+        ack_of_run = msg.ack_of_run,
+        request_uid = msg.request_uid,
+      },
+      ack = msg,
+    }
+    return
+  end
+  if msg.from == "user" then
+    -- The goal of a run has the command; this is what the agent of a step gets.
+    local text = not msg.workflow and msg.command or msg.text
+    self._items[#self._items + 1] = {
+      block = { id = self:_next_block_id(), kind = "user", text = text, edited = msg.edited, recalled = msg.recalled, is_reply = msg.continues ~= nil or nil },
       msg = msg,
     }
     return
@@ -1826,7 +2387,15 @@ end
 local function encode_message(msg)
   return vim.json.encode({
     from = msg.from,
+    kind = msg.kind,
     id = msg.id,
+    ack_id = msg.ack_id,
+    request_uid = msg.request_uid,
+    ack_of_run = msg.ack_of_run,
+    generated = msg.generated,
+    reply_to_ack = msg.reply_to_ack,
+    status_reply = msg.status_reply,
+    command = msg.command,
     step_id = msg.step_id,
     summary_of = msg.summary_of,
     result_step = msg.result_step,
@@ -1998,7 +2567,14 @@ function Group:archive()
   local path = self:path()
   -- Its tasks are cancelled for good.
   task_store.save(task_store.path(path), {}, 0)
+  -- The ids of answers start again. What the channel is about stays.
+  local function forget_read()
+    channel_meta.update(channel_meta.path(path), function(meta)
+      meta.read, meta.unread = 0, nil
+    end)
+  end
   if not vim.uv.fs_stat(path) then
+    forget_read()
     return true
   end
   local saved = load_log(path)
@@ -2010,6 +2586,8 @@ function Group:archive()
     local ok, err = vim.uv.fs_unlink(path)
     if not ok then
       util.notify(string.format("could not clear %s: %s", path, err), vim.log.levels.ERROR)
+    else
+      forget_read()
     end
     return ok ~= nil
   end
@@ -2030,6 +2608,8 @@ function Group:archive()
     util.notify(string.format("could not archive %s: %s", path, err), vim.log.levels.ERROR)
     return false
   end
+  channel_meta.replace(channel_meta.path(target), { about = channel_meta.load(channel_meta.path(path)).about })
+  forget_read()
   return true, target
 end
 
@@ -2301,8 +2881,8 @@ local function finish_card(card)
     id = "run_" .. card.id,
     kind = "user",
     -- Runs of earlier versions do not have the goal, only the whole first message.
-    text = first.workflow.goal or (first.text or ""):gsub("^[^\n]*\n", "", 1),
-    workflow = first.workflow.name,
+    text = first.command or first.workflow.goal or (first.text or ""):gsub("^[^\n]*\n", "", 1),
+    workflow = not first.command and first.workflow.name or nil,
     recalled = first.recalled,
     time = first.time,
   }
@@ -2319,12 +2899,33 @@ local function finish_card(card)
   card.title = { id = "fold_" .. card.id, kind = "workflow", text = table.concat(parts, " · ") }
 end
 
----Rebuild the transcript. Agents show one status line, open questions, and in the end their output;
----everything else they do is only in their own session's log.
+---Rebuild the transcript. Tasks and workflow runs that entered background mode hide live progress and
+---step cards while showing their Bot ack messages, pending permission/question prompts, and final replies;
+---other tasks render directly with live status lines and cards.
 function Group:_rebuild()
   local blocks, turn_of, pending = {}, {}, {}
   local cards, card_of, step_of = {}, {}, {} -- `step_of` by uid of the message, and thread or agent
   local status_of = {}
+  local bg_threads = {} -- by msg.uid -> set of thread/agent keys running or answered in background mode
+  local function mark_bg_thread(uid, task)
+    if uid then
+      bg_threads[uid] = bg_threads[uid] or {}
+      bg_threads[uid][bot_key(task)] = true
+    end
+  end
+  for _, item in ipairs(self._items) do
+    local task = item.task
+    if task and not task.bot and not task.summary_of and self:_is_task_background(task) then
+      local answer = task.result or {}
+      mark_bg_thread(task.msg and task.msg.uid or answer.reply_to, task)
+      for _, uid in ipairs(answer.also_reply_to or {}) do
+        mark_bg_thread(uid, task)
+      end
+      for _, joined_msg in ipairs(task.joined or {}) do
+        mark_bg_thread(joined_msg.uid, task)
+      end
+    end
+  end
   local function add(blk, task, card)
     blocks[#blocks + 1] = blk
     turn_of[blk.id] = task
@@ -2333,8 +2934,19 @@ function Group:_rebuild()
   ---@return huddle.RunCard?
   local function card_of_message(msg)
     local mark, threads = msg.workflow, threads_of(msg)
-    if not msg.uid or (not mark and #threads < 2) then
+    if not msg.uid then
       return nil
+    end
+    if not mark then
+      local bg_for_msg = bg_threads[msg.uid]
+      if bg_for_msg then
+        threads = vim.tbl_filter(function(thread)
+          return not bg_for_msg[thread.key]
+        end, threads)
+      end
+      if #threads < 2 then
+        return nil
+      end
     end
     local id = mark and mark.id or "msg_" .. msg.uid
     local card = cards[id] or { id = id, is_message = not mark or nil, steps = {} }
@@ -2388,11 +3000,67 @@ function Group:_rebuild()
     local task = item.task
     if item.for_paused and #self:paused_tasks() == 0 then
       -- The user has decided about all of them.
-    elseif not task then
-      if item.msg then
-        item.block.to, item.block.time, item.block.pinned = item.msg.to or {}, item.msg.time, item.msg.pinned
+    elseif item.ack then
+      if not item.ack.recalled then
+        item.block.text = item.ack.text
+        add(item.block, nil, nil)
       end
-      add(item.block, nil, item.msg and card_of_message(item.msg))
+    elseif not task then
+      local card = item.msg and card_of_message(item.msg) or nil
+      local run_bg = item.msg and item.msg.workflow and self:_is_run_background(item.msg.workflow.id) or false
+      if run_bg then
+        if item.msg.workflow.step == 1 then
+          local first = item.msg
+          add({
+            id = "run_" .. first.workflow.id,
+            kind = "user",
+            text = first.command or first.workflow.goal or (first.text or ""):gsub("^[^\n]*\n", "", 1),
+            workflow = not first.command and first.workflow.name or nil,
+            recalled = first.recalled,
+            time = first.time,
+            pinned = first.pinned,
+          }, nil, nil)
+        end
+      else
+        if item.msg then
+          item.block.to, item.block.time, item.block.pinned = item.msg.to or {}, item.msg.time, item.msg.pinned
+        end
+        add(item.block, nil, card)
+      end
+    elseif self:_is_task_background(task) then
+      card_of_task(task)
+      if task.summary_of then
+        status_of[task] = status_block(task)
+        status_of[task].hidden = task.output ~= nil
+        add(status_of[task], task, nil)
+        if task.output then
+          add({ id = task.id .. "_output", kind = "assistant", text = task.output, level = (task.outcome == "failed" or task.outcome == "dropped") and "error" or nil }, task, nil)
+        end
+      elseif task.bot then
+        if task.state == "running" then
+          for _, blk in ipairs(task.member.pending_permissions) do
+            add(blk, task, nil)
+            pending[#pending + 1] = blk
+          end
+        end
+      elseif task.state ~= "over" then
+        if task.state == "running" then
+          for _, blk in ipairs(task.member.pending_permissions) do
+            add(blk, task, nil)
+            pending[#pending + 1] = blk
+          end
+        end
+      elseif task.result then
+        status_of[task] = status_block(task)
+        status_of[task].hidden = task.output ~= nil
+        add(status_of[task], task, nil)
+        if task.output then
+          add({ id = task.id .. "_output", kind = "assistant", text = task.output, level = (task.outcome == "failed" or task.outcome == "dropped") and "error" or nil }, task, nil)
+        end
+      elseif not task.recalled and not task.resumed_by then
+        status_of[task] = status_block(task)
+        add(status_of[task], task, nil)
+      end
     else
       local card = card_of_task(task)
       status_of[task] = status_block(task)
@@ -2408,6 +3076,7 @@ function Group:_rebuild()
     end
   end
   for _, card in pairs(cards) do
+    local run_bg = not card.is_message and self:_is_run_background(card.id) or false
     local summary = card.answer
     if summary then
       for _, step in ipairs(card.steps) do
@@ -2417,12 +3086,23 @@ function Group:_rebuild()
       end
     end
     finish_card(card)
-    if summary and card.open and not summary.result.recalled then
+    if run_bg and card.answer and not card.answer.summary_of and not status_of[card.answer] then
+      local legacy = card.answer
+      status_of[legacy] = status_block(legacy)
+      status_of[legacy].hidden = legacy.output ~= nil
+      add(status_of[legacy], legacy, nil)
+      if legacy.output then
+        add({ id = legacy.id .. "_output", kind = "assistant", text = legacy.output }, legacy, nil)
+      end
+    end
+    if summary and card.open and not summary.result.recalled and status_of[summary] then
       local blk = status_of[summary]
       blk.text, blk.level, blk.hidden = "Goes on. This is the result from before, and changes when the workflow is over", nil, false
     end
-    for _, step in ipairs(card.steps) do
-      turn_of[step.block.id] = step.task
+    if not run_bg then
+      for _, step in ipairs(card.steps) do
+        turn_of[step.block.id] = step.task
+      end
     end
   end
   self.card_of, self.cards = card_of, cards
@@ -2454,17 +3134,36 @@ function Group:_is_unseen(name, member, reason)
     return false
   end
   local task = self._running[name]
-  return not task or task.member ~= member or task.shown == progress(task)
+  if not task or task.member ~= member then
+    return true
+  end
+  if self:_is_task_background(task) then
+    -- In background mode, live progress is hidden; only usage updates the winbar.
+    return reason ~= "usage"
+  end
+  return task.shown == progress(task)
 end
 
 ---@param reason string
 function Group:_emit(reason)
+  if self._pending_turn_end then
+    local info = self._pending_turn_end
+    self._pending_turn_end = nil
+    self.last_speaker, self.last_outcome = info.speaker, info.outcome
+    if reason ~= "turn_end" then
+      reason = "turn_end"
+    end
+  end
   self:_rebuild()
   if not self._closed and reason ~= "stream" and reason ~= "tool_stream" and reason ~= "usage" then
     self:_save_tasks()
   end
   if self._on_change and not self._closed then
     self._on_change(reason)
+  end
+  if reason ~= "stream" and reason ~= "tool_stream" and reason ~= "usage" then
+    -- After the view, which marks what the user sees as read.
+    self:_save_read()
   end
 end
 
@@ -2603,6 +3302,7 @@ function Group:_create_member(key, provider, resolved, stopped)
       if self._running[key] then
         self._running[key].heard_ns, self._running[key].silent = vim.uv.hrtime(), nil
       end
+      local acked = self:_take_ack(self._running[key])
       if reason == "tool" or reason == "permission" then
         self:_note_edits(key, member)
       end
@@ -2624,7 +3324,9 @@ function Group:_create_member(key, provider, resolved, stopped)
         end)
       end
       -- The group's own turn_end follows when the task is over.
-      if not self:_is_unseen(key, member, reason) then
+      if acked then
+        self:_emit("state")
+      elseif not self:_is_unseen(key, member, reason) then
         self:_emit(reason == "turn_end" and "state" or reason)
       end
     end,
@@ -2718,9 +3420,11 @@ end
 ---@param task huddle.GroupTask
 ---@param outcome string
 ---@param detail string
-function Group:_finish(task, outcome, detail)
+---@param from_settle? boolean true when the caller posts task.result itself (or suppresses a background reply)
+function Group:_finish(task, outcome, detail, from_settle)
   task.state, task.outcome, task.detail = "over", outcome, detail
   task.live_id = nil
+  task.can_ack, task.prev_acks = nil, nil
   task.ended_ns = vim.uv.hrtime()
   self._over_seq = self._over_seq + 1
   task.seq = self._over_seq
@@ -2730,6 +3434,9 @@ function Group:_finish(task, outcome, detail)
       table.remove(self._tasks, i)
       break
     end
+  end
+  if not from_settle then
+    self:_post_background_outcome(task)
   end
 end
 
@@ -2891,6 +3598,7 @@ end
 ---@param task huddle.GroupTask
 ---@param text string
 function Group:_answer_for(task, text)
+  task.no_agent = true
   task.output, task.ended_at = text, os.time()
   self:_finish(task, "done", "Done without the agent")
   task.result = { from = task.name, text = text, provider = task.provider, reply_to = task.msg.uid }
@@ -2982,7 +3690,7 @@ local function summarize(card)
   }
 end
 
----Post the result of a run, or change the one it has after a retry. This is the only message of the run with an id.
+---Post the result of a run, or update its existing result in place after a retry (keeping one `#r` id and any pins per run).
 ---@param card huddle.RunCard
 function Group:_publish_run(card)
   local known = card.answer and card.answer.summary_of and card.answer or nil
@@ -2991,6 +3699,9 @@ function Group:_publish_run(card)
     return
   end
   local new = summarize(card)
+  new.kind = "answer"
+  new.reply_to = card.steps[1].msg.uid
+  new.reply_to_ack = self._run_acks[card.id]
   local msg = known and not known.result.recalled and known.result or nil
   self._run_again[card.id] = nil
   local run = vim.iter(self:workflow_runs()):find(function(run)
@@ -3000,7 +3711,7 @@ function Group:_publish_run(card)
     new.took, new.usage = util.format_secs(run.secs), run.usage
   end
   if msg then
-    for _, key in ipairs({ "text", "outcome", "steps", "files", "result_step", "took", "usage" }) do
+    for _, key in ipairs({ "kind", "text", "outcome", "steps", "files", "result_step", "took", "usage", "reply_to", "reply_to_ack" }) do
       msg[key] = new[key]
     end
     msg.time = os.time()
@@ -3024,6 +3735,7 @@ function Group:_publish_run(card)
       break
     end
   end
+  self._pending_turn_end = { speaker = msg.from, outcome = msg.outcome or "done" }
 end
 
 ---Post the results of the workflow runs that cannot go on by themselves, and stop the agents of those that are finished.
@@ -3089,7 +3801,7 @@ function Group:workflow_runs()
       if by_id[msg.summary_of] and not msg.recalled then
         by_id[msg.summary_of].result = msg.id
       end
-    elseif msg.from ~= "user" then
+    elseif is_answer(msg) then
       local found = by_uid[msg.reply_to]
       for _, uid in ipairs(type(msg.also_reply_to) == "table" and msg.also_reply_to or {}) do
         found = found or by_uid[uid]
@@ -3195,6 +3907,8 @@ function Group:_join(task)
   if task.part then
     parts[#parts + 1] = PART_HINT .. task.part
   end
+  local can_ack, wf_name = self:_can_ack(task)
+  parts[#parts + 1] = can_ack and ack_hint(wf_name) or nil
   local count = #self.messages
   local ok, err, block = member:steer(table.concat(parts, "\n\n"), { shown = task.msg.text })
   if not ok then
@@ -3210,6 +3924,18 @@ function Group:_join(task)
   task.steers = vim.list_extend(old.steers or {}, { { block = block, read = self._read[key], given = new } })
   self._got[key], self._read[key] = got, count
 
+  local had_ack = old.ack_id
+  local prev_acks = old.prev_acks and vim.list_slice(old.prev_acks) or {}
+  if old.can_ack and old.msg then
+    prev_acks[#prev_acks + 1] = {
+      from_id = old.first_id,
+      stop_id = block.id,
+      request_uid = old.msg.uid,
+      task = old,
+    }
+  end
+  task.ack_id = had_ack
+  task.prev_acks = #prev_acks > 0 and prev_acks or nil
   task.live_id = old.live_id
   task.can_join = nil
   task.joined = vim.list_extend(vim.list_slice(old.joined or {}), { old.msg })
@@ -3217,7 +3943,14 @@ function Group:_join(task)
   task.first, task.first_id, task.started_ns = old.first, block.id, old.started_ns
   task.edits, task.turn_ns, task.heard_ns = old.edits, old.turn_ns, vim.uv.hrtime()
   self._running[key] = task
-  self:_finish(old, "done", "Continues below, with your next message")
+  self:_expect_ack(task)
+  -- Even if the earlier task was already in background mode, the joined message may get its own ack.
+  if had_ack and self:_is_background() and task.msg and not M.raw_command(task.msg, task.name) and not task.bot then
+    task.can_ack = true
+  end
+  -- The output has the text of the earlier message too.
+  task.strip_ack = task.strip_ack or old.strip_ack
+  self:_finish(old, "done", "Continues below, with your next message", true)
   old.resumed_by = task
   for _, other in ipairs(self._tasks) do
     local deps = {}
@@ -3310,6 +4043,7 @@ function Group:_start(task)
   task.started_ns = task.started_ns or task.turn_ns
   task.heard_ns, task.silent = task.turn_ns, nil
   task.can_join, task.steers = nil, nil
+  self:_expect_ack(task)
   self:_watch_silence()
   if member:is_started() then
     self:_send(key)
@@ -3427,8 +4161,13 @@ local function final_output(task)
     elseif not open then
       goto continue
     elseif blk.kind == "assistant" then
-      if vim.trim(blk.text or "") ~= "" then
-        table.insert(parts, 1, vim.trim(blk.text))
+      local text = blk.text or ""
+      if task.strip_ack then
+        text = text:gsub("^%s*<ack>.-</ack>", "", 1)
+      end
+      text = vim.trim(text)
+      if text ~= "" then
+        table.insert(parts, 1, text)
         found = true
       end
     elseif blk.kind == "tool_call" or blk.kind == "permission" then
@@ -3570,16 +4309,24 @@ function Group:_settle(key, member)
   if outcome == "done" and not output then
     detail = detail .. " · no output"
   end
-  self:_finish(task, outcome, detail)
-  if output then
+  self:_finish(task, outcome, detail, true)
+  local post_bg = self:_is_task_background(task) and not task.bot and not task.recalled
+  if output or post_bg then
+    local body = output or detail
+    if post_bg and not output then
+      task.output = body
+    end
     task.result = {
       from = name,
+      kind = not task.bot and "answer" or nil,
       thread = task.thread,
-      text = output,
+      text = body,
       outcome = outcome ~= "done" and outcome or nil,
+      status_reply = (post_bg and not output) or nil,
       provider = task.provider,
-      session_id = member.session_id,
+      session_id = task.sent and member.session_id or nil,
       reply_to = task.msg.uid,
+      reply_to_ack = not task.bot and task.ack_id or nil,
       data = data,
       also_reply_to = task.joined and vim.tbl_map(function(msg)
         return msg.uid
@@ -3592,12 +4339,15 @@ function Group:_settle(key, member)
       end, task.files) or nil,
     }
     self:_number_answer(task, task.result)
-    if not stale then
+    if not stale and task.sent then
       task.result.refs, task.result.read_msgs = self:_read_by(key)
       self._got[key] = self._got[key] or {}
       self._got[key][task.result] = true
     end
     self:_record(task.result)
+    if post_bg then
+      self:_move_task_to_end(task)
+    end
   elseif task.sent and not stale then
     self:_record_session(key, member.session_id, task.usage)
   end
@@ -3607,8 +4357,16 @@ function Group:_settle(key, member)
   end
   self:_pump()
   self:_stop_idle()
-  self.last_speaker, self.last_outcome = name, outcome
-  self:_emit(outcome == "stopped" and "state" or "turn_end")
+  if not task.bot then
+    if outcome ~= "stopped" then
+      -- Dependent tasks dropped by _pump() must not overwrite the primary task's notification.
+      self._pending_turn_end = nil
+    end
+    self.last_speaker, self.last_outcome = name, outcome
+    self:_emit(outcome == "stopped" and "state" or "turn_end")
+  else
+    self:_emit("state")
+  end
 end
 
 ---@param files { path: string }[]
@@ -3743,7 +4501,7 @@ function Group:_new_messages(task)
   local has_input = self:_call_step(task, "input")
   for _, dep in ipairs(has_input and {} or task.deps) do
     -- What this session wrote itself is already in its context. In a workflow, the last answer of an agent is enough.
-    if dep.result and (bot_key(dep) ~= key or read == 0) and dep.name ~= self:_branch_of(key) and (latest_of[dep.name] or dep) == dep then
+    if dep.result and not dep.result.status_reply and (bot_key(dep) ~= key or read == 0) and dep.name ~= self:_branch_of(key) and (latest_of[dep.name] or dep) == dep then
       required[dep.result] = "referenced"
       handoff[dep.result] = task.msg.workflow ~= nil
     end
@@ -3871,7 +4629,7 @@ function Group:_build_prompt(task, instead)
       -- Without this, the agent would look for an answer that is not there.
       if dep.result and dep.result.recalled then
         text[#text + 1] = string.format("The user has withdrawn the answer of %s, so do without it.", dep.name)
-      elseif dep.state == "over" and not dep.result then
+      elseif dep.state == "over" and (not dep.result or dep.result.status_reply) then
         text[#text + 1] = string.format(
           "%s ended without a final answer%s. Look at the files themselves for what it has done.",
           dep.name,
@@ -3885,6 +4643,8 @@ function Group:_build_prompt(task, instead)
   if task.retry then
     parts[#parts + 1] = RETRY_HINT:format(task.retry)
   end
+  local can_ack, wf_name = self:_can_ack(task)
+  parts[#parts + 1] = can_ack and ack_hint(wf_name) or nil
   parts[#parts + 1] = 'Respond now to what the user asks of you in the message marked needs_reply="true".'
   return table.concat(parts, "\n\n")
 end
@@ -3896,6 +4656,14 @@ end
 ---@return boolean, string?
 function Group:send_prompt(text, thread)
   return self:_post(text, nil, nil, nil, thread)
+end
+
+---Post an expanded Bot command while displaying `command` as the user's message.
+---@param text string expanded prompt with mention or `/add`
+---@param command string original Bot slash command
+---@return boolean, string?
+function Group:send_command_prompt(text, command)
+  return self:_post(text, nil, nil, nil, nil, nil, command)
 end
 
 ---Give an agent a command of its CLI, such as `/compact`. It waits for its turn like any other message.
@@ -4036,6 +4804,12 @@ function Group:message_of(block_id)
   for _, item in ipairs(self._items) do
     if item.msg and item.block.id == block_id then
       return item.msg
+    elseif item.ack and not item.ack.ack_of_run and item.block.id == block_id and item.ack.request_uid then
+      for i = #self.messages, 1, -1 do
+        if self.messages[i].uid == item.ack.request_uid then
+          return self.messages[i]
+        end
+      end
     end
   end
   return nil
@@ -4234,8 +5008,9 @@ end
 ---@param raw? boolean see `raw` of a message
 ---@param continues? string thread that the first task of its agent goes on with
 ---@param join? boolean try to send a single instruction in the current turn
+---@param command? string original Bot slash command to show in the channel
 ---@return boolean, string?
-function Group:_post(text, edited, before, raw, continues, join)
+function Group:_post(text, edited, before, raw, continues, join, command)
   before = before or {}
   local trimmed = vim.trim(text or "")
   if trimmed == "" then
@@ -4296,7 +5071,7 @@ function Group:_post(text, edited, before, raw, continues, join)
   end)) then
     return false, "the session that this goes on with is not there any more; mention an agent of this channel"
   end
-  local msg = edited or { from = "user", raw = raw, continues = continues }
+  local msg = edited or { from = "user", raw = raw, continues = continues, command = command }
   msg.text = trimmed
   -- Nothing else is changed until the message is accepted; edit_message() restores the fields of an edited one.
   local list = {} -- the task of each step
@@ -4351,7 +5126,7 @@ function Group:_post(text, edited, before, raw, continues, join)
         local has_started = vim.iter(self:_threads_of(task.name)):any(function(key)
           return self.members[key] ~= nil or self._session_ids[key] ~= nil
         end) or vim.iter(ipairs(self.messages)):any(function(index, answer)
-          return index > (self._since[task.name] or 0) and answer.from == task.name and not self:_answer_run_id(answer)
+          return index > (self._since[task.name] or 0) and is_answer(answer) and answer.from == task.name and not self:_answer_run_id(answer)
         end)
         if has_started and not vim.deep_equal(options[task.name], topic_options or {}) then
           return false, string.format("%s has already started, so its role, model, and effort stay; /model and /effort in its log change the running session", task.name)
@@ -4538,6 +5313,7 @@ function Group:_post(text, edited, before, raw, continues, join)
   local last = nil -- where the new tasks are shown
   if edited then
     msg.edited = true
+    msg.command = nil
     for i, item in ipairs(self._items) do
       if item.msg == msg then
         item.block.text, item.block.edited, last = trimmed, true, i
@@ -4546,7 +5322,15 @@ function Group:_post(text, edited, before, raw, continues, join)
       end
     end
     for task in pairs(removed) do
-      self:_finish(task, forget[task.name] and "dropped" or "cancelled", "Cancelled: no longer mentioned in the message")
+      local task_bg = self:_is_task_background(task)
+      self:_finish(task, forget[task.name] and "dropped" or "cancelled", "Cancelled: no longer mentioned in the message", task_bg)
+      if task_bg and task.ack_id then
+        local ack = self:ack_by_id(task.ack_id)
+        if ack and not ack.recalled then
+          ack.text, ack.recalled = "", true
+          self:_record_edit(ack)
+        end
+      end
     end
     -- A previously cancelled step can also lose its topic. Nobody can retry it now.
     for _, task in ipairs(earlier) do
@@ -4600,8 +5384,9 @@ end
 
 ---Start a workflow using internal bots scoped to this run, without adding bots to the channel.
 ---@param steps huddle.WorkflowRunStep[]
+---@param command? string original Bot slash command to show for this run
 ---@return boolean, string? err
-function Group:run_workflow(steps)
+function Group:run_workflow(steps, command)
   if #steps == 0 then
     return false, "the workflow has no steps"
   end
@@ -4625,6 +5410,7 @@ function Group:run_workflow(steps)
       options = step.options and { [step.agent] = step.options } or nil,
       text = step.text,
       workflow = mark,
+      command = i == 1 and command or nil,
     }
     local deps = {}
     for _, dep_name in ipairs(step.after or {}) do
@@ -4665,7 +5451,9 @@ function Group:run_workflow(steps)
     self._items[#self._items + 1] = { task = task }
   end
   self._posting = nil
-  self._runs[steps[1].mark.id] = true
+  local first_msg = created[1].msg
+  local run_id = first_msg.workflow.id
+  self._runs[run_id] = true
   self:_pump()
   self:_emit("prompt")
   return true
@@ -4785,7 +5573,7 @@ function Group:waitable_agents(before, own)
       if not by_name[task.name] then
         add(task.name, one_line(status_block(task).text, 80))
       end
-      table.insert(by_name[task.name].tasks, string.format("%s: %s", task.name, one_line(task_text(task), 300)))
+      table.insert(by_name[task.name].tasks, string.format("%s: %s", task.name, one_line(shown_text(task), 300)))
     end
   end
   return out
@@ -4899,7 +5687,7 @@ function Group:cancellable()
         index[key], out[#out + 1] = entry, entry
       end
       entry.tasks = { task }
-      entry.status, entry.text = one_line(status_block(task).text, 80), one_line(task_text(task), 300)
+      entry.status, entry.text = one_line(status_block(task).text, 80), one_line(shown_text(task), 300)
     elseif task.state == "running" then
       table.insert(entry.tasks, task)
     end
@@ -4969,7 +5757,7 @@ local function by_topic(tasks)
     local key = task.bot or task.name
     local entry = index[key]
     if not entry then
-      entry = { name = task.name, key = key, internal = task.bot ~= nil or nil, provider = task.provider, status = one_line(status_block(task).text, 80), text = one_line(task_text(task), 300), tasks = {} }
+      entry = { name = task.name, key = key, internal = task.bot ~= nil or nil, provider = task.provider, status = one_line(status_block(task).text, 80), text = one_line(shown_text(task), 300), tasks = {} }
       index[key], out[#out + 1] = entry, entry
     end
     table.insert(entry.tasks, task)
@@ -5087,7 +5875,8 @@ function Group:retryable()
   end
   for _, item in ipairs(self._items) do
     local task = item.task
-    if task and not task.summary_of and not task.retried and (task.sent or task.result or task.outcome == "done") then
+    local ran = task and (task.sent or task.outcome == "done" or (task.result ~= nil and not task.result.status_reply))
+    if task and not task.summary_of and not task.retried and ran then
       local key = task.bot or task.name
       went_on[key] = math.max(went_on[key] or 0, number_of(task))
     end
@@ -5102,7 +5891,8 @@ function Group:retryable()
         table.insert(out, 1, task)
       end
       -- An answer from the log has no message here. If it is to the same one, it is of an earlier attempt.
-      if task.msg and (task.sent or task.result or task.outcome == "done") then
+      local ran = task.sent or task.outcome == "done" or (task.result ~= nil and not task.result.status_reply)
+      if task.msg and ran then
         again[key] = task.msg
       end
     end
@@ -5347,30 +6137,40 @@ function Group:resume(list)
   return true
 end
 
+---Retry or resume unfinished steps of one workflow run.
+---@param run_id string
+---@return boolean, string?
+function Group:retry_or_resume_run(run_id)
+  local list = self:_retryable_of_run(run_id)
+  local failed = vim.tbl_filter(function(step)
+    return not step.paused
+  end, list)
+  if #list == 0 then
+    return false, "nothing to retry in this workflow"
+  end
+  if #failed > 0 then
+    local ok, err = self:retry(failed)
+    if not ok then
+      return false, err
+    end
+  end
+  local paused = vim.tbl_filter(function(step)
+    return step.paused ~= nil
+  end, list)
+  if #paused > 0 then
+    return self:resume(paused)
+  end
+  return true
+end
+
 ---@param task huddle.GroupTask
 ---@return boolean, string?
 function Group:retry_or_resume(task)
   if task.summary_of then
-    local list = self:_retryable_of_run(task.summary_of)
-    local failed = vim.tbl_filter(function(step)
-      return not step.paused
-    end, list)
-    if #list == 0 then
+    if #self:_retryable_of_run(task.summary_of) == 0 then
       return self:can_retry(task)
     end
-    if #failed > 0 then
-      local ok, err = self:retry(failed)
-      if not ok then
-        return false, err
-      end
-    end
-    local paused = vim.tbl_filter(function(step)
-      return step.paused ~= nil
-    end, list)
-    if #paused > 0 then
-      return self:resume(paused)
-    end
-    return true
+    return self:retry_or_resume_run(task.summary_of)
   elseif task.paused then
     return self:resume({ task })
   end
@@ -5415,7 +6215,7 @@ function Group:task_list()
       task = task,
       status = task.state == "running" and task.member.pending_permissions[1] and "permission" or blk.status,
       text = one_line(blk.text, 200),
-      title = one_line(task_text(task), 200),
+      title = one_line(shown_text(task), 200),
       deps = task_names(task.deps),
       spent = util.usage_label(not busy[key] and self._spent[key] or nil, true),
       retryable = retryable,
@@ -5517,6 +6317,7 @@ function Group:_tasks_to_save()
       state = task.state,
       outcome = task.outcome,
       reply_id = task.result and message_key(task.result),
+      ack_id = task.ack_id,
     }
     if task.outcome ~= "done" and (task.command or task.gone) then
       -- Only what waits for it is saved. The command that wanted its answer is not there after a restart.
@@ -5651,6 +6452,7 @@ function Group:_restore_tasks()
       local task = known or { id = self:_next_block_id(), name = entry.name, thread = entry.thread, bot = bot_id, provider = entry.provider }
       tasks[i] = task
       task.msg, task.mention, task.sent, task.part = msg, entry.mention, entry.sent, entry.part
+      task.ack_id = type(entry.ack_id) == "number" and entry.ack_id or nil
       task.after = entry.after or {}
       task.refs, task.joined = messages_of(entry.refs), entry.joined and #entry.joined > 0 and messages_of(entry.joined) or nil
       task.retry = entry.retry
@@ -5927,6 +6729,11 @@ function Group:remove_named(text)
         return vim.tbl_contains(names, dep.name)
       end) then
         task.detail = self:_dropped_detail(failed)
+        if task.result and task.result.status_reply then
+          task.output = task.detail
+          task.result.text = task.detail
+          self:_record_edit(task.result)
+        end
       end
     end
   end
@@ -6130,6 +6937,11 @@ function Group:rename(text)
   end
   task_store.save(task_store.path(from), {}, 0)
   self._saved_tasks = nil
+  -- Also if there is nothing to move: a file that is left there would be of another channel.
+  local old_meta = channel_meta.path(from)
+  if channel_meta.replace(channel_meta.path(to), channel_meta.load(old_meta)) then
+    vim.uv.fs_unlink(old_meta)
+  end
   self.channel, self.title = channel, vim.fn.fnamemodify(self.cwd, ":t") .. " #" .. channel
   local msg = { from = "user", text = "/rename " .. channel, renamed = old }
   self:_show_message(msg)
@@ -6179,6 +6991,7 @@ function Group:fork(channel)
     pcall(vim.fn.delete, path .. ".tmp")
     return false, "could not write " .. path
   end
+  channel_meta.replace(channel_meta.path(path), { about = self.about })
   return true
 end
 
@@ -6275,12 +7088,12 @@ function Group:recall(list)
     take(msg)
     local run_id = msg.workflow and msg.workflow.id or self:_answer_run_id(msg)
     for _, answer in ipairs(run_id and self.messages or {}) do
-      if answer.summary_of == run_id or (msg.summary_of and self:_answer_run_id(answer) == run_id) then
+      if answer.summary_of == run_id or (msg.summary_of and self:_answer_run_id(answer) == run_id) or (M.is_ack(answer) and answer.ack_of_run == run_id) then
         take(answer)
       end
     end
     for _, answer in ipairs(msg.uid and self.messages or {}) do
-      if answer.reply_to == msg.uid or vim.tbl_contains(answer.also_reply_to or {}, msg.uid) then
+      if answer.reply_to == msg.uid or vim.tbl_contains(answer.also_reply_to or {}, msg.uid) or (M.is_ack(answer) and answer.request_uid == msg.uid) then
         take(answer)
       end
     end
@@ -6315,7 +7128,7 @@ function Group:recall(list)
         topic.title = ""
       end
     end
-    msg.text, msg.recalled, msg.editing, msg.data, msg.steps = "", true, nil, nil, nil
+    msg.text, msg.recalled, msg.editing, msg.data, msg.steps, msg.command = "", true, nil, nil, nil, nil
     if msg.workflow then
       msg.workflow.goal = nil
     end
@@ -6326,7 +7139,9 @@ function Group:recall(list)
       -- It is a copy of a part of the text.
       task.part = nil
     end
-    if item.msg and gone[item.msg] then
+    if item.ack and gone[item.ack] then
+      item.block.text, item.block.recalled = "", true
+    elseif item.msg and gone[item.msg] then
       item.block.text, item.block.recalled = "", true
     elseif task and task.msg and (gone[task.msg] or vim.iter(task.joined or {}):any(function(msg)
       return gone[msg]
@@ -6343,7 +7158,8 @@ function Group:recall(list)
           self._running[bot_key(task)] = nil
           task.member:stop()
         end
-        self:_finish(task, "dropped", "Recalled")
+        task.recalled = true
+        self:_finish(task, "dropped", "Recalled", true)
       end
     elseif task and task.result and gone[task.result] then
       task.output, task.detail = nil, "Recalled"

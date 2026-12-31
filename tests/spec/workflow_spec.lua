@@ -1,4 +1,4 @@
----`/workflow`: several agents get their messages at once.
+---Workflows (`/feature goal`): several agents get their messages at once.
 local t = require("helpers")
 
 local assert_true = t.assert_true
@@ -77,19 +77,23 @@ local function finished(h, name, ran, count)
   local run, last = runs[#runs], list[#list]
   assert_true(run.name == name and run.ran == ran and #run.steps == count, vim.inspect(run))
   assert_true(last ~= nil and last.summary_of == run.id and last.from == name and last.outcome == nil and run.result == last.id, vim.inspect(last))
-  h.has(string.format("▸ %s · %d/%d · ", name, count, count))
+  if last.reply_to_ack ~= nil then
+    h.has(string.format("## %s · #a%d", name, last.reply_to_ack))
+  else
+    h.has(string.format("▸ %s · %d/%d · ", name, count, count))
+  end
   h.has("## Workflow Summary · #r" .. last.id)
 end
 
 run_test("workflow: feature reviews a change, goes back to dev only for findings, and runs again with fresh internal bots", function()
   with_workflows({}, function(h)
-    h.say("/workflow feature add --json\nmodel:x is not an option, see `@dev`")
+    h.say("/feature add --json\nmodel:x is not an option, see `@dev`")
     has(h.wait_prompt("dev", 1), "add --json\nmodel:x is not an option")
     has(h.prompts.dev[1], "Verdict: changed (you changed files)\nVerdict: unchanged (")
     assert_true(vim.tbl_isempty(h.g.topics), "workflow creates no channel bots")
     assert_true(bot_of(h, "dev").provider == "mock_claude" and bot_of(h, "reviewer").provider == "mock_codex", "providers")
     assert_true(bot_of(h, "reviewer").options.role == "reviewer" and not bot_of(h, "tester"), "agents")
-    h.has("Waiting for dev · runs if dev says changed")
+    h.has("▸ feature · 0/3")
     h.done("dev", "DID IT\n\nVerdict: changed")
     local review = h.wait_prompt("reviewer", 1)
     has(review, "DID IT")
@@ -101,7 +105,7 @@ run_test("workflow: feature reviews a change, goes back to dev only for findings
     finished(h, "feature", 3, 3)
     assert_true(vim.tbl_isempty(h.g.topics), "still no channel bots")
 
-    h.say("/workflow feature now --yaml")
+    h.say("/feature now --yaml")
     h.wait_prompt("dev", 3)
     h.done("dev", "YAML\nVerdict: changed")
     local again = h.wait_prompt("reviewer", 2)
@@ -109,16 +113,13 @@ run_test("workflow: feature reviews a change, goes back to dev only for findings
     has(again, 'You are "reviewer" in the channel')
     assert_true(not again:find("BUG 1", 1, true) and not again:find("add --json", 1, true), "no earlier run:\n" .. again)
     h.done("reviewer", "No problem\nVerdict: ok")
-    h.has("Skipped: the verdict of reviewer is ok")
     finished(h, "feature", 2, 3)
     assert_true(#h.prompts.dev == 3 and #h.g._tasks == 0 and #h.g:retryable() == 0, "no fix needed")
     assert_true(vim.tbl_isempty(h.g.topics), "no channel bots after re-run")
 
-    h.say("/workflow feature nothing to do")
+    h.say("/feature nothing to do")
     h.wait_prompt("dev", 4)
     h.done("dev", "It is there already\nVerdict: unchanged")
-    h.has("Skipped: the verdict of dev is unchanged")
-    h.has("Skipped: reviewer was skipped")
     finished(h, "feature", 1, 3)
     assert_true(#h.prompts.reviewer == 2 and not h.g:is_busy(), "nothing to review")
   end)
@@ -127,7 +128,7 @@ end)
 run_test("workflow: a step runs if the verdict is missing, unknown or contradictory", function()
   for _, answer in ipairs({ "DID IT", "Verdict: perhaps", "Verdict: changed\nVerdict: unchanged", "Verdict: unchanged\n1\n2\n3\n4\n5" }) do
     with_workflows({}, function(h)
-      h.say("/workflow feature x")
+      h.say("/feature x")
       h.wait_prompt("dev", 1)
       h.done("dev", answer)
       h.wait_prompt("reviewer", 1)
@@ -144,7 +145,7 @@ end)
 
 run_test("workflow: bugfix ends after a safe fix, asks for a review of a risky one, and investigates only if dev is stuck", function()
   with_workflows({}, function(h)
-    h.say("/workflow bugfix crash on empty input")
+    h.say("/bugfix crash on empty input")
     has(h.wait_prompt("dev", 1), "Fix this bug:\n\ncrash on empty input")
     assert_true(vim.tbl_isempty(h.g.topics), "no channel bots")
     assert_true(bot_of(h, "investigator").options.role == "investigator" and bot_of(h, "investigator").provider == "mock_codex" and bot_of(h, "dev").options.role == "developer", "roles")
@@ -152,14 +153,14 @@ run_test("workflow: bugfix ends after a safe fix, asks for a review of a risky o
     finished(h, "bugfix", 1, 5)
     assert_true(not h.g:is_busy() and not h.prompts.investigator and not h.prompts.reviewer and #h.prompts.dev == 1, "one call")
 
-    h.say("/workflow bugfix data race")
+    h.say("/bugfix data race")
     h.wait_prompt("dev", 2)
     h.done("dev", "LOCK ADDED\nVerdict: risky")
     has(h.wait_prompt("reviewer", 1), "LOCK ADDED")
     h.done("reviewer", "FINE\nVerdict: ok")
     finished(h, "bugfix", 2, 5)
 
-    h.say("/workflow bugfix it hangs sometimes")
+    h.say("/bugfix it hangs sometimes")
     h.wait_prompt("dev", 3)
     h.done("dev", "RULED OUT A\nVerdict: stuck")
     has(h.wait_prompt("investigator", 1), "RULED OUT A")
@@ -174,7 +175,7 @@ run_test("workflow: bugfix ends after a safe fix, asks for a review of a risky o
     h.done("dev", "DONE")
     finished(h, "bugfix", 5, 5)
 
-    h.say("/workflow bugfix unknown cause")
+    h.say("/bugfix unknown cause")
     h.wait_prompt("dev", 6)
     h.done("dev", "Verdict: stuck")
     h.wait_prompt("investigator", 2)
@@ -186,8 +187,8 @@ run_test("workflow: bugfix ends after a safe fix, asks for a review of a risky o
       workflows.summary("bugfix")
     )
     local got
-    require("huddle.completion").get_completions(h.g, "/workflow bu", 0, 12, function(res) got = res end)
-    assert_true(got and vim.iter(got.items):any(function(item) return item.label == "bugfix" and item.textEdit.newText == "bugfix " end), "completion")
+    require("huddle.completion").get_completions(h.g, "/bu", 0, 3, function(res) got = res end)
+    assert_true(got and vim.iter(got.items):any(function(item) return item.label == "/bugfix" and item.textEdit.newText == "/bugfix " end), "completion")
   end)
 end)
 
@@ -199,7 +200,7 @@ run_test("workflow: conditions survive a restart, and skipped steps are not retr
       h.prompts, h.finish = {}, {}
       h.open()
     end
-    h.say("/workflow bugfix it hangs")
+    h.say("/bugfix it hangs")
     h.wait_prompt("dev", 1)
     h.done("dev", "RISKY FIX\nVerdict: risky")
     h.wait_prompt("reviewer", 1)
@@ -209,11 +210,11 @@ run_test("workflow: conditions survive a restart, and skipped steps are not retr
     has(h.wait_prompt("reviewer", 1), "RISKY FIX")
     h.done("reviewer", "FINE\nVerdict: ok")
     assert_true(not h.prompts.dev and #h.g._tasks == 0 and #h.g:retryable() == 0, h.text())
-    h.has("Skipped: the verdict of reviewer is ok")
+    assert_true(summaries(h)[1].steps[5].status == "skipped", vim.inspect(summaries(h)[1].steps))
     finished(h, "bugfix", 2, 5)
 
     -- A failed review and the fix that depends on it are tried again; the skipped steps stay skipped.
-    h.say("/workflow bugfix again")
+    h.say("/bugfix again")
     h.wait_prompt("dev", 1)
     h.done("dev", "Verdict: risky")
     h.wait_prompt("reviewer", 2)
@@ -238,7 +239,7 @@ run_test("workflow: one of several conditions is enough, and a step without one 
     { agent = "c", after = { "a", "b" }, when = { a = "yes", b = { "yes" } }, prompt = "c" },
     { agent = "d", after = "c", prompt = "d" },
   } } }, function(h)
-    h.say("/workflow w one")
+    h.say("/w one")
     h.wait_prompt("a", 1)
     h.wait_prompt("b", 1)
     h.done("a", "Verdict: no")
@@ -247,7 +248,7 @@ run_test("workflow: one of several conditions is enough, and a step without one 
     h.done("c", "C")
     h.wait_prompt("d", 1)
     h.done("d", "D")
-    h.say("/workflow w two")
+    h.say("/w two")
     h.wait_prompt("a", 2)
     h.wait_prompt("b", 2)
     h.done("a", "Verdict: no")
@@ -260,18 +261,19 @@ end)
 
 run_test("workflow: a long answer is shortened for the next step, but not if the goal refers to it", function()
   with_workflows({}, function(h)
-    h.say("/workflow feature x")
+    h.say("/feature x")
     h.wait_prompt("dev", 1)
     h.done("dev", "START" .. ("ü"):rep(20000) .. "END\nVerdict: changed")
     local review = h.wait_prompt("reviewer", 1)
     has(review, "STARTü")
     has(review, "üEND\nVerdict: changed")
-    has(review, "bytes are left out here. The whole answer has the step_id " .. h.g.messages[4].step_id .. " in " .. h.g:path())
+    local step_msg = vim.iter(h.g.messages):find(function(m) return m.step_id ~= nil end)
+    has(review, "bytes are left out here. The whole answer has the step_id " .. step_msg.step_id .. " in " .. h.g:path())
     has(review, "ü\n\n[")
     has(review, "]\n\nü")
     assert_true(#review < 24000, "size " .. #review)
     h.done("reviewer", "Verdict: ok")
-    h.say("/workflow feature see #r1")
+    h.say("/feature see #r1")
     has(h.wait_prompt("dev", 2), "see #r1")
     h.done("dev", "Verdict: changed")
     has(h.wait_prompt("reviewer", 2), ("ü"):rep(20000))
@@ -281,18 +283,18 @@ end)
 
 run_test("workflow: stats show what the runs and their steps took, also after a restart", function()
   with_workflows({}, function(h)
-    refused(h, "/workflow stats", "no answer of a workflow in this channel yet")
+    refused(h, "/stats", "no answer of a workflow in this channel yet")
     local function done(name, usage, text)
       h.running(name).usage = usage
       h.done(name, text)
     end
-    h.say("/workflow feature x")
+    h.say("/feature x")
     h.wait_prompt("dev", 1)
     done("dev", { input = 3000, cached = 1500, output = 100 }, "Verdict: changed")
     h.wait_prompt("reviewer", 1)
     done("reviewer", { input = 1000, cached = 500, output = 20 }, "Verdict: ok")
-    h.has("↑2.0k (+2.0k cached) ↓120")
-    h.say("/workflow feature y")
+    assert_true(summaries(h)[1].usage.output == 120, vim.inspect(summaries(h)[1].usage))
+    h.say("/feature y")
     h.wait_prompt("dev", 2)
     done("dev", { input = 2000, cached = 0, output = 80 }, "Verdict: unchanged")
     for _ = 1, 2 do
@@ -306,8 +308,8 @@ run_test("workflow: stats show what the runs and their steps took, also after a 
       vim.wait(30)
       h.open()
     end
-    assert_true(workflows.stats(h.g, "bugfix") == nil and workflows.stats(h.g, "feature") ~= nil, "filter")
-    h.say("/workflow stats feature")
+    refused(h, "/stats feature", "/stats takes no arguments")
+    h.say("/stats")
     t.wait_for(function() return t.buf_text(vim.api.nvim_get_current_buf()):find("# Runs, newest first", 1, true) ~= nil end, 1000, "stats window")
     vim.cmd("bwipeout")
   end)
@@ -316,7 +318,7 @@ end)
 run_test("workflow: retrying a cancelled bugfix investigation releases the fix and both checks", function()
   with_workflows(full, function(h)
     local goal = "crash at 100%\nsteps: open an empty file"
-    h.say("/workflow bugfix mock_agy:investigator " .. goal)
+    h.say("/bugfix mock_agy:investigator " .. goal)
     has(h.wait_prompt("investigator", 1), goal)
     assert_true(vim.tbl_isempty(h.g.topics), "no channel bots")
     assert_true(bot_of(h, "investigator").provider == "mock_agy" and bot_of(h, "dev").provider == "mock_claude", "override only investigator")
@@ -348,14 +350,14 @@ end)
 
 run_test("workflow: disabling bugfix leaves feature available", function()
   with_workflows({ bugfix = false }, function(h)
-    refused(h, "/workflow bugfix crash", "there is no workflow bugfix")
+    refused(h, "/bugfix crash", "unknown command /bugfix")
     assert_true(not vim.tbl_contains(workflows.names(), "bugfix") and workflows.get("feature") ~= nil, "only bugfix disabled")
   end)
 end)
 
 run_test("workflow: providers can be chosen per run, and a first step that fails at once does not break the rest", function()
   with_workflows(full, function(h)
-    h.say("/workflow feature mock_agy:dev mock_claude:reviewer do it")
+    h.say("/feature mock_agy:dev mock_claude:reviewer do it")
     h.wait_prompt("dev", 1)
     assert_true(vim.tbl_isempty(h.g.topics), "no channel bots")
     assert_true(h.running("dev").provider == "mock_agy", "chosen dev")
@@ -363,7 +365,7 @@ run_test("workflow: providers can be chosen per run, and a first step that fails
     h.finish.dev(nil, { stop_reason = "cancelled" })
     vim.wait(50)
     -- A second run can choose a different provider with no /remove needed.
-    h.say("/workflow feature mock_codex:dev x")
+    h.say("/feature mock_codex:dev x")
     h.wait_prompt("dev", 2)
     assert_true(h.running("dev").provider == "mock_codex", "switched provider on next run")
     h.g:cancel()
@@ -372,11 +374,11 @@ run_test("workflow: providers can be chosen per run, and a first step that fails
     -- The CLI cannot be started, which is known before the second step is started.
     local make = h.g._new_member
     h.g._new_member = function() return nil, "no CLI" end
-    h.say("/workflow feature do it")
+    h.say("/feature do it")
     h.g._new_member = make
     vim.wait(30)
+    h.has("The workflow feature failed.")
     h.has("Failed: no CLI")
-    h.has("Not run: dev did not finish")
     assert_true(#h.g:retryable() >= 4, "all of the failed run can be retried")
     h.say("/retry")
     h.wait_prompt("dev", 3)
@@ -399,33 +401,32 @@ run_test("workflow: what is not valid is refused before anything runs", function
     badverdict = { steps = { { agent = "a", prompt = "x", verdicts = { "ok" } } } },
     latefresh = { steps = { one, { agent = "a", prompt = "x", fresh = true } } },
   }, function(h)
-    refused(h, "/workflow noverdict x", "step 2 waits for the verdict ok, which a does not have")
-    refused(h, "/workflow noafter x", "step 2 has a when for a, which is not in its after")
-    refused(h, "/workflow badverdict x", "step 1 has the verdict 1")
-    refused(h, "/workflow latefresh x", "only its first step can have")
-    refused(h, "/workflow nope x", "there is no workflow nope")
-    refused(h, "/workflow feature", "say what to do")
-    refused(h, "/workflow feature mock_codex:dev", "say what to do")
-    refused(h, "/workflow empty x", "has no steps")
-    refused(h, "/workflow late x", "step 2 waits for c")
-    refused(h, "/workflow twice x", "only its first step can have")
-    refused(h, "/workflow norole x", "there is no role boss")
-    refused(h, "/workflow badname x", "is not valid")
-    refused(h, "/workflow plain see #r9", "there is no answer #r9")
+    refused(h, "/noverdict x", "step 2 waits for the verdict ok, which a does not have")
+    refused(h, "/noafter x", "step 2 has a when for a, which is not in its after")
+    refused(h, "/badverdict x", "step 1 has the verdict 1")
+    refused(h, "/latefresh x", "only its first step can have")
+    refused(h, "/nope x", "unknown command /nope")
+    refused(h, "/workflow feature x", "there is no /workflow any more; each workflow is a command of its own")
+    refused(h, "/empty x", "has no steps")
+    refused(h, "/late x", "step 2 waits for c")
+    refused(h, "/twice x", "only its first step can have")
+    refused(h, "/norole x", "there is no role boss")
+    refused(h, "/badname x", "is not valid")
+    refused(h, "/plain see #r9", "there is no answer #r9")
     assert_true(workflows.summary("feature") == "dev → reviewer after dev if dev says changed → dev after reviewer if reviewer says changes", workflows.summary("feature"))
 
     local got
-    require("huddle.completion").get_completions(h.g, "/workflow fe", 0, 12, function(res) got = res end)
-    assert_true(got and vim.iter(got.items):any(function(item) return item.label == "feature" and item.textEdit.newText == "feature " end), "completion")
+    require("huddle.completion").get_completions(h.g, "/fe", 0, 3, function(res) got = res end)
+    assert_true(got and vim.iter(got.items):any(function(item) return item.label == "/feature" and item.textEdit.newText == "/feature " end), "completion")
   end)
 end)
 
 run_test("workflow: overlapping runs stay isolated with their own internal bots and dependencies", function()
   with_workflows(full, function(h)
     -- Start run 1 and run 2 of the same workflow concurrently.
-    h.say("/workflow feature goal1")
+    h.say("/feature goal1")
     h.wait_prompt("dev", 1)
-    h.say("/workflow feature goal2")
+    h.say("/feature goal2")
     h.wait_prompt("dev", 2)
     assert_true(vim.tbl_isempty(h.g.topics), "neither run creates channel bots")
 
@@ -466,7 +467,7 @@ run_test("workflow: an unexecutable provider is refused before any step is poste
     local providers = vim.deepcopy(config.options.providers)
     providers.mock_codex.cmd = { "/nowhere/missing-codex" }
     t.with_stubs(config.options, { providers = providers }, function()
-      refused(h, "/workflow feature mock_codex:reviewer x", "missing-codex")
+      refused(h, "/feature mock_codex:reviewer x", "missing-codex")
       assert_true(#h.g.messages == 0 and vim.tbl_isempty(h.g.topics), "nothing posted")
     end)
   end)
@@ -492,25 +493,25 @@ run_test("workflow: goals with /add or @mentions never call channel bots, while 
   }
   with_workflows({ plain = { steps = { one } }, later = later }, function(h)
     -- Step 1 omits {goal}, step 2 uses {goal}: invalid #r99 in step 2 must not leak step 1.
-    refused(h, "/workflow later see #r99", "there is no answer #r99")
+    refused(h, "/later see #r99", "there is no answer #r99")
     assert_true(#h.g.messages == 0 and vim.tbl_isempty(h.g.topics), "step 1 not leaked on missing #r99")
 
     -- Channel bot `a` exists; a workflow goal containing `/add ...`, `@all`, `@a` must NOT touch channel bots.
     h.say("/add mock_claude:a hello")
     h.wait_prompt("a", 1)
     h.done("a", "FIRST_ANSWER")
-    h.say("/workflow plain fix:\n/add mock_codex:b\ncheck @all and @a")
+    h.say("/plain fix:\n/add mock_codex:b\ncheck @all and @a")
     has(h.wait_prompt("a", 2), "/add mock_codex:b\ncheck @all and @a")
     assert_true(vim.tbl_count(h.g.topics) == 1 and h.g.topics.b == nil, "goal /add did not create channel bot b")
     h.done("a", "INTERNAL_DONE")
 
     -- Recalled #r1 is rejected before step 1 runs.
-    local ans_msg = h.g.messages[2]
-    assert_true(ans_msg.id == 1, "first answer id")
+    local ans_msg = h.g:_answer(1)
+    assert_true(ans_msg ~= nil and ans_msg.id == 1, "first answer id")
     assert_true(h.g:recall({ ans_msg }), "recalled #r1")
     local before_msgs = #h.g.messages
     h.notes = {}
-    h.say("/workflow later see #r1")
+    h.say("/later see #r1")
     h.noted("the answer #r1 was recalled")
     assert_true(#h.g.messages == before_msgs and #h.g._tasks == 0 and h.g.topics.b == nil, "step 1 not leaked on recalled #r1")
 
@@ -519,7 +520,7 @@ run_test("workflow: goals with /add or @mentions never call channel bots, while 
     h.wait_prompt("a", 3)
     h.done("a", "VALID_ANSWER")
     local valid_id = h.g.messages[#h.g.messages].id
-    h.say("/workflow later see #r" .. valid_id)
+    h.say("/later see #r" .. valid_id)
     h.wait_prompt("a", 4)
     h.done("a", "STEP_ONE_DONE")
     has(h.wait_prompt("b", 1), "VALID_ANSWER")
@@ -603,20 +604,22 @@ end
 
 run_test("workflow: deepresearch lets only checked claims into the report", function()
   with_workflows({}, function(h)
-    h.say("/workflow deepresearch compare A and B")
+    h.say("/deepresearch compare A and B")
     has(h.wait_prompt("planner", 1), "compare A and B")
     assert_true(vim.tbl_isempty(h.g.topics), "deepresearch adds no channel bots")
     assert_true(bot_of(h, "planner").provider == "mock_agy" and bot_of(h, "writer").provider == "mock_agy", "provider of the workflow")
     h.done("planner", 'Sure:\n```json\n{"questions": ["What is A?", "What is {B}?", " "]}\n```')
     h.lacks("1. What is A?")
-    h.v:goto_task(vim.iter(vim.tbl_values(h.g.turn_of)):find(function(task) return task.name == "planner" end))
-    h.has("1. What is A?")
-    h.lacks('"What is A?"')
+    local card = next(h.g.cards) and h.g.cards[next(h.g.cards)] or nil
+    local planner = card and vim.iter(card.steps):find(function(step) return step.agent == "planner" end)
+    assert_true(planner and planner.task and planner.task.output and planner.task.output:find("1. What is A?", 1, true) ~= nil, vim.inspect(planner))
+    assert_true(not planner.task.output:find('"What is A?"', 1, true), planner.task.output)
     local prompt = h.wait_prompt("research1", 1)
     has(prompt, '<question-json>\n"What is A?"')
     assert_true(not prompt:find("What is {B}?", 1, true) and not prompt:find("compare A and B", 1, true), "only its own question:\n" .. prompt)
     h.wait_prompt("research2", 1)
-    h.has("Skipped: the plan has 2 questions")
+    local research3 = card and vim.iter(card.steps):find(function(step) return step.agent == "research3" end)
+    assert_true(research3 and research3.task and research3.task.detail == "Skipped: the plan has 2 questions", vim.inspect(research3))
     h.done("research1", claims("one", "two", "three"))
     assert_true(not h.prompts.verifier1, "waits for all")
     h.done("research2", claims("four"))
@@ -645,11 +648,13 @@ end)
 
 run_test("workflow: deepresearch goes on without a failed agent, asks once for the right form, and survives a restart", function()
   with_workflows({}, function(h)
-    h.say("/workflow deepresearch compare A and B")
+    h.say("/deepresearch compare A and B")
     h.wait_prompt("planner", 1)
     h.finish.planner({ message = "mock disconnect" }, nil)
     has(h.wait_prompt("research1", 1), '<question-json>\n"compare A and B"')
-    h.has("Skipped: the plan has 1 question")
+    local card = next(h.g.cards) and h.g.cards[next(h.g.cards)] or nil
+    local research2 = card and vim.iter(card.steps):find(function(step) return step.agent == "research2" end)
+    assert_true(research2 and research2.task and research2.task.detail == "Skipped: the plan has 1 question", vim.inspect(research2))
     h.done("research1", "Here is what I found.")
     has(h.wait_prompt("research1", 2), "does not have the form")
     h.done("research1", claims("one", "two"))
@@ -676,7 +681,7 @@ run_test("workflow: deepresearch goes on without a failed agent, asks once for t
     finished(h, "deepresearch", 4, 8)
 
     -- Nothing to report needs no agent, and recalled answers leave no data behind.
-    h.say("/workflow deepresearch nothing to find")
+    h.say("/deepresearch nothing to find")
     h.wait_prompt("planner", 1)
     h.done("planner", '{"questions": ["Q"]}')
     h.wait_prompt("research1", 1)
@@ -728,6 +733,7 @@ run_test("deepresearch: limits, broken answers and the final report", function()
 end)
 
 run_test("workflow: a run is one card with a line for each step, open questions, and the last answer", function()
+  t.with_live_mode(function()
   with_workflows({}, function(h)
     local function count(part)
       return select(2, h.text():gsub(vim.pesc(part), ""))
@@ -738,7 +744,7 @@ run_test("workflow: a run is one card with a line for each step, open questions,
       assert_true(vim.fn.search(pattern, "cW") > 0, "no line " .. pattern .. " in:\n" .. h.text())
     end
     h.say("before")
-    h.say("/workflow feature add --json")
+    h.say("/feature add --json")
     h.wait_prompt("dev", 1)
     assert_true(count("## You") == 2 and count("add --json") == 1, h.text())
     h.lacks("## dev")
@@ -791,17 +797,19 @@ run_test("workflow: a run is one card with a line for each step, open questions,
     vim.api.nvim_buf_delete(h.v.buf, { force = true })
     vim.wait(30)
     h.open()
-    h.has("## You\nadd --json\n\n▸ ")
+    h.has("## You\n/feature add --json\n\n▸ ")
     h.has("DID IT")
     h.has("▸ feature · 3/3 · 0s")
     h.lacks("NO PROBLEM")
     h.lacks("Add or update tests")
   end)
+  end)
 end)
 
 run_test("workflow: the card is in sight again after a permission request that was longer than the window", function()
+  t.with_live_mode(function()
   with_workflows({}, function(h)
-    h.say("/workflow feature add --json")
+    h.say("/feature add --json")
     h.wait_prompt("dev", 1)
     h.v:focus_prompt(false)
     h.v:render_now()
@@ -816,9 +824,11 @@ run_test("workflow: the card is in sight again after a permission request that w
     vim.cmd("redraw")
     assert_true(vim.fn.line("w0") == before and h.v:is_cursor_in_prompt(), "scrolled back: " .. vim.fn.line("w0") .. ", before " .. before)
   end)
+  end)
 end)
 
 run_test("workflow: ]e finds a failed agent in a collapsed card", function()
+  t.with_live_mode(function()
   with_workflows({}, function(h)
     h.say("/add mock_claude:a,mock_codex:b")
     h.say("@a one\n@b two")
@@ -832,6 +842,7 @@ run_test("workflow: ]e finds a failed agent in a collapsed card", function()
     h.v:jump("error", 1)
     local line = vim.api.nvim_get_current_line()
     assert_true(line:match("^b ") ~= nil, "at the line of b: " .. line .. "\n" .. h.text())
+  end)
   end)
 end)
 
@@ -886,7 +897,7 @@ end)
 run_test("workflow: design sends assets to a read-only critic and feedback to the original designer", function()
   with_workflows({}, function(h)
     local goal = "Model a desk lamp and export GLB"
-    h.say("/workflow design mock_agy:designer " .. goal)
+    h.say("/design mock_agy:designer " .. goal)
     local brief = h.wait_prompt("designer", 1)
     has(brief, goal)
     has(brief, "acceptance criteria")
@@ -903,12 +914,12 @@ run_test("workflow: design sends assets to a read-only critic and feedback to th
     h.done("designer", "FINAL ASSETS")
     assert_true(#h.g._tasks == 0, "design finished")
 
-    h.say("/workflow design a chair")
+    h.say("/design a chair")
     h.wait_prompt("designer", 3)
     h.done("designer", "NO RENDERER\nVerdict: blocked")
     assert_true(#h.g._tasks == 0 and #h.prompts.critic == 1, "nothing to judge")
     for i, verdict in ipairs({ "ok", "blocked" }) do
-      h.say("/workflow design a table")
+      h.say("/design a table")
       h.wait_prompt("designer", 3 + i)
       h.done("designer", "Verdict: ready")
       h.wait_prompt("critic", 1 + i)
@@ -923,7 +934,7 @@ run_test("workflow: plan ends with the plan, and changes it only for findings", 
     local function last()
       return h.g.messages[#h.g.messages]
     end
-    h.say("/workflow plan add --json")
+    h.say("/plan add --json")
     has(h.wait_prompt("planner", 1), "You have read-only access")
     assert_true(h.member("planner").driver._sandbox == "read-only", "planner sandbox")
     h.done("planner", "PLAN A\nVerdict: ready")
@@ -932,7 +943,7 @@ run_test("workflow: plan ends with the plan, and changes it only for findings", 
     finished(h, "plan", 3, 3)
     assert_true(#h.prompts.planner == 1 and last().from == "plan" and last().text:find("PLAN A", 1, true), h.text())
 
-    h.say("/workflow plan add --yaml")
+    h.say("/plan add --yaml")
     h.wait_prompt("planner", 2)
     h.done("planner", "PLAN B\nVerdict: ready")
     h.wait_prompt("reviewer", 2)
@@ -942,14 +953,14 @@ run_test("workflow: plan ends with the plan, and changes it only for findings", 
     assert_true(last().text == "PLAN C" and #h.g._tasks == 0, h.text())
 
     for i, verdict in ipairs({ "simple", "blocked" }) do
-      h.say("/workflow plan rename x")
+      h.say("/plan rename x")
       h.wait_prompt("planner", 3 + i)
       h.done("planner", "PLAN D\nVerdict: " .. verdict)
       assert_true(#h.g._tasks == 0 and #h.prompts.reviewer == 2, "no review if " .. verdict)
     end
 
     -- Without a verdict the planner is asked once, and then the plan is reviewed.
-    h.say("/workflow plan rename y")
+    h.say("/plan rename y")
     h.wait_prompt("planner", 6)
     h.done("planner", "PLAN E")
     has(h.wait_prompt("planner", 7), "does not have the form")
@@ -963,7 +974,7 @@ end)
 run_test("workflow: review of a small change takes one call", function()
   with_workflows({}, function(h)
     for i, verdict in ipairs({ "clean", "findings" }) do
-      h.say("/workflow review the uncommitted changes")
+      h.say("/review the uncommitted changes")
       has(h.wait_prompt("reader", i), "the uncommitted changes")
       assert_true(h.member("reader").driver._sandbox == "read-only", "sandbox")
       h.done("reader", "SMALL REVIEW " .. i .. "\nVerdict: " .. verdict)
@@ -985,7 +996,7 @@ run_test("workflow: review divides a large change, and checks only what the revi
     ---@param n integer
     ---@param given table<string, string>
     local function start(n, given)
-      h.say("/workflow review the uncommitted changes")
+      h.say("/review the uncommitted changes")
       h.wait_prompt("reader", n)
       local lines = { "git diff HEAD" }
       for _, name in ipairs(reviewers) do
@@ -1037,7 +1048,10 @@ run_test("workflow: review divides a large change, and checks only what the revi
       h.finish[name]({ message = "mock disconnect" }, nil)
     end
     t.wait_for(function() return #h.g._tasks == 0 end, 1000, "all reviewers failed")
-    h.has("Skipped: no reviewer gave an answer")
+    local last_run = h.g:workflow_runs()[#h.g:workflow_runs()]
+    local last_card = h.g.cards[last_run.id]
+    local verifier = last_card and vim.iter(last_card.steps):find(function(step) return step.agent == "verifier" end)
+    assert_true(verifier and verifier.task and verifier.task.detail == "Skipped: no reviewer gave an answer", vim.inspect(verifier))
     assert_true(#h.prompts.verifier == 1, "nobody to check")
   end)
 end)
@@ -1045,7 +1059,7 @@ end)
 run_test("workflow: review goes on without parts if the reader fails or does not name them", function()
   with_workflows({}, function(h)
     for i = 1, 2 do
-      h.say("/workflow review the uncommitted changes")
+      h.say("/review the uncommitted changes")
       h.wait_prompt("reader", i)
       if i == 1 then
         h.finish.reader({ message = "mock disconnect" }, nil)
@@ -1116,7 +1130,7 @@ local copying = {
 
 run_test("workflow: agents with fork start with copies of a session, and do not get again what is in it", function()
   with_workflows(copying, function(h)
-    h.say("/workflow copies x")
+    h.say("/copies x")
     has(h.wait_prompt("reader", 1), 'You are "reader" in the channel')
     h.done("reader", "READER ANSWER")
     local id = h.member("reader").session_id
@@ -1153,7 +1167,7 @@ run_test("workflow: a fork without a session that fits starts with a new one, wh
   local other = vim.deepcopy(copying)
   other.copies.agents = { a = { model = "small" } }
   with_workflows(other, function(h)
-    h.say("/workflow copies mock_claude:b x")
+    h.say("/copies mock_claude:b x")
     h.wait_prompt("reader", 1)
     h.done("reader", "READER ANSWER")
     is_new(h, "a", true) -- another model
@@ -1164,7 +1178,7 @@ run_test("workflow: a fork without a session that fits starts with a new one, wh
   end)
   other.copies.agents = { a = { provider = "mock_codex", role = "developer" }, b = { effort = "low" } }
   with_workflows(other, function(h)
-    h.say("/workflow copies x")
+    h.say("/copies x")
     h.wait_prompt("reader", 1)
     h.done("reader", "READER ANSWER")
     is_new(h, "a", true) -- another role
@@ -1175,7 +1189,7 @@ run_test("workflow: a fork without a session that fits starts with a new one, wh
     vim.wait(30)
   end)
   with_workflows(copying, function(h)
-    h.say("/workflow copies x")
+    h.say("/copies x")
     h.wait_prompt("reader", 1)
     h.finish.reader({ message = "mock disconnect" }, nil)
     is_new(h, "a", false)
@@ -1185,7 +1199,7 @@ run_test("workflow: a fork without a session that fits starts with a new one, wh
   end)
   -- A custom command of claude cannot copy its session.
   with_workflows(copying, function(h)
-    h.say("/workflow copies mock_claude:reader mock_claude:a x")
+    h.say("/copies mock_claude:reader mock_claude:a x")
     h.wait_prompt("reader", 1)
     h.member("reader"):_on_event({ type = "session", session_id = "cl-1" })
     h.done("reader", "READER ANSWER")
@@ -1195,7 +1209,7 @@ run_test("workflow: a fork without a session that fits starts with a new one, wh
   end)
   -- The CLI refuses. The mock of agy does not list the session.
   with_workflows(copying, function(h)
-    h.say("/workflow copies mock_agy:reader mock_agy:a x")
+    h.say("/copies mock_agy:reader mock_agy:a x")
     h.wait_prompt("reader", 1)
     h.done("reader", "READER ANSWER")
     is_new(h, "a", true)
@@ -1216,7 +1230,7 @@ run_test("workflow: fork reuses the session when explicit model or effort matche
     config.options.providers.mock_codex.model = "gpt-5"
     config.options.roles.reviewer.effort = "high"
     local ok, err = pcall(function()
-      h.say("/workflow copies x")
+      h.say("/copies x")
       h.wait_prompt("reader", 1)
       h.done("reader", "READER ANSWER")
       local id = h.member("reader").session_id
@@ -1238,7 +1252,7 @@ end)
 run_test("workflow: recalling what the source of a fork has read ends the copies too", function()
   with_workflows(copying, function(h)
     h.say("SECRET note")
-    h.say("/workflow copies x")
+    h.say("/copies x")
     has(h.wait_prompt("reader", 1), "SECRET note")
     h.done("reader", "READER ANSWER")
     assert_true(not h.wait_prompt("a", 1):find("SECRET", 1, true), "it is in the copy already")
@@ -1259,7 +1273,7 @@ end)
 
 run_test("workflow: a fork that has not started yet copies the session also after a restart", function()
   with_workflows(copying, function(h)
-    h.say("/workflow copies x")
+    h.say("/copies x")
     h.wait_prompt("reader", 1)
     h.done("reader", "READER ANSWER")
     h.wait_prompt("a", 1)
@@ -1285,13 +1299,13 @@ run_test("workflow: a fork is refused where it cannot work", function()
     twice = { steps = { { agent = "a", prompt = "x" }, { agent = "b", prompt = "x" }, { agent = "a", fork = "b", after = "b", prompt = "x" } } },
     agents = { agents = { a = { fork = "b" } }, steps = { { agent = "a", prompt = "x" } } },
   }, function(h)
-    refused(h, "/workflow order x", "has a fork of a, which is not in its after")
-    refused(h, "/workflow twice x", "which only its first step can have")
-    refused(h, "/workflow agents x", "cannot set fork for agent a")
+    refused(h, "/order x", "has a fork of a, which is not in its after")
+    refused(h, "/twice x", "which only its first step can have")
+    refused(h, "/agents x", "cannot set fork for agent a")
   end)
 end)
 
-run_test("workflow: summaries, completion, picker, and health check", function()
+run_test("workflow: summaries, completion, goal dialog, and health check", function()
   with_workflows({}, function(h)
     assert_true(vim.deep_equal(workflows.names(), { "bugfix", "deepresearch", "design", "feature", "plan", "review" }), vim.inspect(workflows.names()))
     assert_true(
@@ -1300,36 +1314,47 @@ run_test("workflow: summaries, completion, picker, and health check", function()
     )
 
     local got
-    require("huddle.completion").get_completions(h.g, "/workflow de", 0, 12, function(res) got = res end)
+    require("huddle.completion").get_completions(h.g, "/de", 0, 3, function(res) got = res end)
     assert_true(got ~= nil, "completion response")
     local items = {}
     for _, item in ipairs(got.items) do
       items[item.label] = item
     end
     for _, name in ipairs({ "deepresearch", "design" }) do
-      local item = items[name]
+      local item = items["/" .. name]
       assert_true(item ~= nil, "missing completion item: " .. name)
-      assert_true(item.textEdit.newText == name .. " ", name .. " newText")
-      assert_true(type(item.labelDetails and item.labelDetails.description) == "string" and item.labelDetails.description ~= "", name .. " description")
-      assert_true(item.documentation and item.documentation.value == workflows.summary(name), name .. " summary doc")
+      assert_true(item.textEdit.newText == "/" .. name .. " ", name .. " newText")
+      has(item.documentation.value, workflows.get(name).description)
+      has(item.documentation.value, workflows.summary(name))
     end
 
-    local picked_labels = {}
+    require("huddle.completion").get_completions(h.g, "/st", 0, 3, function(res) got = res end)
+    local stats_item = vim.iter(got.items):find(function(item) return item.label == "/stats" end)
+    assert_true(stats_item ~= nil and stats_item.textEdit.newText == "/stats" and stats_item.labelDetails == nil, "stats takes no argument")
+    require("huddle.completion").get_completions(h.g, "/stats de", 0, 9, function(res) got = res end)
+    assert_true(#got.items == 0, "no workflow argument completion for /stats")
+    local help = table.concat(require("huddle.channel_commands").help_lines(), "\n")
+    assert_true(help:find("/stats ", 1, true) ~= nil and not help:find("/stats [workflow]", 1, true), "help lists /stats without workflow argument")
+
+    -- Without a goal, the command asks for it, and keeps the providers that were chosen.
     t.with_stubs(vim.ui, {
-      select = function(list, opts, cb)
-        for _, name in ipairs(list) do
-          picked_labels[name] = opts.format_item(name)
-        end
-        cb("design")
-      end,
+      input = function(_, cb) cb("a chair") end,
     }, function()
-      h.say("/workflow")
-      t.wait_for(function() return picked_labels.design ~= nil end, 1000, "workflow picker")
+      h.say("/design mock_agy:designer")
+      has(h.wait_prompt("designer", 1), "a chair")
     end)
-    has(picked_labels.deepresearch or "", workflows.summary("deepresearch"))
-    has(picked_labels.design or "", workflows.summary("design"))
-    assert_true(h.v:get_prompt_text() == "/workflow design ", vim.inspect(h.v:get_prompt_text()))
-    h.v:clear_prompt()
+    assert_true(h.running("designer").provider == "mock_agy", "chosen provider")
+    h.has("## You\n/design mock_agy:designer a chair")
+    h.g:cancel()
+    h.finish.designer(nil, { stop_reason = "cancelled" })
+
+    -- A command takes providers too, before or after its options.
+    h.say("/review mock_agy:reader scope:branch races")
+    has(h.wait_prompt("reader", 1), "All changes since the merge base with the main branch\nraces")
+    assert_true(h.running("reader").provider == "mock_agy", "chosen provider of a command")
+    h.has("## You\n/review mock_agy:reader scope:branch races")
+    h.g:cancel()
+    h.finish.reader(nil, { stop_reason = "cancelled" })
 
     local health_errors = {}
     t.with_stubs(vim.health, {
@@ -1353,7 +1378,7 @@ run_test("workflow: keeps URL goals, enforces read-only roles, retries, re-runs,
   }
   with_workflows({ checked = checked }, function(h)
     local goal = "https://example.com/study verify the 50% claim"
-    h.say("/workflow checked " .. goal)
+    h.say("/checked " .. goal)
     local p1 = h.wait_prompt("researcher", 1)
     has(p1, goal)
     has(p1, 'Your role in this channel is "researcher".\nYou have read-only access')
@@ -1384,7 +1409,7 @@ run_test("workflow: keeps URL goals, enforces read-only roles, retries, re-runs,
     assert_true(#h.g._tasks == 0 and vim.tbl_isempty(h.g.topics), "finished with no channel bots")
 
     -- Re-running creates no channel bots and allows overriding providers directly.
-    h.say("/workflow checked mock_agy:researcher mock_claude:factchecker compare APIs")
+    h.say("/checked mock_agy:researcher mock_claude:factchecker compare APIs")
     has(h.wait_prompt("researcher", 3), "compare APIs")
     assert_true(h.running("researcher").provider == "mock_agy", "overridden researcher provider")
     h.done("researcher", "API NOTES")
@@ -1400,7 +1425,7 @@ end)
 run_test("workflow: design uses default designer and read-only critic, passes edited files, retries failures, and re-runs", function()
   with_workflows({}, function(h)
     local goal = "设计一个 SaaS 产品的登录页面，100% 响应式"
-    h.say("/workflow design " .. goal)
+    h.say("/design " .. goal)
     local d1 = h.wait_prompt("designer", 1)
     has(d1, goal)
     assert_true(d1:find("Your role in this channel", 1, true) == nil, "designer has no role header")
@@ -1440,7 +1465,7 @@ run_test("workflow: design uses default designer and read-only critic, passes ed
     assert_true(#h.g._tasks == 0, "design finished")
 
     -- Re-running creates no channel bots.
-    h.say("/workflow design 制作一张产品宣传海报")
+    h.say("/design 制作一张产品宣传海报")
     has(h.wait_prompt("designer", 3), "制作一张产品宣传海报")
     assert_true(vim.tbl_isempty(h.g.topics), "no channel bots on design re-run")
     h.g:cancel()
@@ -1488,16 +1513,16 @@ run_test("workflow: design read-only fallback, the provider of a workflow, disab
       end
     end
     t.with_stubs(config.options.workflows.deepresearch, { provider = "nope" }, function()
-      refused(h, "/workflow deepresearch q", "has the unknown provider nope")
+      refused(h, "/deepresearch q", "has the unknown provider nope")
     end)
 
     -- Disabling a role refuses only the workflow that depends on it.
     t.with_stubs(config.options.roles, { researcher = false }, function()
-      refused(h, "/workflow deepresearch q", "there is no role researcher")
+      refused(h, "/deepresearch q", "there is no role researcher")
       assert_true(workflows.get("design") ~= nil, "design unaffected by disabled researcher role")
     end)
     t.with_stubs(config.options.roles, { critic = false }, function()
-      refused(h, "/workflow design b", "there is no role critic")
+      refused(h, "/design b", "there is no role critic")
       assert_true(workflows.get("deepresearch") ~= nil, "deepresearch unaffected by disabled critic role")
     end)
 
@@ -1505,9 +1530,9 @@ run_test("workflow: design read-only fallback, the provider of a workflow, disab
     h.say("/add mock_codex:planner")
     h.say("/add mock_claude:designer role:critic")
     h.say("/add mock_codex:critic")
-    h.say("/workflow deepresearch q1")
+    h.say("/deepresearch q1")
     h.wait_prompt("planner", 1)
-    h.say("/workflow design d1")
+    h.say("/design d1")
     h.wait_prompt("designer", 1)
     assert_true(vim.tbl_count(h.g.topics) == 3, "only the 3 channel bots exist in topics")
 
@@ -1516,12 +1541,12 @@ run_test("workflow: design read-only fallback, the provider of a workflow, disab
   end)
 
   with_workflows({ deepresearch = false }, function(h)
-    refused(h, "/workflow deepresearch q", "there is no workflow deepresearch")
+    refused(h, "/deepresearch q", "unknown command /deepresearch")
     assert_true(not vim.tbl_contains(workflows.names(), "deepresearch") and workflows.get("design") ~= nil, "only deepresearch disabled")
   end)
 
   with_workflows({ design = false }, function(h)
-    refused(h, "/workflow design b", "there is no workflow design")
+    refused(h, "/design b", "unknown command /design")
     assert_true(not vim.tbl_contains(workflows.names(), "design") and workflows.get("deepresearch") ~= nil, "only design disabled")
   end)
 end)
@@ -1533,7 +1558,7 @@ run_test("workflow: internal bots stay out of channel roster, winbar, after:, /r
     assert_true(vim.tbl_count(h.g.topics) == 2, "2 channel bots")
 
     -- Start feature workflow (internal `dev` on mock_claude with role developer, internal `reviewer` on mock_codex with role reviewer).
-    h.say("/workflow feature build parser")
+    h.say("/feature build parser")
     h.wait_prompt("dev", 1)
     local wf_dev_key = next(h.g._running)
     assert_true(wf_dev_key ~= "dev" and wf_dev_key:find(":dev$", 1, false) ~= nil, "internal key: " .. tostring(wf_dev_key))
@@ -1582,9 +1607,9 @@ run_test("workflow: internal bots stay out of channel roster, winbar, after:, /r
     local tasks = h.g:task_list()
     assert_true(#tasks == 1 and tasks[1].name == "helper" and tasks[1].status == "idle", vim.inspect(tasks))
 
-    -- `/reply #r2` on a workflow answer refuses without mentioning a channel bot, and works when mentioning `@helper`.
+    -- `/reply #rN` on a workflow answer refuses without mentioning a channel bot, and works when mentioning `@helper`.
     local wf_answer = h.g.messages[#h.g.messages]
-    assert_true(wf_answer.from == "feature" and wf_answer.id == 2, "workflow answer")
+    assert_true(wf_answer.from == "feature" and wf_answer.id ~= nil, "workflow answer")
     refused(h, "/reply #r" .. wf_answer.id .. " explain", "is the result of the workflow feature")
     h.say("/reply #r" .. wf_answer.id .. " @helper summarize this")
     t.wait_for(function() return #(h.prompts.helper or {}) == 2 end, 1000, "reply routed to channel bot")
@@ -1619,7 +1644,7 @@ end)
 
 run_test("workflow: waiting step can be edited and workflow bot log refuses direct prompts", function()
   with_workflows({}, function(h)
-    h.say("/workflow feature add flag")
+    h.say("/feature add flag")
     h.wait_prompt("dev", 1)
     -- Step 2 (reviewer) is queued and editable without needing /add or @mentions.
     local review_msg = h.g.messages[2]
@@ -1655,7 +1680,7 @@ run_test("workflow: recalling a note resets internal workflow sessions across a 
   with_workflows({}, function(h)
     h.say("SECRET_NOTE")
     local note = h.g.messages[1]
-    h.say("/workflow feature build parser")
+    h.say("/feature build parser")
     has(h.wait_prompt("dev", 1), "SECRET_NOTE")
     h.member("dev"):_on_event({ type = "session", session_id = "s-wf-dev" })
     h.done("dev", "PATCH\nVerdict: changed")
@@ -1739,7 +1764,7 @@ run_test("workflow: setup() customizes built-in workflows via agents, custom wor
   })
   local ok, err = pcall(t.with_group, function(h)
     -- 1. Built-in feature keeps its steps while applying agents overrides + role.provider.
-    h.say("/workflow feature add config")
+    h.say("/feature add config")
     local dev_p = h.wait_prompt("dev", 1)
     has(dev_p, "add config")
     has(dev_p, 'Your role in this channel is "developer".')
@@ -1757,7 +1782,7 @@ run_test("workflow: setup() customizes built-in workflows via agents, custom wor
     assert_true(#h.g._tasks == 0, "feature done")
 
     -- 2. Custom workflow rfc resolves providers from role.provider and lets per-run override win.
-    h.say("/workflow rfc caching layer")
+    h.say("/rfc caching layer")
     local arch_p = h.wait_prompt("arch", 1)
     has(arch_p, "Design: caching layer")
     has(arch_p, 'Your role in this channel is "architect".\nYou have read-only access')
@@ -1770,7 +1795,7 @@ run_test("workflow: setup() customizes built-in workflows via agents, custom wor
     h.done("dev", "BUILT")
 
     -- Per-run override beats workflow.agents and role.provider.
-    h.say("/workflow rfc mock_claude:arch mock_agy:dev rate limiter")
+    h.say("/rfc mock_claude:arch mock_agy:dev rate limiter")
     h.wait_prompt("arch", 2)
     assert_true(h.running("arch").provider == "mock_claude", "per-run override arch")
     h.done("arch", "PLAN 2")
@@ -1834,12 +1859,12 @@ run_test("workflow: validates agents table, role.model fallback, and reports con
       },
     },
   }, function(h)
-    refused(h, "/workflow bad_agents_type x", "has agents that are not a table")
-    refused(h, "/workflow unknown_agent x", "configures unknown agent ghost")
-    refused(h, "/workflow bad_agent_entry x", "has invalid settings for agent a")
-    refused(h, "/workflow bad_agent_provider x", "has the unknown provider nope")
-    refused(h, "/workflow bad_agent_role x", "there is no role ghost")
-    refused(h, "/workflow bad_agent_fresh x", "cannot set fresh for agent a")
+    refused(h, "/bad_agents_type x", "has agents that are not a table")
+    refused(h, "/unknown_agent x", "configures unknown agent ghost")
+    refused(h, "/bad_agent_entry x", "has invalid settings for agent a")
+    refused(h, "/bad_agent_provider x", "has the unknown provider nope")
+    refused(h, "/bad_agent_role x", "there is no role ghost")
+    refused(h, "/bad_agent_fresh x", "cannot set fresh for agent a")
 
     -- role.provider + role.model takes precedence over workflow.provider (e.g. deepresearch's default provider).
     t.with_stubs(config.options.roles, {
@@ -1862,7 +1887,7 @@ run_test("workflow: validates agents table, role.model fallback, and reports con
       assert_true(same_steps[1].provider == "mock_claude" and same_steps[1].options.model == "opus", vim.inspect(same_steps[1]))
       assert_true(same_steps[2].provider == "mock_claude" and same_steps[2].options.role == "pinned", vim.inspect(same_steps[2]))
 
-      h.say("/workflow agent_model_wf mock_codex:dev mock_codex:arch build it")
+      h.say("/agent_model_wf mock_codex:dev mock_codex:arch build it")
       h.wait_prompt("dev", 1)
       assert_true(bot_of(h, "dev").provider == "mock_codex", "dev overridden to mock_codex")
       assert_true(bot_of(h, "dev").options.model == nil and bot_of(h, "dev").options.effort == "high", vim.inspect(bot_of(h, "dev").options))
@@ -1924,7 +1949,7 @@ end
 
 run_test("workflow: a failed run has one result, which a retry changes, also after a restart", function()
   with_workflows({}, function(h)
-    h.say("/workflow feature add --json")
+    h.say("/feature add --json")
     h.wait_prompt("dev", 1)
     h.done("dev", "DID IT\nVerdict: changed")
     h.wait_prompt("reviewer", 1)
@@ -1934,7 +1959,7 @@ run_test("workflow: a failed run has one result, which a retry changes, also aft
     assert_true(msg.id == 1 and msg.outcome == "failed", vim.inspect(msg))
     has(msg.text, "The workflow feature failed.\n\n- reviewer: Failed: ")
     has(msg.text, "The last answer, from dev:\n\nDID IT")
-    h.has("▸ feature · 3/3 · failed · ")
+    h.has("## Workflow Summary · #r1")
     assert_true(h.g:set_pinned({ msg }, true), "pinned")
 
     reopen(h)
@@ -1968,14 +1993,14 @@ end)
 
 run_test("workflow: a cancelled run has one result, and goes on with the same id", function()
   with_workflows({}, function(h)
-    h.say("/workflow feature x")
+    h.say("/feature x")
     h.wait_prompt("dev", 1)
     h.say("/cancel dev")
     h.finish.dev(nil, { stop_reason = "cancelled" })
     t.wait_for(function() return #summaries(h) == 1 end, 1000, "result of the cancelled run")
     local msg = summaries(h)[1]
     assert_true(msg.outcome == "cancelled" and vim.startswith(msg.text, "The workflow feature was cancelled."), msg.text)
-    h.has(" · cancelled")
+    h.has("The workflow feature was cancelled.")
     h.say("/retry dev")
     h.wait_prompt("dev", 2)
     h.done("dev", "DONE\nVerdict: unchanged")
@@ -1983,7 +2008,7 @@ run_test("workflow: a cancelled run has one result, and goes on with the same id
     assert_true(summaries(h)[1] == msg and msg.id == 1 and msg.text == "DONE\nVerdict: unchanged", msg.text)
 
     -- Closing Neovim is no end of a run.
-    h.say("/workflow feature y")
+    h.say("/feature y")
     h.wait_prompt("dev", 3)
     reopen(h)
     assert_true(#summaries(h) == 1 and #h.g:paused_tasks() == 3, "paused")
@@ -1998,7 +2023,7 @@ run_test("workflow: only the request and the result are found, offered and recal
     local function find(text)
       return (search.run(h.cwd, assert(search.parse(text))))
     end
-    h.say("/workflow feature add PARSER")
+    h.say("/feature add PARSER")
     h.wait_prompt("dev", 1)
     h.done("dev", "PATCHED\nVerdict: changed")
     h.wait_prompt("reviewer", 1)
@@ -2008,7 +2033,7 @@ run_test("workflow: only the request and the result are found, offered and recal
     assert_true(#results == 1 and results[1].msg.id == 1 and #find("from:feature") == 1, vim.inspect(results))
     results = find("PARSER")
     assert_true(#results == 1, vim.inspect(results))
-    has(results[1].label, "You · /workflow feature add PARSER")
+    has(results[1].label, "You · /feature add PARSER")
     local answers = h.g:answers(10)
     assert_true(#answers == 1 and answers[1].id == 1, vim.inspect(answers))
     assert_true(#h.g:recallable() == 2 and #h.g:pinnable(false) == 1, vim.inspect(h.g:recallable()))
@@ -2032,7 +2057,7 @@ end)
 
 run_test("workflow: recalling the request of a running workflow stops it without a result", function()
   with_workflows({}, function(h)
-    h.say("/workflow feature x")
+    h.say("/feature x")
     h.wait_prompt("dev", 1)
     assert_true(h.g:recall({ h.g.messages[1] }))
     h.finish.dev(nil, { stop_reason = "cancelled" })
@@ -2060,15 +2085,15 @@ run_test("workflow: the result comes from a marked step, one without verdicts, o
     settings = { steps = { { agent = "a", prompt = "x" } }, summary = { agent = "a", role = "reviewer" } },
     noflag = { steps = { { agent = "a", prompt = "x", result = "yes" } } },
   }, function(h)
-    refused(h, "/workflow odd x", "has a summary that is not a table")
-    refused(h, "/workflow extra x", "has a summary with after")
-    refused(h, "/workflow settings x", "only its first step can have")
-    refused(h, "/workflow noflag x", "has a result that is not a boolean")
+    refused(h, "/odd x", "has a summary that is not a table")
+    refused(h, "/extra x", "has a summary with after")
+    refused(h, "/settings x", "only its first step can have")
+    refused(h, "/noflag x", "has a result that is not a boolean")
     local function last()
       return summaries(h)[#summaries(h)]
     end
     for i, name in ipairs({ "marked", "gate" }) do
-      h.say("/workflow " .. name .. " x")
+      h.say("/" .. name .. " x")
       h.wait_prompt("a", i)
       h.done("a", "WORK " .. i)
       h.wait_prompt("b", i)
@@ -2078,7 +2103,7 @@ run_test("workflow: the result comes from a marked step, one without verdicts, o
     end
 
     -- It gets all answers, and goes on without a step that the others did not need.
-    h.say("/workflow summed mock_agy:summary THE GOAL")
+    h.say("/summed mock_agy:summary THE GOAL")
     h.wait_prompt("a", 3)
     h.wait_prompt("b", 3)
     h.done("a", "PART A")
@@ -2094,7 +2119,7 @@ run_test("workflow: the result comes from a marked step, one without verdicts, o
     finished(h, "summed", 3, 4)
     assert_true(last().text == "ALL IN ALL" and #summaries(h) == 3, last().text)
 
-    h.say("/workflow own y")
+    h.say("/own y")
     h.wait_prompt("a", 4)
     h.done("a", "FIRST")
     h.wait_prompt("b", 4)
@@ -2118,12 +2143,11 @@ run_test("workflow: runs of earlier versions keep the ids of their answers", fun
     vim.fn.mkdir(vim.fn.fnamemodify(h.g:path(), ":h"), "p")
     vim.fn.writefile(lines, h.g:path())
     reopen(h)
-    h.has("▸ feature · 2/2")
     h.has("## reviewer · #r2")
     h.has("OLD 2")
     h.lacks("Workflow Summary")
     assert_true(#h.g:resolve_refs("see #r1") == 1 and #h.g:answers(10) == 2, "both can be referred to")
-    h.say("/workflow feature see #r1")
+    h.say("/feature see #r1")
     has(h.wait_prompt("dev", 1), "OLD 1")
     h.done("dev", "NEW\nVerdict: unchanged")
     assert_true(summaries(h)[1].id == 3, "goes on counting")
@@ -2159,7 +2183,7 @@ run_test("workflow: <C-c> in a channel cancels only the latest task or workflow,
     h.wait_prompt("solo", 1)
     sync_cancel("solo")
 
-    h.say("/workflow parallel wf1")
+    h.say("/parallel wf1")
     h.wait_prompt("a", 1)
     h.wait_prompt("b", 1)
     local wf1_keys = {}
@@ -2192,7 +2216,7 @@ run_test("workflow: <C-c> in a channel cancels only the latest task or workflow,
     h.has("The workflow parallel was cancelled.")
 
     -- Case 2: two concurrent workflows on top of solo -> <C-c> on the earlier workflow card cancels only that workflow.
-    h.say("/workflow parallel wf2")
+    h.say("/parallel wf2")
     h.wait_prompt("a", 2)
     h.wait_prompt("b", 2)
     local wf2_id, wf2_keys = nil, {}
@@ -2203,7 +2227,7 @@ run_test("workflow: <C-c> in a channel cancels only the latest task or workflow,
         sync_cancel(key)
       end
     end
-    h.say("/workflow parallel wf3")
+    h.say("/parallel wf3")
     h.wait_prompt("a", 3)
     h.wait_prompt("b", 3)
     local wf3_keys = {}
@@ -2219,7 +2243,7 @@ run_test("workflow: <C-c> in a channel cancels only the latest task or workflow,
     h.text()
     local card_rows = {}
     for i, line in ipairs(vim.api.nvim_buf_get_lines(h.v.buf, 0, -1, false)) do
-      if vim.startswith(line, "▸ parallel ") then
+      if vim.startswith(line, "▸ parallel · ") then
         card_rows[#card_rows + 1] = i
       end
     end
@@ -2255,7 +2279,7 @@ end)
 
 run_test("workflow: a reused agent needs its previous turn even for the summary", function()
   with_workflows({ own = { steps = { { agent = "a", prompt = "{goal}" } }, summary = { agent = "a", prompt = "sum up" } } }, function(h)
-    h.say("/workflow own test")
+    h.say("/own test")
     h.wait_prompt("a", 1)
     local first, summary = h.g._tasks[1], h.g._tasks[2]
     assert_true(summary.deps[1] == first)
@@ -2268,7 +2292,7 @@ end)
 
 run_test("workflow: retry from the result resumes independent paused branches too", function()
   with_workflows({ parallel = { steps = { { agent = "a", prompt = "{goal}" }, { agent = "b", prompt = "check" } } } }, function(h)
-    h.say("/workflow parallel test")
+    h.say("/parallel test")
     h.wait_prompt("a", 1)
     h.wait_prompt("b", 1)
     local id = h.g._tasks[1].msg.workflow.id

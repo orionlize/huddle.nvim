@@ -1,19 +1,19 @@
 ---
 name: huddle-workflow
-description: Design, configure, validate, and test custom huddle.nvim workflows and roles for multi-agent Neovim channels. Use when the user wants to create, customize, or troubleshoot a /workflow pipeline in huddle.nvim.
+description: Design, configure, validate, and test custom huddle.nvim workflows and roles for multi-agent Neovim channels. Use when the user wants to create, customize, or troubleshoot a workflow command (such as /feature) in huddle.nvim.
 argument-hint: [workflow-goal]
 ---
 
 # Building `huddle.nvim` Workflows
 
-Use this skill whenever the user wants to create a new `/workflow <name> <goal>` pipeline, customize a built-in `huddle.nvim` workflow, add custom agent roles, or troubleshoot a workflow definition.
+Use this skill whenever the user wants to create a new `/<name> <goal>` pipeline, customize a built-in `huddle.nvim` workflow, add custom agent roles, or troubleshoot a workflow definition.
 
 ## Procedure
 
 ### 1. Clarify the Workflow Shape
 
 From the user's request, identify:
-- **Workflow name** (short, lowercase; never `stats`, which shadows `/workflow stats`).
+- **Workflow name** (short, lowercase; letters, digits, `-` and `_`: it is also the command `/<name>`, so not that of a channel command such as `stats`, `tasks` or `help`, nor of an entry in `opts.commands`, by default `review`, `plan`, `fix` and `verify`, unless you customize the workflow that it runs).
 - **Stages & topology**:
   - Linear chain (`a → b → c`)
   - Conditional gate / loop (`verdicts` + `when`, e.g. `dev → reviewer → dev`)
@@ -42,7 +42,7 @@ Before writing code, locate where `huddle.nvim` is configured:
 opts = {
   workflows = {
     my_flow = {
-      description = "Short one-line summary shown in /workflow picker and completion",
+      description = "Short one-line summary shown in /help and completion",
       provider = "claude", -- optional default provider for steps; false clears an inherited default
       agents = {           -- optional per-agent overrides (provider, role, model, effort; false clears inherited; never fresh)
         dev = { provider = "codex", role = "developer", effort = "high" },
@@ -64,7 +64,7 @@ opts = {
 | Field | Type | Rules & Behavior |
 | --- | --- | --- |
 | `agent` | `string` (required) | Internal agent name (`<= 60` chars, letters/digits/`-`/`_`, not a provider name, not `all` or `user`). Reusing a name continues that agent's session in the same run. |
-| `prompt` | `string` (required) | Non-empty. `{goal}` expands to the user's text after `/workflow <name>` (`#r12` and `@file` work inside `{goal}`). Answers from `after` are passed automatically; `{goal}` is only included where written. |
+| `prompt` | `string` (required) | Non-empty. `{goal}` expands to the user's text after `/<name>` (`#r12` and `@file` work inside `{goal}`). Answers from `after` are passed automatically; `{goal}` is only included where written. |
 | `after` | `string \| string[]` | Agents of **earlier** steps to wait for (never self, never forward refs). Receives the last complete answer of each listed agent (middle truncated if `> 16 kB`, with log path noted). |
 | `verdicts` | `table<string, string>` | Keys must match `^[a-z][a-z0-9-]*$` (lowercase, no `_`, no trailing `-`); values are plain descriptions. The plugin automatically appends the `Verdict: <name>` instruction to the prompt. |
 | `when` | `table<string, string \| string[]>` | Every key must be in `after`; every verdict must be declared on an earlier step of that agent. Runs if at least one listed agent emitted a matching verdict (or if a verdict is missing/ambiguous); skipped only if all listed agents emitted other verdicts or were skipped. |
@@ -108,7 +108,7 @@ Read-only enforcement caveat: `codex` enforces a `read-only` sandbox, `claude` u
 #### Provider Resolution Order
 
 For each agent's first step:
-1. Per-run CLI override: `/workflow <name> codex:dev claude:reviewer <goal>` (drops any `model` tied to another provider).
+1. Per-run CLI override: `/<name> codex:dev claude:reviewer <goal>` (drops any `model` tied to another provider).
 2. `workflow.agents[agent].provider` or the agent's first step `provider`.
 3. `role.provider` when the role also fixes a `model` (and the step/agent sets no own `model`).
 4. `workflow.provider` (unless `false`).
@@ -283,6 +283,6 @@ After editing the configuration:
 3. Tell the user to restart Neovim to load the new configuration, since the running instance keeps the old `setup()` options (`workflows.get()` does not hot-reload). Unfinished channel tasks are paused by a restart and continue with `/retry`.
 4. After restarting, tell the user to run `:checkhealth huddle` to verify all configured roles and workflows.
 5. Give the exact invocation examples:
-   - Run: `/workflow <name> <goal>`
-   - Override providers for one run: `/workflow <name> codex:<agent> <goal>`
-   - Inspect timing/token stats: `/workflow stats <name>`
+   - Run: `/<name> <goal>`
+   - Override providers for one run: `/<name> codex:<agent> <goal>`
+   - Inspect timing/token stats: `/stats`

@@ -1,4 +1,5 @@
 ---Slash commands about how a channel is shown, found, and kept.
+local channel_meta = require("huddle.channel_meta")
 local channels = require("huddle.channels")
 local group_mod = require("huddle.group")
 local search = require("huddle.search")
@@ -83,6 +84,45 @@ function M.one_line(msg)
   return (msg.from == "user" and "You" or msg.from) .. ": " .. text .. (cut and "..." or "")
 end
 
+---@param cwd string
+---@param name string
+---@param text string "" for nothing
+---@return boolean, string? err
+local function set_about(cwd, name, text)
+  local view = require("huddle.view").find_channel(cwd, name)
+  if view then
+    return view.session:set_about(text)
+  end
+  local about, err = channel_meta.clean_about(text)
+  if not about then
+    return false, err
+  end
+  local path = channel_meta.path(group_mod.log_path(cwd, name))
+  local ok = channel_meta.update(path, function(meta)
+    meta.about = about ~= "" and about or nil
+  end)
+  return ok, not ok and "could not write " .. path or nil
+end
+
+---Let the user say what a channel is about.
+---@param cwd string
+---@param name string
+---@param about? string what it is now
+---@param done? fun() also if the user has cancelled
+function M.ask_about(cwd, name, about, done)
+  vim.ui.input({ prompt = string.format("What #%s is about: ", name), default = about or "" }, function(text)
+    if text then
+      local ok, err = set_about(cwd, name, text)
+      if not ok then
+        util.notify(err or "could not save this", vim.log.levels.WARN)
+      end
+    end
+    if done then
+      done()
+    end
+  end)
+end
+
 ---Commands by name. `home` is the view of the channel, `rest` what follows the command. `later` runs a function when the
 ---prompt has been cleared.
 ---@type table<string, fun(home: huddle.View, rest: string, later: fun(fn: fun())): boolean, string?>
@@ -93,8 +133,19 @@ M.commands = {}
 M.REPLACED = {
   bots = "/tasks lists the agents too",
   resume = "/retry also continues paused tasks",
+  workflow = "each workflow is a command of its own, such as /feature goal; /help lists them, and /stats compares their runs",
   star = "channels are listed by when they were last used",
 }
+
+function M.commands.about(home, rest, later)
+  if rest ~= "" then
+    return home.session:set_about(rest)
+  end
+  later(function()
+    M.ask_about(home._cwd, home._channel, home.session.about)
+  end)
+  return true
+end
 
 function M.commands.focus(home, rest, later)
   local name, err
@@ -134,9 +185,9 @@ end
 ---Commands in the order of /help. What they do is in the list for completion.
 local HELP_SECTIONS = {
   { "Agents", { "add", "focus", "context", "reset", "remove" } },
-  { "Tasks", { "workflow", "tasks", "cancel", "retry" } },
+  { "Tasks", { "tasks", "cancel", "retry", "stats" } },
   { "Messages", { "reply", "search", "pin", "unpin", "recall" } },
-  { "Channels", { "channel", "fork", "handoff", "rename", "clear", "archive", "restore" } },
+  { "Channels", { "channel", "about", "fork", "handoff", "rename", "clear", "archive", "restore" } },
   { "Help", { "help" } },
 }
 
@@ -173,6 +224,14 @@ function M.help_lines()
       local entry = entries[name]
       return { "/" .. name .. (entry.argument_hint and " " .. entry.argument_hint or ""), entry.description }
     end, part[2]))
+  end
+  local bot_commands = require("huddle.bot_commands")
+  local bots = bot_commands.list_valid()
+  if #bots > 0 then
+    section("Workflows and Bot commands", vim.tbl_map(function(cmd)
+      local hint = bot_commands.argument_hint(cmd)
+      return { "/" .. cmd.name .. (hint and " " .. hint or ""), cmd.description or "" }
+    end, bots))
   end
   section("In a message", HELP_SYNTAX)
   return lines
@@ -235,37 +294,16 @@ function M.commands.search(home, rest, later)
   return true
 end
 
-function M.commands.workflow(home, rest, later)
-  local only = (rest .. " "):match("^stats%s+(%S*)%s*$")
-  if only and not vim.tbl_contains(workflows.names(), "stats") then
-    local lines, err = workflows.stats(home.session, only ~= "" and only or nil)
-    if not lines then
-      return false, err
-    end
-    later(function()
-      show_scratch("Workflows in #" .. home._channel .. " · q closes", lines)
-    end)
-    return true
-  end
+function M.commands.stats(home, rest, later)
   if rest ~= "" then
-    return workflows.run(home.session, rest)
-  elseif #workflows.names() == 0 then
-    return false, "there is no workflow; define one under workflows in setup()"
+    return false, "/stats takes no arguments; it compares all workflow runs"
+  end
+  local lines, err = workflows.stats(home.session)
+  if not lines then
+    return false, err
   end
   later(function()
-    vim.ui.select(workflows.names(), {
-      prompt = "Workflow",
-      format_item = function(name)
-        local description = (workflows.get(name) or {}).description
-        return string.format("%s — %s%s", name, description and description .. " · " or "", workflows.summary(name))
-      end,
-    }, function(name)
-      if name and not home._closed then
-        home:show()
-        home:append_prompt_text("/workflow " .. name .. " ")
-        home:focus_prompt(true)
-      end
-    end)
+    show_scratch("Workflows in #" .. home._channel .. " · q closes", lines)
   end)
   return true
 end

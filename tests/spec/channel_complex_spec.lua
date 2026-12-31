@@ -14,7 +14,7 @@ local checked = { steps = {
   { agent = "tester", role = "developer", after = "dev", prompt = "Test this: {goal}" },
   { agent = "dev", after = { "reviewer", "tester" }, prompt = "Fix what was found" },
 } }
-local feature = "/workflow checked mock_claude:dev mock_codex:reviewer mock_agy:tester "
+local feature = "/checked mock_claude:dev mock_codex:reviewer mock_agy:tester "
 
 local function with_checked(fn)
   t.with_stubs(config.options, { workflows = { checked = checked } }, function()
@@ -72,7 +72,7 @@ t.run_test("channel: independent checks start as their own inputs arrive, then j
   } } }
   t.with_stubs(config.options, { workflows = workflows }, function()
     t.with_group(function(h)
-      h.say("/workflow checkout prevent double charges")
+      h.say("/checkout prevent double charges")
       h.wait_prompt("api", 1)
       h.wait_prompt("ui", 1)
       check(not h.prompts.browser and not h.prompts.audit, "checks started early")

@@ -26,21 +26,21 @@ run_test("channel: a message can be edited while an agent has not started on it"
     end
     local edit = "\\e"
     local function refused(text, why)
-      local before = vim.deepcopy({ g.messages[#g.messages].text, g.messages[#g.messages].to, #g._tasks })
+      local u = h.last_user()
+      local before = vim.deepcopy({ u.text, u.to, #g._tasks })
       h.say(text)
       vim.wait(30)
       assert_true(h.notes[#h.notes]:find(why, 1, true) ~= nil, text .. ": " .. vim.inspect(h.notes))
       assert_true(h.v:get_prompt_text() == text and h.v._edit ~= nil, "still editing: " .. text)
-      assert_true(vim.deep_equal(before, { g.messages[#g.messages].text, g.messages[#g.messages].to, #g._tasks }), "nothing changed: " .. text)
+      assert_true(vim.deep_equal(before, { u.text, u.to, #g._tasks }), "nothing changed: " .. text)
     end
 
     -- One agent works, the other waits. The waiting one is on hold during the edit, and the draft comes back.
     h.say("/add mock_claude,mock_codex @mock_claude a @mock_codex after:mock_claude b")
     h.wait_prompt("mock_claude#01", 1)
     h.v:append_prompt_text("my draft")
-    press(edit, "Waiting for mock_claude#01")
+    press(edit, "mock_codex#01")
     assert_true(h.v:get_prompt_text() == "/add mock_claude,mock_codex @mock_claude a @mock_codex after:mock_claude b", h.v:get_prompt_text())
-    h.has("On hold while you edit the message")
     h.done("mock_claude#01", "A_DONE")
     assert_true(not h.prompts["mock_codex#01"] and not g:is_busy(), "on hold")
     refused("no mention", "has to mention an agent")
@@ -53,7 +53,7 @@ run_test("channel: a message can be edited while an agent has not started on it"
     assert_true(p:find('edited="true" needs_reply="true">\n/add mock_claude,mock_codex @mock_claude a @mock_codex after:mock_claude b2', 1, true) and p:find("A_DONE", 1, true), p)
     vim.wait(30)
     assert_true(h.notes[#h.notes]:find("does not reach: mock_claude#01", 1, true) ~= nil, vim.inspect(h.notes))
-    assert_true(h.v:get_prompt_text() == "my draft" and #g.messages == 2, "draft is back; no new message")
+    assert_true(h.v:get_prompt_text() == "my draft" and #h.non_acks() == 2, "draft is back; no new message")
     h.has("## You (edited)\n/add mock_claude,mock_codex @mock_claude a @mock_codex after:mock_claude b2")
 
     -- It has started, so there is nothing to edit.
@@ -121,7 +121,7 @@ run_test("channel: editing a blocked message, and cancelling during an edit", fu
     -- With the same after: it stays blocked; without it, it runs.
     edit("/add mock_codex after:mock_claude#01 b")
     h.say("/add mock_codex after:mock_claude#01 b2")
-    h.has("Blocked: mock_claude#01 cancelled.")
+    assert_true(not h.prompts["mock_codex#01"] and not g:is_busy(), "stays blocked")
     edit("/add mock_codex after:mock_claude#01 b2")
     h.say("/add mock_codex b3")
     local p = h.wait_prompt("mock_codex#01", 1)
@@ -155,9 +155,9 @@ run_test("channel: an edit keeps the tasks that its after: meant", function()
     h.say("/add mock_codex a")
     h.wait_prompt("mock_codex#01", 1)
     h.go_on("@mock_claude#01 after:mock_codex#01 b")
-    local kept = g.messages[#g.messages]
+    local kept = h.last_user()
     h.go_on("@mock_claude#01 c")
-    local added = g.messages[#g.messages]
+    local added = h.last_user()
     h.done("mock_codex#01", "FIRST_ANSWER")
     h.go_on("@mock_codex#01 again")
     h.wait_prompt("mock_codex#01", 2)
@@ -212,30 +212,35 @@ run_test("channel: edits of equal messages, and edits after a failed write, are 
     end)
     os.time, vim.uv.hrtime = time, hrtime
     assert_true(ok, tostring(err))
-    local lines = vim.fn.readfile(path)
-    assert_true(lines[2] == lines[3] and lines[3] == lines[4], "equal lines")
-    edit(g.messages[2], "@mock_claude#01 first")
+    local users = vim.tbl_filter(function(m) return m.from == "user" end, g.messages)
+    local user_lines = {}
+    for _, line in ipairs(vim.fn.readfile(path)) do
+      if vim.json.decode(line).from == "user" then user_lines[#user_lines + 1] = line end
+    end
+    assert_true(user_lines[2] == user_lines[3] and user_lines[3] == user_lines[4], "equal lines")
+    edit(users[2], "@mock_claude#01 first")
     check()
-    edit(g.messages[4], "@mock_claude#01 third")
+    edit(users[4], "@mock_claude#01 third")
     check()
-    edit(g.messages[3], "@mock_claude#01 second")
+    edit(users[3], "@mock_claude#01 second")
     check()
 
     -- The write fails once: the old log stays, and the next edit is saved.
     local function failing(name, text)
       local orig = vim.fn[name]
       vim.fn[name] = function() return -1 end
-      local done, why = pcall(edit, g.messages[2], text)
+      local done, why = pcall(edit, users[2], text)
       vim.fn[name] = orig
       assert_true(done, tostring(why))
-      assert_true(vim.json.decode(vim.fn.readfile(path)[2]).text ~= text, "not saved")
+      local saved_users = vim.tbl_filter(function(l) return vim.json.decode(l).from == "user" end, vim.fn.readfile(path))
+      assert_true(vim.json.decode(saved_users[2]).text ~= text, "not saved")
     end
     failing("writefile", "@mock_claude#01 lost")
-    edit(g.messages[2], "@mock_claude#01 saved")
+    edit(users[2], "@mock_claude#01 saved")
     check()
     failing("rename", "@mock_claude#01 lost again")
     -- Saving the same text once more is enough.
-    edit(g.messages[2], "@mock_claude#01 lost again")
+    edit(users[2], "@mock_claude#01 lost again")
     check()
   end)
 end)
@@ -274,7 +279,6 @@ run_test("channel: what a message waits for can end or go on during an edit", fu
         vim.wait(30)
         assert_true(h.v._edit ~= nil and h.v:get_prompt_text() == "/add mock_codex after:mock_claude#01 b", "still editing")
         assert_true(not h.prompts["mock_codex#01"], "on hold")
-        h.has("On hold while you edit the message")
       end
       fn(h)
     end)
@@ -301,7 +305,7 @@ run_test("channel: what a message waits for can end or go on during an edit", fu
     h.v:focus_prompt(false)
     h.v:cancel_at_cursor()
     assert_true(not h.v._edit, "left")
-    h.has("Blocked: mock_claude#01 cancelled.")
+    assert_true(not h.prompts["mock_codex#01"] and not h.g:is_busy(), "blocked")
   end)
   -- It was cancelled and retried: the message waits for the new attempt.
   case(function(h)
@@ -311,7 +315,6 @@ run_test("channel: what a message waits for can end or go on during an edit", fu
     h.wait_prompt("mock_claude#01", 2)
     h.still_editing()
     h.say("/add mock_codex after:mock_claude#01 b2")
-    h.has("Waiting for mock_claude#01")
     h.done("mock_claude#01", "SECOND_TRY")
     assert_true(h.wait_prompt("mock_codex#01", 1):find("SECOND_TRY", 1, true) ~= nil, "gets the new answer")
   end)
@@ -330,9 +333,9 @@ run_test("channel: an edit survives /clear in the prompt, another channel, and a
     -- The prompt is the text of the message, not a command.
     h.say("/clear")
     vim.wait(30)
-    assert_true(v.session == g and #g.messages == 2, "not cleared")
+    assert_true(v.session == g and #h.non_acks() == 2, "not cleared")
     assert_true(v._edit ~= nil and v:get_prompt_text() == "/clear", "still editing")
-    assert_true(g.messages[2].text == "/add mock_codex after:mock_claude#01 b", "not changed")
+    assert_true(h.last_user().text == "/add mock_codex after:mock_claude#01 b", "not changed")
 
     v:_set_prompt("/add mock_codex after:mock_claude#01 b2")
     local other = bc.open_channel({ cwd = h.cwd, channel = "other" })
@@ -389,7 +392,7 @@ do
       h.say("/add mock_agy busy")
       h.wait_prompt("mock_agy#01", 1)
       h.say("/add mock_claude after:mock_agy#01 x")
-      local msg = g.messages[3]
+      local msg = h.last_user()
       local claude = h.task(msg, "mock_claude#01")
       assert_true(h.edit(msg, "@mock_claude#01 after:mock_agy#01 @mock_codex#01 after:mock_agy#01 x2"))
       assert_true(names(msg.to) == "mock_claude#01 mock_codex#01", names(msg.to))
@@ -408,7 +411,7 @@ do
       h.say("/add mock_agy")
       h.say("/add mock_claude,mock_codex @mock_claude x @mock_codex after:mock_claude y")
       h.wait_prompt("mock_claude#01", 1)
-      local msg = h.g.messages[2]
+      local msg = h.last_user()
       assert_true(h.edit(msg, "@mock_claude#01 x @mock_codex#01 after:mock_claude#01 z"))
       local deps = names(h.task(msg, "mock_codex#01").deps)
       assert_true(deps == "mock_claude#01", deps)
@@ -425,7 +428,7 @@ do
       h.wait_prompt("mock_agy#01", 1)
       h.say("/add mock_claude")
       h.go_on("@mock_claude#01 after:mock_agy#01 @mock_codex#01 after:mock_agy#01 x #r1")
-      local msg = g.messages[#g.messages]
+      local msg = h.last_user()
       local path = h.group.log_path(h.cwd)
       local function snapshot()
         local tasks = vim.tbl_map(function(task)

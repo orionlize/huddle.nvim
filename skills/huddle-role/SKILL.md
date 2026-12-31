@@ -101,7 +101,7 @@ When an agent starts with a role, settings merge from lowest to highest priority
 #### How `role.provider` Interacts with Channels vs. Workflows
 
 - **Channel `/add`**: you always specify the provider explicitly (e.g. `/add codex:cr role:reviewer`). `role.provider` does not pick the provider for `/add`, though it prevents a single-provider `role.model` from leaking to other providers.
-- **Workflow `/workflow`**: when a step has `role = "<name>"` and no explicit CLI, `workflow.agents`, or step `provider`:
+- **Workflow (`/<name>`)**: when a step has `role = "<name>"` and no explicit CLI, `workflow.agents`, or step `provider`:
   - If the role sets both `provider` and `model` (and the step sets no `model`), `role.provider` wins even over `workflow.provider`.
   - Otherwise: `workflow.provider` (unless `false`) → `role.provider` → `review_provider` (if `permission == "read-only"`) or `default_provider`.
 
@@ -190,7 +190,7 @@ opts = {
 }
 ```
 
-> If the user also wants a `/workflow` command that runs this role automatically with `role.provider` (for example `/workflow commit ...`), use the `huddle-workflow` skill to wire up a workflow step referencing `role = "<name>"`.
+> If the user also wants a workflow command that runs this role automatically with `role.provider` (for example `/commit ...`), use the `huddle-workflow` skill to wire up a workflow step referencing `role = "<name>"`.
 
 ### 5. Validate and Hand Off
 

@@ -327,7 +327,7 @@ run_test("threads: a queued reply for others can be edited after the agent of th
     h.say("@b busy")
     h.wait_prompt("b", 1)
     h.say("/reply #r1 @b after:b check it")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     h.say("/remove a")
     assert_true(h.g:begin_edit(msg), "editable")
     local ok, err = h.g:edit_message(msg, "#r1 @b after:b check it TWICE")
@@ -396,7 +396,7 @@ run_test("threads: an edit cannot move a dependency behind its consumer", functi
     h.say("@c start")
     h.wait_prompt("c", 1)
     h.say("@a after:c one\n@b after:a two")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     assert_true(h.g:begin_edit(msg), "editable")
     local ok, err = h.g:edit_message(msg, "@b after:a two\n@a after:c one")
     assert_true(not ok and err:find("put that one first", 1, true), tostring(err))
@@ -451,7 +451,7 @@ run_test("threads: an edit keeps the tasks of an agent apart, and unfinished one
     h.say("@b first")
     h.wait_prompt("b", 1)
     h.say("@a after:b ONE\n@a after:b TWO")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     local before = h.g:_tasks_of(msg)
     assert_true(#before == 2, "two tasks")
     assert_true(h.g:begin_edit(msg), "editable")
@@ -501,7 +501,7 @@ run_test("threads: editing /add into a mention keeps the reviewer sandbox across
     h.say("/add mock_claude:dev start")
     h.wait_prompt("dev", 1)
     h.say("/add mock_codex:rev role:reviewer after:dev check")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     assert_true(h.g:begin_edit(msg))
     assert_true(h.g:edit_message(msg, "@rev after:dev check2"))
     reopen(h)
@@ -543,7 +543,7 @@ run_test("threads: editing after restart reuses a completed review", function()
     h.say(steps .. "fix")
     h.wait_prompt("rev", 1)
     h.wait_prompt("docs", 1)
-    assert_true(h.g:begin_edit(h.g.messages[#h.g.messages]))
+    assert_true(h.g:begin_edit(h.last_user()))
     h.done("docs", "DOCS_DONE")
     h.done("rev", "REVIEW_DONE")
     reopen(h)
@@ -565,7 +565,7 @@ run_test("threads: a queued declaration cannot drop a role used by another turn"
     h.wait_prompt("rev", 1)
     h.done("rev", "reviewed")
     reopen(h)
-    local msg = h.g.messages[2]
+    local msg = h.non_acks()[2]
     assert_true(h.g:begin_edit(msg))
     assert_true(not h.g:edit_message(msg, "@dev other"))
     assert_true(not h.g:edit_message(msg, "/add mock_codex:rev after:dev check"))
@@ -579,7 +579,7 @@ run_test("threads: removing an unused declaration also removes its agent", funct
     h.say("/add mock_claude:dev start")
     h.wait_prompt("dev", 1)
     h.say("/add mock_codex:rev role:reviewer after:dev check")
-    local msg = h.g.messages[2]
+    local msg = h.last_user()
     assert_true(h.g:begin_edit(msg))
     assert_true(h.g:edit_message(msg, "@dev other"))
     assert_true(not h.g.topics.rev and not h.g._threads.rev)
@@ -648,7 +648,7 @@ run_test("threads: a cancelled unsent review cannot take the edited queued revie
     h.say("@dev start")
     h.wait_prompt("dev", 1)
     h.say("@rev after:dev first, @rev after:dev second")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     local tasks = h.g:_tasks_of(msg)
     assert_true(h.g:cancel_task(tasks[1]) and not tasks[1].sent)
     assert_true(h.g:begin_edit(msg))
@@ -666,7 +666,7 @@ run_test("threads: editing out a declaration drops tasks waiting on it in later 
     h.say("@dev start")
     h.wait_prompt("dev", 1)
     h.say("/add mock_codex:rev role:reviewer after:dev check")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     h.say("@other after:rev follow up")
     local waiting = h.g._tasks[#h.g._tasks]
     assert_true(h.g:begin_edit(msg))
@@ -685,7 +685,7 @@ run_test("threads: deleting a declaration after cancelling its task releases blo
     h.say("@dev start")
     h.wait_prompt("dev", 1)
     h.say("/add mock_codex:rev,mock_agy:aux after:dev check")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     h.say("@other after:rev follow up")
     local waiting = h.g._tasks[#h.g._tasks]
     assert_true(h.g:cancel_task(waiting.deps[1]) and waiting.state == "queued")
@@ -741,7 +741,7 @@ end)
 run_test("threads: the log of an agent that an edit has removed refuses commands", function()
   with_group(function(h)
     h.say("/add mock_codex:rev,mock_agy:aux @rev one @aux after:rev two")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     local task = running(h, "rev")[1]
     assert_true(task and not task.sent, "its CLI is still starting")
     h.g:cancel_task(task)

@@ -97,6 +97,31 @@ end
 ---@field model? string
 ---@field effort? string
 
+---@class huddle.CommandOptionConfig
+---@field name string
+---@field description? string
+---@field choices? (string|{ [1]: string, [2]: string })[]
+---@field default? string
+---@field required? boolean
+
+---@class huddle.CommandInputConfig
+---@field description? string
+---@field default? string
+---@field required? boolean
+
+---@class huddle.CommandConfig
+---@field description? string
+---@field workflow? string|false
+---@field agent? string|false
+---@field provider? string|false
+---@field role? string|false
+---@field model? string|false
+---@field effort? string|false
+---@field answer? boolean
+---@field options? huddle.CommandOptionConfig[]
+---@field input? huddle.CommandInputConfig
+---@field prompt string
+
 ---@class huddle.KeymapsConfig
 ---@field send string|false
 ---@field send_insert string|false
@@ -123,6 +148,7 @@ end
 ---@field reply_answer string|false
 ---@field focus_topic string|false
 ---@field refer_answer string|false
+---@field actions string|false
 ---@field next_prompt string|false
 ---@field prev_prompt string|false
 ---@field older_input string|false
@@ -148,7 +174,9 @@ end
 ---@field review_provider string|false provider for the `review` key; false asks each time
 ---@field providers table<string, huddle.ProviderConfig>
 ---@field roles table<string, huddle.RoleConfig|false> by name; false takes out a default one
----@field workflows table<string, huddle.WorkflowConfig|false> for `/workflow`, by name; false takes out a default one
+---@field workflows table<string, huddle.WorkflowConfig|false> by name, which is also their command; false takes out a default one
+---@field commands table<string, huddle.CommandConfig|false> channel Bot slash commands, by name; false takes out a default one
+---@field background_bots boolean when true, agents decide whether complex tasks run in the background (posting an `<ack>` reply) while simple tasks run directly in card mode
 ---@field request_timeout_ms integer
 ---@field render_throttle_ms integer
 ---@field max_tool_output_lines integer
@@ -471,6 +499,48 @@ M.defaults = {
     },
   },
   request_timeout_ms = 60000,
+  background_bots = true,
+  commands = {
+    review = {
+      description = "Review a change with the review workflow",
+      workflow = "review",
+      options = {
+        {
+          name = "scope",
+          description = "What to review",
+          choices = {
+            { "uncommitted", "The uncommitted changes, with new files" },
+            { "branch", "All changes since the merge base with the main branch" },
+          },
+        },
+      },
+      input = {
+        description = "What to review or look for",
+        default = "The uncommitted changes, with new files",
+      },
+      prompt = "{scope}\n{input}",
+    },
+    plan = {
+      description = "Plan a change and review the plan",
+      workflow = "plan",
+      input = { description = "What to plan", required = true },
+      prompt = "{input}",
+    },
+    fix = {
+      description = "Fix what an answer found",
+      agent = "dev",
+      role = "developer",
+      answer = true,
+      prompt = "Check each finding in the referenced answer against the code, fix those that are right, and run the tests that cover them.\n{input}",
+    },
+    verify = {
+      description = "Check an answer against the code",
+      agent = "reviewer",
+      role = "reviewer",
+      answer = true,
+      prompt = "Check the referenced answer against the code. Say what is right, wrong, or cannot be verified.\n{input}",
+    },
+  },
   render_throttle_ms = 32,
   max_tool_output_lines = 40,
   max_tool_output_chars = 4000,
@@ -526,6 +596,7 @@ M.defaults = {
     reply_answer = "<localleader>a",
     focus_topic = "<localleader>z",
     refer_answer = "#",
+    actions = "<localleader>m",
     next_prompt = "]]",
     prev_prompt = "[[",
     older_input = "<C-p>",
@@ -555,6 +626,33 @@ function M.get_provider(name)
     provider_name = M.options.default_provider
   end
   return provider_name, M.options.providers[provider_name]
+end
+
+---What a slash command of a channel comes from. Each workflow is a command, unless `commands` has its name.
+---@param name string
+---@return "command"|"workflow"|nil
+function M.command_source(name)
+  local command = (M.options.commands or {})[name]
+  if type(command) == "table" then
+    return "command"
+  elseif command ~= false and type((M.options.workflows or {})[name]) == "table" then
+    return "workflow"
+  end
+end
+
+---@return string[]
+function M.command_names()
+  local names = {}
+  for _, defs in ipairs({ M.options.commands or {}, M.options.workflows or {} }) do
+    for name in pairs(defs) do
+      if type(name) == "string" and M.command_source(name) then
+        names[name] = true
+      end
+    end
+  end
+  names = vim.tbl_keys(names)
+  table.sort(names)
+  return names
 end
 
 ---@return string[]

@@ -265,8 +265,6 @@ run_test("retry: a failed task runs again, and so does what was dropped because 
     local p = h.wait_prompt("a", 2)
     has(p, "that attempt ended early (failed)")
     has(p, 'needs_reply="true"')
-    h.has("tried again below")
-    h.has("Waiting for a\n")
     h.has("HALF")
     h.done("a", "FIXED")
     has(h.wait_prompt("b", 1), ">\nFIXED\n")
@@ -315,11 +313,10 @@ run_test("retry: cancelled, recalled, and removed agents, and an edit after a re
     g:cancel_task(g._running.a)
     h.finish.a(nil, { stop_reason = "cancelled" })
     vim.wait(40)
-    h.has("Blocked: a cancelled")
+    h.has("Cancelled after")
     refused(h, "/retry", "except what you cancelled")
     h.say("/retry a")
     h.wait_prompt("a", 2)
-    h.has("Waiting for a\n")
     -- The message is still editable for b, and the edit sees the new task of a.
     local msg = g.messages[1]
     assert_true(g:begin_edit(msg), "editable")
@@ -362,7 +359,7 @@ run_test("retry: a CLI that does not start, with its queue", function()
     h.done("dev", "ONE")
     has(h.wait_prompt("dev", 2), "second")
     h.done("dev", "TWO")
-    h.lacks("Not run")
+    assert_true(#g:retryable() == 0, "all retried")
   end)
 end)
 
@@ -383,14 +380,13 @@ run_test("resume: unfinished tasks come back paused after a restart, with what t
 
     reopen(h)
     assert_true(#h.g._tasks == 3 and not h.g:is_busy() and vim.tbl_isempty(h.prompts), "nothing runs by itself")
-    h.has("Interrupted when Neovim was closed. /retry continues it")
     h.has("Not finished when Neovim was closed: a, b, c.")
     h.has("Failed: Prompt failed: boom")
     assert_true(#h.g:retryable() == 1, "the failed one can be retried")
     assert_true(h.g:channel_info().agents[1].status == "paused", "winbar")
     -- Still there if it is closed without a decision.
     reopen(h)
-    h.has("Interrupted when Neovim was closed")
+    h.has("Not finished when Neovim was closed: a, b, c.")
 
     -- Other work of a paused agent is not held up.
     h.go_on("@a aside")
@@ -476,7 +472,7 @@ run_test("resume: blocked and failed tasks, answers saved at the last moment, ed
     h.wait_prompt("a", 2)
     h.say("@b after:a six")
     reopen(h)
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     assert_true(h.g:begin_edit(msg) and h.g:edit_message(msg, "@b SIX"), "an edit resumes it")
     has(h.wait_prompt("b", 1), "SIX")
     h.done("b", "B6")
@@ -591,10 +587,10 @@ run_test("answers keep their duration and files after a restart", function()
     local m = h.g.members.a
     m:_append_block({ id = "ch1", kind = "changes", files = { { path = "x.lua", file = h.cwd .. "/x.lua", items = {}, added = 1, removed = 0, note = "written" } } })
     h.done("a", "DONE")
-    local took = h.g.messages[2].took
-    assert_true(type(took) == "string", vim.inspect(h.g.messages[2]))
+    local took = h.g.messages[#h.g.messages].took
+    assert_true(type(took) == "string", vim.inspect(h.g.messages[#h.g.messages]))
     reopen(h)
-    local task = h.g._items[2].task
+    local task = h.g._items[#h.g._items].task
     assert_true(task.took == took and task.files[1].path == "x.lua", vim.inspect(task))
     assert_true(#require("huddle.changes").quickfix_items(task.files) == 1, "quickfix")
   end)

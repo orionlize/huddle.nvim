@@ -1,4 +1,5 @@
 ---The channels of a directory as files: the last message of each, and the archive.
+local channel_meta = require("huddle.channel_meta")
 local group_mod = require("huddle.group")
 
 local M = {}
@@ -25,6 +26,30 @@ function M.is_said(msg)
   return type(msg) == "table" and type(msg.text) == "string" and group_mod.is_public(msg)
 end
 
+---@param messages huddle.GroupMessage[]
+---@return huddle.GroupMessage? the last thing that was said
+function M.last_said(messages)
+  for i = #messages, 1, -1 do
+    if M.is_said(messages[i]) then
+      return messages[i]
+    end
+  end
+end
+
+---Channels that the user has described. They are kept also without a message.
+---@param cwd string
+---@return string[] names, except the main one
+function M.described(cwd)
+  local out, dir = {}, channel_dir(cwd)
+  for file, kind in vim.fs.dir(dir) do
+    local name = kind == "file" and file:match("^(.*)%.meta%.json$")
+    if name and channel_meta.load(dir .. "/" .. file).about then
+      out[#out + 1] = decode(name)
+    end
+  end
+  return out
+end
+
 ---The last message in a log. Only the end of the file is read, unless there is none in it.
 ---@param path string
 ---@return huddle.GroupMessage?
@@ -44,7 +69,7 @@ function M.last_message(path)
       return msg
     end
   end
-  return from > 0 and vim.iter(group_mod.load_messages(path)):filter(M.is_said):last() or nil
+  return from > 0 and M.last_said((group_mod.load_messages(path))) or nil
 end
 
 ---@class huddle.ArchivedChannel
@@ -86,6 +111,11 @@ function M.restore(cwd, archived, name)
   local ok, err = vim.uv.fs_rename(archived.path, path)
   if not ok then
     return false, "could not restore: " .. tostring(err)
+  end
+  -- Without an id, all its answers count as read.
+  local meta = channel_meta.path(archived.path)
+  if channel_meta.replace(channel_meta.path(path), { about = channel_meta.load(meta).about }) then
+    vim.uv.fs_unlink(meta)
   end
   if name ~= archived.name then
     -- The sessions of its agents know the old name.

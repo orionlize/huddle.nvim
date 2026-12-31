@@ -173,6 +173,18 @@ local function with_group(fn)
     local text = h.text()
     assert_true(text:find(part, 1, true) == nil, "unexpected: " .. part .. "\nin:\n" .. text)
   end
+  function h.last_user()
+    for i = #h.g.messages, 1, -1 do
+      if h.g.messages[i].from == "user" then
+        return h.g.messages[i]
+      end
+    end
+  end
+  function h.non_acks(messages)
+    return vim.tbl_filter(function(msg)
+      return not h.group.is_ack(msg)
+    end, messages or h.g.messages)
+  end
   local ok, err = pcall(function()
     h.open()
     fn(h)
@@ -201,8 +213,27 @@ local function with_stubs(target, overrides, fn)
   if not ok then error(err, 0) end
 end
 
+---Press keys in the open channel panel, on the line of a channel.
+---@param key string
+---@param name? string channel to go to first
+local function in_panel(key, name)
+  local panel = assert(require("huddle.channel_panel").current, "the channel panel is not open")
+  assert_true(vim.api.nvim_get_current_win() == panel.win, "the cursor is in the panel")
+  for i, entry in ipairs(panel.list) do
+    if entry.name == name then
+      vim.api.nvim_win_set_cursor(panel.win, { 2 * i - 1, 0 })
+    end
+  end
+  vim.api.nvim_feedkeys(vim.keycode(key), "xt", false)
+end
+
+local function with_live_mode(fn)
+  return with_stubs(require("huddle.config").options, { background_bots = false }, fn)
+end
+
 return {
   root = root,
+  in_panel = in_panel,
   mock_cli = mock_cli,
   log_file = log_file,
   assert_true = assert_true,
@@ -212,4 +243,5 @@ return {
   summary = summary,
   with_group = with_group,
   with_stubs = with_stubs,
+  with_live_mode = with_live_mode,
 }

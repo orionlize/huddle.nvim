@@ -10,6 +10,7 @@ local run_test = t.run_test
 local with_group = t.with_group
 
 run_test("channel: notes, mentions, shared history, queueing, restore, and clear", function()
+  t.with_live_mode(function()
   with_group(function(h)
     h.show_answers()
     local group, g = h.group, h.g
@@ -97,9 +98,11 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     h.say("/clear")
     assert_true(#archives() == 2, "an archive is never overwritten")
   end)
+  end)
 end)
 
 run_test("channel: agents show one status line, then their output; the rest is in their log", function()
+  t.with_live_mode(function()
   with_group(function(h)
     local g = h.g
     h.say("/add mock_claude fix it")
@@ -170,6 +173,7 @@ run_test("channel: agents show one status line, then their output; the rest is i
     h.finish["mock_claude#01"]({ message = "boom" }, nil)
     vim.wait(30)
     h.has("Failed: Prompt failed: boom")
+  end)
   end)
 end)
 
@@ -309,7 +313,7 @@ run_test("channel: # on a title refers to the answer", function()
 
     -- A draft is continued.
     h.v:_set_prompt("/add mock_codex check")
-    local text = press("^## mock_claude#01", "#please<Esc>")
+    local text = press("^## mock_claude#01 · #r1", "#please<Esc>")
     assert_true(text == "/add mock_codex check #r1 please", text)
     vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "xt", false)
     assert_true(vim.api.nvim_get_current_line():find("^## mock_claude#01") ~= nil, "should go back: " .. vim.api.nvim_get_current_line())
@@ -319,7 +323,7 @@ run_test("channel: # on a title refers to the answer", function()
 
     -- Not in a quoted line, where it would not count.
     h.v:_set_prompt("> call it Foo")
-    text = press("^## mock_claude#01", "#no<Esc>")
+    text = press("^## mock_claude#01 · #r1", "#no<Esc>")
     assert_true(text == "> call it Foo\n\n#r1 no", text)
 
     -- Elsewhere the keys are the usual commands, with their count.
@@ -396,7 +400,7 @@ run_test("channel: <localleader>a on a title replies in a small window, and @ is
     -- It is queued, since the session is busy.
     press("<localleader>a?<CR>")
     h.has("@mock_claude#01 #r1 and then?")
-    h.has("Queued")
+    assert_true(#h.g._tasks == 2, "queued behind running task")
 
     -- Recalling an answer prevents opening the reply popup on it, also after reopening the channel.
     h.done("mock_claude#01", "BECAUSE")
@@ -622,7 +626,7 @@ run_test("channel: a quote sent from a log does not mention anyone", function()
     log:append_prompt_text("> @mock_claude did this\n\nwhy?")
     log:submit()
     h.wait_prompt("mock_codex#01", 2)
-    local msg = g.messages[#g.messages]
+    local msg = h.last_user()
     assert_true(vim.deep_equal(msg.to, { "mock_codex#01" }), vim.inspect(msg))
     assert_true(msg.text == "@mock_codex#01\n> @mock_claude did this\n\nwhy?", msg.text)
     assert_true(not g.members["mock_claude#01"], "claude should not start")
@@ -732,7 +736,7 @@ run_test("channel: mentions around code still count", function()
     local log = h.v._logs[h.g.members["mock_claude#01"]]
     log:append_prompt_text("~~~ text\n@mock_codex\n~~~\nexplain")
     log:submit()
-    assert_true(#h.g.messages == 2 and not h.g.members["mock_codex#01"], "code in a log prompt must not start agents")
+    assert_true(#h.non_acks() == 2 and not h.g.members["mock_codex#01"], "code in a log prompt must not start agents")
 
     -- No agents are offered for an `after:` in code.
     local function offered(line, above)
@@ -962,16 +966,17 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
       h.say("remember the tabs")
       h.say("/add mock_claude:dev fix it")
       h.wait_prompt("dev", 1)
+      h.member("dev"):_on_event({ type = "assistant_delta", text = "<ack>I'll look into this.</ack>" })
       local info = h.g:channel_info()
       assert_true(info.running == 1 and info.agents[1].status == "running", vim.inspect(info))
-      vim.fn.search("^Thinking", "w")
+      vim.fn.search("^## dev · #a1", "w")
       h.v:_update_hint()
-      shows("<C%-c> cancel[^\n]*live · log ↗")
-      assert_true(not screen():find("@ reply", 1, true), "running title must not advertise @ reply")
+      shows("\\m menu · ↵ log · \\a add instruction · <C%-c> cancel[^\n]*#a1 · %d%d:%d%d")
+      assert_true(not screen():find("@ reply", 1, true), "running ack title must not advertise @ reply")
       h.done("dev", ("word "):rep(40) .. "\n\nend")
-      -- The status line is gone, and the cursor is where it was.
-      assert_true(vim.startswith(vim.api.nvim_get_current_line(), "## dev · #r1"), vim.api.nvim_get_current_line())
-      shows("▎ [^\n]*dev %(mock_claude%) +↵ log · # ref · \\a reply · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
+      vim.fn.search("^## dev · #r1", "w")
+      h.v:_update_hint()
+      shows("▎ [^\n]*dev %(mock_claude%) +\\m menu · ↵ log · # ref · \\a reply · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
       assert_true(not screen():find("@ reply", 1, true), "answer title must not advertise @ reply")
       -- Also in the second screen line, and in empty ones.
       shows("\n▎ word word[^\n]*\n▎ word word[^\n]*\n▎ +\n▎ end *\n")
@@ -980,8 +985,13 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
       vim.fn.search("^end", "w")
       h.v:_update_hint()
       assert_true(not screen():find("↵ log", 1, true), "no keys elsewhere")
-      -- In a narrow window the name stays, and details are left out.
+      -- In a narrow window the menu hint stays ahead of other hints, and details fit.
       vim.o.columns = 45
+      vim.fn.search("^## dev · #r1", "w")
+      h.v:_update_hint()
+      shows("dev %(mock_claude%) +\\m menu")
+      vim.fn.search("^end", "w")
+      h.v:_update_hint()
       shows("dev %(mock_claude%) +#r1 · [^\n]*log ↗")
       assert_true(h.g:channel_info().agents[1].status == "idle", "idle")
     end)
@@ -1020,6 +1030,7 @@ run_test("channel: mentions and the like are highlighted, also in the prompt", f
 end)
 
 run_test("channel: is drawn again only when what it shows of an agent changes", function()
+  t.with_live_mode(function()
   with_group(function(h)
     h.say("/add mock_claude one")
     h.wait_prompt("mock_claude#01", 1)
@@ -1070,6 +1081,7 @@ run_test("channel: is drawn again only when what it shows of an agent changes", 
     h.done("mock_claude#01", "all good")
     shows("all good")
     shows("## mock_claude#01 · #r1")
+  end)
   end)
 end)
 

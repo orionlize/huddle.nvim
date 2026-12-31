@@ -52,6 +52,7 @@ local BUILTIN_COMMANDS = {
     { name = "todos", description = "List current todo items", scope = "builtin", source = "builtin" },
   },
   group = {
+    { name = "about", description = "Say what this channel is about; agents do not get it", argument_hint = "[text]", scope = "builtin", source = "builtin" },
     { name = "add", description = "Add an agent in a new topic, with or without a task", argument_hint = "provider[:name] [task]", scope = "builtin", source = "builtin" },
     { name = "cancel", description = "Cancel the task of a topic, or all tasks", argument_hint = "@topic", scope = "builtin", source = "builtin" },
     { name = "channel", description = "Open or create a channel, or list them", argument_hint = "[name]", scope = "builtin", source = "builtin" },
@@ -72,7 +73,7 @@ local BUILTIN_COMMANDS = {
     { name = "tasks", description = "Show the agents, and running, waiting, and failed tasks", scope = "builtin", source = "builtin" },
     { name = "recall", description = "Withdraw an answer or one of your messages, also from the agents' context", argument_hint = "[#r1]", scope = "builtin", source = "builtin" },
     { name = "remove", description = "End the session of an agent and take it out of the channel", argument_hint = "@topic", scope = "builtin", source = "builtin" },
-    { name = "workflow", description = "Give a goal to several agents, step by step as configured", argument_hint = "[name] [provider:agent] goal | stats [name]", scope = "builtin", source = "builtin" },
+    { name = "stats", description = "Compare time, tokens and verdicts of the workflow runs in this channel", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Archive the messages of this channel and give its agents new sessions", scope = "builtin", source = "builtin" },
   },
   codex = {
@@ -135,6 +136,7 @@ end
 ---@field display_name? string
 ---@field description? string
 ---@field argument_hint? string
+---@field steps? string who does what in a workflow
 ---@field path? string
 ---@field scope? string
 ---@field source? string
@@ -657,6 +659,21 @@ function M.get_command_entries(session)
     end
   end
 
+  if adapter == "group" then
+    local bot_commands = require("huddle.bot_commands")
+    for _, cmd in ipairs(bot_commands.list_valid()) do
+      add({
+        name = cmd.name,
+        description = cmd.description,
+        steps = cmd.workflow and require("huddle.workflows").summary(cmd.workflow) or nil,
+        argument_hint = bot_commands.argument_hint(cmd),
+        scope = "bot",
+        source = "bot",
+        is_skill = false,
+      })
+    end
+  end
+
   if adapter == "agy" or adapter == "claude" then
     for _, s in ipairs(M.discover_local_skills(adapter, session.cwd)) do
       add(s)
@@ -923,6 +940,9 @@ local function format_entry_doc(entry)
   end
   if entry.description and entry.description ~= "" then
     parts[#parts + 1] = entry.description
+  end
+  if entry.steps then
+    parts[#parts + 1] = entry.steps
   end
   local meta = {}
   if entry.argument_hint and entry.argument_hint ~= "" then
@@ -1552,43 +1572,87 @@ local function build_channel_items(group, line, row0, col0, around)
   return items
 end
 
----The workflows for a `/workflow name` that the cursor is in.
+---Option names and choices for a Bot command (`/review scope:branch`).
 ---@param line string
 ---@param row0 integer
 ---@param col0 integer
 ---@param around? { above: string[], below: string[] }
----@return table[]? nil if the cursor is not in one
-local function build_workflow_items(line, row0, col0, around)
-  local start = line:sub(1, col0):match("^%s*/workflow%s+()%S*$")
-  if not start or vim.trim(table.concat(around and around.above or {})) ~= "" then
+---@return table[]? nil if the cursor is not in a Bot command's option area
+local function build_bot_command_items(line, row0, col0, around)
+  if vim.trim(table.concat(around and around.above or {})) ~= "" then
     return nil
   end
-  local workflows = require("huddle.workflows")
-  local items = {}
-  local names = workflows.names()
-  local has_stats = not vim.tbl_contains(names, "stats")
-  if has_stats then
-    names[#names + 1] = "stats"
+  local before = line:sub(1, col0)
+  local cmd_name, rest = before:match("^%s*/([%l][%l%d_-]*)%s+(.*)$")
+  if not cmd_name then
+    return nil
   end
-  for i, name in ipairs(names) do
-    local is_stats = has_stats and name == "stats"
-    items[i] = {
-      label = name,
-      filterText = name,
-      kind = get_kinds().Reference,
-      labelDetails = { description = is_stats and "Time, tokens and verdicts of the runs in this channel" or (workflows.get(name) or {}).description },
-      documentation = not is_stats and { kind = "plaintext", value = workflows.summary(name) } or nil,
-      sortText = string.format("!%04d", i),
-      textEdit = {
-        newText = name .. " ",
-        range = {
-          start = { line = row0, character = start - 1 },
-          ["end"] = { line = row0, character = col0 },
+  local bot_commands = require("huddle.bot_commands")
+  local cmd = bot_commands.get(cmd_name)
+  if not cmd or #cmd.options == 0 then
+    return nil
+  end
+  local word = rest:match("%S*$") or ""
+  local done = rest:sub(1, #rest - #word)
+  local given = {}
+  for token in done:gmatch("%S+") do
+    local key = token:match("^([%l][%l%d_-]*):") or token:match("^([%l][%l%d_-]*)：")
+    if not key or not cmd.option_by_name[key] then
+      -- Already inside free text input.
+      return nil
+    end
+    given[key] = true
+  end
+
+  local opt_key, opt_val = word:match("^([%l][%l%d_-]*):(.*)$")
+  if not opt_key then
+    opt_key, opt_val = word:match("^([%l][%l%d_-]*)：(.*)$")
+  end
+  if opt_key then
+    local opt = cmd.option_by_name[opt_key]
+    if not opt or given[opt_key] or not opt.choices then
+      return {}
+    end
+    local items = {}
+    for i, choice in ipairs(opt.choices) do
+      items[i] = {
+        label = choice.name,
+        filterText = choice.name,
+        kind = get_kinds().Reference,
+        labelDetails = choice.text ~= choice.name and { description = choice.text } or nil,
+        sortText = string.format("!%03d", i),
+        textEdit = {
+          newText = choice.name .. " ",
+          range = {
+            start = { line = row0, character = col0 - #opt_val },
+            ["end"] = { line = row0, character = col0 },
+          },
         },
-      },
-    }
+      }
+    end
+    return items
   end
-  return items
+
+  local items = {}
+  for i, opt in ipairs(cmd.options) do
+    if not given[opt.name] and vim.startswith(opt.name, word) then
+      items[#items + 1] = {
+        label = opt.name .. ":",
+        filterText = opt.name .. ":",
+        kind = get_kinds().Reference,
+        labelDetails = opt.description and { description = opt.description } or nil,
+        sortText = string.format("!%03d", i),
+        textEdit = {
+          newText = opt.name .. ":",
+          range = {
+            start = { line = row0, character = col0 - #word },
+            ["end"] = { line = row0, character = col0 },
+          },
+        },
+      }
+    end
+  end
+  return #items > 0 and items or nil
 end
 
 ---@param cwd string
@@ -1681,9 +1745,9 @@ function M.get_completions(session, line, row0, col0, callback, around)
     callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = channels })
     return nil
   end
-  local workflows = home and build_workflow_items(line, row0, col0, around)
-  if workflows then
-    callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = workflows })
+  local bot_cmd = home and build_bot_command_items(line, row0, col0, around)
+  if bot_cmd then
+    callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = bot_cmd })
     return nil
   end
   local add = home and build_add_items(line, row0, col0)

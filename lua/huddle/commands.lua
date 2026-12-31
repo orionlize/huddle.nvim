@@ -507,7 +507,7 @@ local SUBCOMMANDS = {
   },
   next = {
     run = function()
-      view_mod.goto_waiting()
+      view_mod.goto_waiting(chat_cwd())
     end,
   },
   ref = {

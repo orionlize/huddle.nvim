@@ -26,15 +26,13 @@ run_test("channel: each mention opens a topic, and its number continues it", fun
     -- after: takes one agent at a time.
     h.go_on("@mock_claude#1 after:mock_claude#1 third")
     h.say("/add mock_codex after:mock_claude#01,mock_claude#02 check")
-    h.has("Waiting for mock_claude#01, mock_claude#02")
     assert_true(not g.members["mock_claude#03"], "a numbered mention opens nothing")
 
     -- A prompt in the log of a topic continues it.
     local log = h.v._logs[g.members["mock_claude#02"]]
     log:append_prompt_text("more")
     log:submit()
-    assert_true(g.messages[#g.messages].text == "@mock_claude#02 more", g.messages[#g.messages].text)
-    h.has("## mock_claude#02\nQueued")
+    assert_true(h.last_user().text == "@mock_claude#02 more", h.last_user().text)
 
     h.done("mock_claude#02", "SECOND")
     p = h.wait_prompt("mock_claude#02", 2)
@@ -88,8 +86,7 @@ run_test("channel: /add opens agents, and @ only calls those that are there", fu
       local count = #g.messages
       h.notes = {}
       h.say(text)
-      wait_for(function() return #h.notes > 0 end, 1000, "a reason: " .. text)
-      assert_true(h.notes[1]:find(why, 1, true) ~= nil, text .. ": " .. vim.inspect(h.notes))
+      h.noted(why)
       assert_true(#g.messages == count and h.v:get_prompt_text() == text, "nothing should be sent: " .. text)
     end
     refused("@mock_claude x", "there is no mock_claude in this channel yet; /add mock_claude")
@@ -132,7 +129,7 @@ run_test("channel: /add opens agents, and @ only calls those that are there", fu
     assert_true(not vim.tbl_contains(labels("/add mock_claude,"), "mock_claude"), "not twice")
 
     h.say("@mock_claude#01 @mock_codex#01 hi")
-    assert_true(vim.deep_equal(g.messages[#g.messages].to, { "mock_claude#01", "mock_codex#01" }), vim.inspect(g.messages))
+    assert_true(vim.deep_equal(h.last_user().to, { "mock_claude#01", "mock_codex#01" }), vim.inspect(g.messages))
     local p = h.wait_prompt("mock_claude#01", 1)
     h.wait_prompt("mock_codex#01", 1)
     assert_true(p:find('You are "mock_claude#01"', 1, true) and not p:find("/add", 1, true), p)
@@ -140,8 +137,7 @@ run_test("channel: /add opens agents, and @ only calls those that are there", fu
 
     -- With a task, next to an agent that is there. Several lines each have their own after:.
     h.say("/add mock_agy look at it, @mock_claude#01 too\n/add mock_claude after:mock_agy sum up")
-    assert_true(vim.deep_equal(g.messages[#g.messages].to, { "mock_agy#01", "mock_claude#01", "mock_claude#02" }), vim.inspect(g.messages[#g.messages].to))
-    h.has("## mock_claude#02\nWaiting for mock_agy#01\n")
+    assert_true(vim.deep_equal(h.last_user().to, { "mock_agy#01", "mock_claude#01", "mock_claude#02" }), vim.inspect(h.last_user().to))
 
     -- A log has no commands of the channel.
     local log = h.v._logs[g.members["mock_codex#01"]]
@@ -180,7 +176,6 @@ run_test("channel: /add gives an agent a name of its own", function()
     h.g.members["reviewer"]:_on_event({ type = "session", session_id = "s-1" })
     h.done("reviewer", "LOOKED")
     assert_true(h.wait_prompt("评审", 1):find("LOOKED", 1, true) ~= nil, "output of the dependency")
-    h.has("## 评审 · [log](huddle://评审/")
 
     -- Numbers are not used up, names are.
     h.say("/add mock_claude plain")
@@ -197,11 +192,11 @@ run_test("channel: /add gives an agent a name of its own", function()
     h.wait_prompt("reviewer", 3)
     h.done("reviewer", "ok")
     h.say("请@评审看看")
-    assert_true(vim.deep_equal(h.g.messages[#h.g.messages].to, { "评审" }), vim.inspect(h.g.messages[#h.g.messages]))
+    assert_true(vim.deep_equal(h.last_user().to, { "评审" }), vim.inspect(h.last_user()))
     h.wait_prompt("评审", 2)
     -- It has two tasks now, and after: waits for both.
     h.say("/add mock_agy after:评审 sum up")
-    h.has("## mock_agy#01\nWaiting for 评审")
+    h.has("## mock_agy#01\nWaiting for 评审\n")
     h.done("评审", "C2")
     assert_true(not h.prompts["mock_agy#01"], "the first task is not done")
     h.g.members["评审"]:_on_event({ type = "assistant_delta", text = "C1" })
@@ -215,7 +210,7 @@ run_test("channel: /add gives an agent a name of its own", function()
     h.say("/add mock_claude busy")
     h.wait_prompt("mock_claude#02", 1)
     h.say("/add mock_codex:later after:mock_claude#02 a")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     assert_true(h.g:begin_edit(msg), "editable")
     local ok, err = h.g:edit_message(msg, "/add mock_agy:later after:mock_claude#02 a")
     assert_true(not ok and err:find("there is a later", 1, true) ~= nil, tostring(err))
@@ -296,7 +291,7 @@ run_test("channel: /add sets the model and effort of an agent", function()
 
     -- Next to an `after:`, for each line on its own. In the task itself it is only text.
     h.say("/add mock_claude:dev effort:LOW model:opus[1m] look at model:x\n/add mock_codex after:dev effort:high check it")
-    local msg = h.g.messages[#h.g.messages]
+    local msg = h.last_user()
     assert_true(vim.deep_equal(msg.to, { "dev", "mock_codex#01" }), vim.inspect(msg))
     assert_true(vim.deep_equal(options("dev"), { model = "opus[1m]", effort = "low" }), vim.inspect(options("dev")))
     assert_true(vim.deep_equal(options("mock_codex#01"), { effort = "high" }), vim.inspect(options("mock_codex#01")))
@@ -318,11 +313,11 @@ run_test("channel: /add sets the model and effort of an agent", function()
 
     -- An edit changes them as long as the agent has not started.
     h.say("/add mock_codex:later after:mock_claude#01 effort:low a")
-    msg = h.g.messages[#h.g.messages]
+    msg = h.last_user()
     assert_true(h.g:begin_edit(msg) and h.g:edit_message(msg, "/add mock_codex:later after:mock_claude#01 effort:medium a"), "edited")
     assert_true(options("later").effort == "medium" and msg.options.later.effort == "medium", vim.inspect(msg))
     h.say("/add mock_claude:x,mock_agy after:mock_claude#01 y")
-    msg = h.g.messages[#h.g.messages]
+    msg = h.last_user()
     assert_true(h.g:begin_edit(msg), "editable")
     local ok, err = h.g:edit_message(msg, "/add mock_claude:x,mock_agy model:opus after:mock_claude#01 y")
     assert_true(not ok and err:find("one provider", 1, true) ~= nil and options("x") == nil, tostring(err))

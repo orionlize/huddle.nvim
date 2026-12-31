@@ -1,5 +1,6 @@
 ---Roles of channel agents (`/add codex role:reviewer`): instructions, a model and effort, and what the agent may do.
 local config = require("huddle.config")
+local util = require("huddle.util")
 
 local M = {}
 
@@ -22,14 +23,7 @@ M.PERMISSIONS = {
 
 ---@return string[]
 function M.names()
-  local out = {}
-  for name, role in pairs(config.options.roles or {}) do
-    if type(role) == "table" then
-      out[#out + 1] = name
-    end
-  end
-  table.sort(out)
-  return out
+  return (util.definition_names(config.options.roles))
 end
 
 ---@param name string

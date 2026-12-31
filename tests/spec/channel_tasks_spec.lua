@@ -181,7 +181,7 @@ run_test("channel: after: names in a list never start agents", function()
     assert_true(accept("@mock_codex after:typo,@mock_c|", "@mock_claude") == nil, "and no mention")
 
     h.say(accept("/add mock_codex after:,@mock_c|laude go", "mock_claude#01"))
-    assert_true(vim.deep_equal(g.messages[#g.messages].to, { "mock_codex#01" }), "only codex gets a task")
+    assert_true(vim.deep_equal(h.last_user().to, { "mock_codex#01" }), "only codex gets a task")
     h.has("## mock_codex#01\nWaiting for mock_claude#01\n")
     assert_true(not g.members["mock_claude#02"] and not g.members["mock_codex#01"], "nobody should start")
     h.done("mock_claude#01", "WORKED")
@@ -388,7 +388,7 @@ run_test("channel: cancelling one agent leaves others running and blocks only it
     vim.wait(30)
 
     assert_true(not h.prompts["mock_agy#01"], "dependent of cancelled agent must not start")
-    h.has("Blocked: mock_claude#01 cancelled. /retry mock_claude#01 runs it again")
+    h.has("Cancelled after")
     assert_true(g.members["mock_codex#01"]:is_busy(), "unrelated agent should keep running")
 
     h.done("mock_codex#01", "B_DONE")
@@ -402,6 +402,7 @@ run_test("channel: cancelling one agent leaves others running and blocks only it
 end)
 
 run_test("channel: only /retry of a cancelled task releases the tasks blocked by it", function()
+  t.with_live_mode(function()
   with_group(function(h)
     h.show_answers()
     local g = h.g
@@ -499,6 +500,7 @@ run_test("channel: only /retry of a cancelled task releases the tasks blocked by
     wait_for(function() return #g._tasks == 0 end, 5000, "all cancelled")
     h.lacks("Blocked:")
   end)
+  end)
 end)
 
 run_test("channel: /cancel cancels the named tasks", function()
@@ -544,7 +546,7 @@ run_test("channel: /cancel cancels the named tasks", function()
     -- One topic: its next task starts, the others go on.
     h.say("/cancel mock_claude#1")
     h.wait_prompt("mock_claude#01", 2)
-    assert_true(h.v:get_prompt_text() == "" and #g.messages == count, "a command is not a message")
+    assert_true(h.v:get_prompt_text() == "" and not vim.iter(g.messages):any(function(m) return m.from == "user" and m.text:find("^/cancel") end), "a command is not a message")
     assert_true(g.members["mock_codex#01"]:is_busy() and g.members["mock_claude#02"]:is_busy(), "others go on")
 
     -- Several, one by its provider's name only.
@@ -578,7 +580,7 @@ run_test("channel: cancelling a task whose CLI is still starting", function()
     g:cancel_topic("mock_claude#01")
     -- The topic goes on with its next task; what waited for the cancelled one is blocked.
     h.wait_prompt("mock_claude#01", 1)
-    h.has("Blocked: mock_claude#01 cancelled.")
+    h.has("Cancelled after")
     h.done("mock_claude#01", "C_DONE")
     assert_true(not h.prompts["mock_codex#01"], "only a retry releases it")
     h.say("/retry mock_claude#01")
@@ -688,8 +690,9 @@ run_test("channel: out-of-order completion and FIFO queueing on a busy session",
     -- Finish in reverse order.
     h.done("mock_codex#01", "RESP_B")
     h.done("mock_claude#01", "RESP_A")
-    assert_true(g.messages[2].from == "mock_codex#01" and g.messages[2].text == "RESP_B", vim.inspect(g.messages))
-    assert_true(g.messages[3].from == "mock_claude#01" and g.messages[3].text == "RESP_A", vim.inspect(g.messages))
+    local non_acks = h.non_acks()
+    assert_true(non_acks[2].from == "mock_codex#01" and non_acks[2].text == "RESP_B", vim.inspect(g.messages))
+    assert_true(non_acks[3].from == "mock_claude#01" and non_acks[3].text == "RESP_A", vim.inspect(g.messages))
     h.has("## mock_claude#01 · #r2 · [log](")
     h.has("RESP_A")
     h.has("RESP_B")
@@ -754,7 +757,7 @@ run_test("channel: unread messages while busy and truncation preserves task and 
     assert_true(not p:find("CODEX_ANS", 1, true), "answers of other topics are not included: " .. p)
     assert_true(p:find("second", 1, true) ~= nil, p)
     assert_true(not p:find("CLAUDE_ANS", 1, true), "agent should not re-read its own output: " .. p)
-    assert_true(not p:find("first", 1, true), "agent should not re-read already-read task: " .. p)
+    assert_true(not p:find("/add mock_claude first", 1, true), "agent should not re-read already-read task: " .. p)
     h.done("mock_claude#01", "OK")
 
     -- Truncation must keep both the current task and required dependency output.
@@ -816,6 +819,7 @@ run_test("channel: failed startup drops queued work and dependents, then allows 
 end)
 
 run_test("channel: messages to a busy topic are queued, and send_now adds them to its turn", function()
+  t.with_live_mode(function()
   with_group(function(h)
     local steered = {}
     -- What the stubbed CLIs of claude and codex do in a real turn.
@@ -920,9 +924,11 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     h.wait_prompt("other", 2)
     h.done("other", "two")
   end)
+  end)
 end)
 
 run_test("channel: send_now works while the CLI starts, but not during a handoff", function()
+  t.with_live_mode(function()
   with_group(function(h)
     local finish_start = hold_start(h.g)
     local steered = {}
@@ -952,6 +958,7 @@ run_test("channel: send_now works while the CLI starts, but not during a handoff
     h.wait_prompt("dev", 3)
     assert_true(got == "SUMMARY", tostring(got))
     h.done("dev", "ok")
+  end)
   end)
 end)
 

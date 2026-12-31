@@ -1,4 +1,4 @@
----Workflows of a channel (`/workflow feature goal`): messages with their agents and `after:`, written once in the configuration.
+---Workflows of a channel (`/feature goal`): messages with their agents and `after:`, written once in the configuration.
 local config = require("huddle.config")
 local group_mod = require("huddle.group")
 local providers = require("huddle.providers")
@@ -9,14 +9,7 @@ local M = {}
 
 ---@return string[]
 function M.names()
-  local out = {}
-  for name, workflow in pairs(config.options.workflows or {}) do
-    if type(workflow) == "table" then
-      out[#out + 1] = name
-    end
-  end
-  table.sort(out)
-  return out
+  return (util.definition_names(config.options.workflows))
 end
 
 local SUMMARY_PROMPT = [[
@@ -269,6 +262,8 @@ local function default_provider(agent, settings, preferred)
   return nil, string.format("no provider can be started for %s (see :checkhealth huddle)", agent)
 end
 
+M.default_provider = default_provider
+
 ---The steps of a workflow run, each with its resolved internal bot and prompt.
 ---@param group huddle.Group
 ---@param name string
@@ -368,41 +363,41 @@ function M.steps(group, name, goal, chosen)
   return out
 end
 
----Split `feature claude:dev codex:reviewer goal`.
----@param text string
----@return string name, table<string, string> chosen provider by agent, string goal
-function M.parse(text)
-  local name, rest = vim.trim(text):match("^(%S*)%s*(.*)$")
-  local chosen, agents = {}, {}
-  for _, step in ipairs(all_steps(M.get(name) or { steps = {} })) do
-    agents[step.agent] = true
+---The provider that `codex:reviewer` chooses for an agent of a workflow.
+---@param name string
+---@param token string
+---@return string? provider, string? agent nil if it is something else, such as a part of the goal
+function M.parse_provider(name, token)
+  local provider, agent = token:match("^([^%s:]+):(%S+)$")
+  if not provider or type((config.options.providers or {})[provider]) ~= "table" then
+    return nil
   end
-  while true do
-    local provider, agent, after = rest:match("^([^%s:]+):(%S+)%s*(.*)$")
-    if not provider or type((config.options.providers or {})[provider]) ~= "table" or not agents[agent] then
-      return name, chosen, rest
+  for _, step in ipairs(all_steps(M.get(name) or { steps = {} })) do
+    if step.agent == agent then
+      return provider, agent
     end
-    chosen[agent], rest = provider, after
   end
 end
 
 ---@param group huddle.Group
----@param text string what follows `/workflow`
+---@param name string
+---@param goal string
+---@param chosen? table<string, string>
+---@param command? string original user slash command
 ---@return boolean, string? err
-function M.run(group, text)
-  local name, chosen, goal = M.parse(text)
+function M.start(group, name, goal, chosen, command)
   local workflow, err = M.get(name)
   if not workflow then
     return false, err
-  elseif goal == "" then
-    return false, string.format("say what to do: /workflow %s add a --json flag", name)
+  elseif vim.trim(goal or "") == "" then
+    return false, string.format("say what to do: /%s add a --json flag", name)
   end
   local steps
   steps, err = M.steps(group, name, goal, chosen)
   if not steps then
     return false, err
   end
-  return group:run_workflow(steps)
+  return group:run_workflow(steps, command)
 end
 
 ---@param usage? huddle.Usage
@@ -417,16 +412,15 @@ local function usage_parts(usage, secs)
   return parts
 end
 
----What the runs of the workflows in a channel took, for `/workflow stats`.
+---What the runs of the workflows in a channel took, for `/stats`.
 ---@param group huddle.Group
----@param only? string name of a workflow
 ---@return string[]? lines, string? err
-function M.stats(group, only)
+function M.stats(group)
   local runs = vim.tbl_filter(function(run)
-    return run.ran > 0 and (not only or run.name == only)
+    return run.ran > 0
   end, group:workflow_runs())
   if #runs == 0 then
-    return nil, string.format("no answer of %s in this channel yet", only and "the workflow " .. only or "a workflow")
+    return nil, "no answer of a workflow in this channel yet"
   end
   local sums, names = {}, {}
   for _, run in ipairs(runs) do

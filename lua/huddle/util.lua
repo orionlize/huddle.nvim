@@ -612,4 +612,24 @@ function M.extract_command_prefix(cmd)
   return nil, false
 end
 
+---Names of what the user can define by name in the configuration: commands, workflows and roles.
+---@param defs table<any, any>?
+---@return string[] names sorted
+---@return string[] invalid what is wrong with each entry that is left out; `false` only disables a default
+function M.definition_names(defs)
+  local names, invalid = {}, {}
+  for name, def in pairs(defs or {}) do
+    if type(name) ~= "string" then
+      invalid[#invalid + 1] = string.format("[%s] has no name; write it as name = { ... }", tostring(name))
+    elseif type(def) == "table" then
+      names[#names + 1] = name
+    elseif def ~= false then
+      invalid[#invalid + 1] = string.format("%s has to be a table or false, not a %s", name, type(def))
+    end
+  end
+  table.sort(names)
+  table.sort(invalid)
+  return names, invalid
+end
+
 return M

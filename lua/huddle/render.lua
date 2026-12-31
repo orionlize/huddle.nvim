@@ -28,6 +28,7 @@ local hl_autocmd_registered = false
 ---@field anchor_row integer row to jump to
 ---@field step? boolean the line of a step of a workflow
 ---@field title_row? integer row of the title, if the block starts a message
+---@field ack_id? integer id of a Bot ack message (`#a<id>`)
 
 ---@class huddle.AnimTarget
 ---@field row integer
@@ -616,6 +617,7 @@ local function channel_card(session)
       { km.send_now, "send now" },
       { km.recall, "recall" },
       { km.retry, "retry" },
+      { km.actions, "menu" },
     }),
   }
   return card, "#" .. (session.channel or "channel")
@@ -686,7 +688,7 @@ function M.build_transcript(session, opts)
     hints[#hints + 1] = km.select_config .. " config"
   end
   -- A channel has its hints above the prompt.
-  local hint_line = session.is_group and "" or table.concat(hints, " · ")
+  local hint_line = session.is_group and (session.about or "") or table.concat(hints, " · ")
   if opts and opts.focus then
     hint_line = string.format("Only %s, your notes, and warnings · /focus shows all (%d hidden)", opts.focus, #session.blocks - #blocks)
   end
@@ -826,6 +828,8 @@ function M.build_transcript(session, opts)
       end
       if blk.status == "running" then
         parts[#parts + 1] = { "live", "HuddleThinking", drop = 1 }
+      elseif blk.hidden and turn.outcome and turn.outcome ~= "done" then
+        parts[#parts + 1] = { turn.outcome, (turn.outcome == "failed" or turn.outcome == "dropped") and "HuddleError" or "HuddleMuted" }
       elseif blk.hidden and turn.took then
         parts[#parts + 1] = { turn.took, drop = 2 }
       end
@@ -859,6 +863,7 @@ function M.build_transcript(session, opts)
     prev_turn = turn
     local start_row = #lines
     local anchor_row = nil
+    local quote_row, quote_end = nil, nil
 
     if blk.kind == "user" then
       assistant_header_shown = false
@@ -899,7 +904,7 @@ function M.build_transcript(session, opts)
         end
       end
       if blk.workflow then
-        local route = { { "  → ", "HuddleMeta" }, { "/workflow " .. blk.workflow, "HuddlePath" } }
+        local route = { { "  → ", "HuddleMeta" }, { "/" .. blk.workflow, "HuddlePath" } }
         decor[#decor + 1] = { row = hdr_row, col = #"## You", virt_text = route, virt_text_pos = "inline", hl_mode = "combine" }
         used = used + M.chunks_width(route)
       end
@@ -925,6 +930,43 @@ function M.build_transcript(session, opts)
       for row = hdr_row + 1, #lines - 1 do
         hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "HuddleUserLine", behind = true }
       end
+    elseif blk.kind == "ack" then
+      assistant_header_shown = false
+      if prev_kind ~= nil then
+        lines[#lines + 1] = ""
+        start_row = #lines
+      end
+      local hdr_row = #lines
+      title_row = hdr_row
+      local ack_speaker = blk.from or "bot"
+      local ack_topic = channel and channel.topics and channel.topics[ack_speaker]
+      local ack_provider = ack_topic and ack_topic.provider or blk.provider or "agent"
+      local ack_head = "## " .. ack_speaker
+      local ack_ref = blk.ack_id and ("#a" .. blk.ack_id) or nil
+      local line = ack_head .. (ack_ref and (" · " .. ack_ref) or "")
+      lines[#lines + 1] = line
+      local used = title_hl(hdr_row, ack_head, agent_group(ack_speaker), ack_provider, blk.provider and ack_speaker)
+      if #line > #ack_head then
+        replace_text(hdr_row, #ack_head, #line, {})
+      end
+      decor[#decor + 1] = {
+        row = hdr_row,
+        col = #ack_head,
+        virt_text = { { " BOT", "HuddleMeta" } },
+        virt_text_pos = "inline",
+        hl_mode = "combine",
+      }
+      used = used + 4
+      local parts = {}
+      if ack_ref then
+        parts[#parts + 1] = { ack_ref }
+      end
+      if blk.time then
+        parts[#parts + 1] = { clock(blk.time), drop = 2 }
+      end
+      push_text(lines, blk.text or "", true)
+      local room = width - used - 1
+      titles[#titles + 1] = { row = hdr_row, last_row = #lines - 1, block_id = blk.id, meta = join_meta(parts, room), room = room }
     elseif blk.kind == "assistant" or blk.kind == "thought" or blk.kind == "tool_call" or blk.kind == "plan" then
       if not assistant_header_shown then
         assistant_header_shown = true
@@ -941,6 +983,25 @@ function M.build_transcript(session, opts)
         start_row = #lines
       end
       if blk.kind == "assistant" then
+        if not blk.parent_id and turn and turn.result and turn.result.reply_to_ack then
+          local request = channel and channel.message_by_uid and channel:message_by_uid(turn.result.reply_to) or nil
+          if request then
+            local preview = request.recalled and "" or vim.trim((channel.public_text(request) or ""):gsub("%s+", " "))
+            local zh = preview:find("[\228-\233][\128-\191][\128-\191]") ~= nil
+            quote_row = #lines
+            lines[#lines + 1] = zh and "┌ 回复你" or "┌ Reply to you"
+            if preview ~= "" then
+              local cut, was_cut = util.truncate_chars(preview, math.max(20, width - 8))
+              lines[#lines + 1] = "│ " .. (was_cut and (cut .. "...") or cut)
+            end
+            lines[#lines + 1] = "└"
+            quote_end = #lines - 1
+            for row = quote_row, quote_end do
+              hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
+            end
+            lines[#lines + 1] = ""
+          end
+        end
         local row = #lines
         push_text(lines, blk.text or "", true)
         if not blk.parent_id then
@@ -1414,6 +1475,8 @@ function M.build_transcript(session, opts)
     local owner, rail = nil, nil
     if blk.kind == "user" then
       owner, rail = blk, blk.recalled and "HuddleRecalled" or "HuddleUser"
+    elseif blk.kind == "ack" then
+      owner, rail = blk, agent_group(blk.from or "bot")
     elseif blk.kind == "workflow" or blk.kind == "step" then
       owner, rail = "workflow", "HuddleSeparator"
     elseif turn or (blk.kind ~= "notice" and blk.kind ~= "status") then
@@ -1440,6 +1503,9 @@ function M.build_transcript(session, opts)
       anchor_row = anchor_row or start_row,
       title_row = title_row,
       step = step ~= nil or nil,
+      ack_id = blk.ack_id,
+      quote_row = quote_row,
+      quote_end = quote_end,
     }
     if not blk.hidden then
       prev_kind = blk.kind

@@ -86,7 +86,7 @@ run_test("fork: agents go on in copies of their sessions, and the channels are s
     refused(h, h.v, "/fork a b", "a channel name has only")
     refused(h, h.v, "/fork main", "there is a channel main already")
     local c = fork(h, "/fork try", "try")
-    assert_true(#h.g.messages == 5 and h.g._running.cx, "the source is not changed")
+    assert_true(#h.non_acks() == 5 and h.g._running.cx, "the source is not changed")
     assert_true(#c.g._tasks == 0 and #c.g:answers(10) == 3, "answers are copied, tasks are not")
     c.v:render_now()
     has(t.buf_text(c.v.buf), "Forked from #main")
