@@ -19,8 +19,8 @@ for _, file in ipairs(files) do
   dofile(file)
 end
 
-local passed, failed = require("helpers").summary()
-print(string.format("\nSummary: %d passed, %d failed", passed, failed))
-if failed > 0 or passed == 0 then
+local passed, failed, skipped = require("helpers").finish()
+print(string.format("\nSummary: %d passed, %d failed, %d skipped", passed, failed, skipped))
+if failed > 0 or passed + skipped == 0 then
   vim.cmd("cq 1")
 end

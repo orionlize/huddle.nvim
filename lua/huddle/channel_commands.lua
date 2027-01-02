@@ -1,8 +1,10 @@
 ---Slash commands about how a channel is shown, found, and kept.
+local channel_meta = require("huddle.channel_meta")
 local channels = require("huddle.channels")
 local group_mod = require("huddle.group")
 local search = require("huddle.search")
 local util = require("huddle.util")
+local workflows = require("huddle.workflows")
 
 local M = {}
 
@@ -78,14 +80,72 @@ end
 ---@param msg huddle.GroupMessage
 ---@return string
 function M.one_line(msg)
-  local text, cut = util.truncate_chars(vim.trim((msg.text:gsub("%s+", " "))), 60)
-  return (msg.from == "user" and "You" or msg.from) .. ": " .. text .. (cut and "..." or "")
+  local text, cut = util.truncate_chars(vim.trim((group_mod.public_text(msg):gsub("%s+", " "))), 60)
+  return (msg.by or msg.from == "user" and "You" or msg.from) .. ": " .. text .. (cut and "..." or "")
+end
+
+---@param cwd string
+---@param name string
+---@param text string "" for nothing
+---@return boolean, string? err
+local function set_about(cwd, name, text)
+  local view = require("huddle.view").find_channel(cwd, name)
+  if view then
+    return view.session:set_about(text)
+  end
+  local about, err = channel_meta.clean_about(text)
+  if not about then
+    return false, err
+  end
+  local path = channel_meta.path(group_mod.log_path(cwd, name))
+  local ok = channel_meta.update(path, function(meta)
+    meta.about = about ~= "" and about or nil
+  end)
+  return ok, not ok and "could not write " .. path or nil
+end
+
+---Let the user say what a channel is about.
+---@param cwd string
+---@param name string
+---@param about? string what it is now
+---@param done? fun() also if the user has cancelled
+function M.ask_about(cwd, name, about, done)
+  vim.ui.input({ prompt = string.format("What #%s is about: ", name), default = about or "" }, function(text)
+    if text then
+      local ok, err = set_about(cwd, name, text)
+      if not ok then
+        util.notify(err or "could not save this", vim.log.levels.WARN)
+      end
+    end
+    if done then
+      done()
+    end
+  end)
 end
 
 ---Commands by name. `home` is the view of the channel, `rest` what follows the command. `later` runs a function when the
 ---prompt has been cleared.
 ---@type table<string, fun(home: huddle.View, rest: string, later: fun(fn: fun())): boolean, string?>
 M.commands = {}
+
+---Commands that are gone, and what to use instead. Without this they would be sent as messages.
+---@type table<string, string>
+M.REPLACED = {
+  bots = "/tasks lists the agents too",
+  resume = "/retry also continues paused tasks",
+  workflow = "each workflow is a command of its own, such as /feature goal; /help lists them, and /stats compares their runs",
+  star = "channels are listed by when they were last used",
+}
+
+function M.commands.about(home, rest, later)
+  if rest ~= "" then
+    return home.session:set_about(rest)
+  end
+  later(function()
+    M.ask_about(home._cwd, home._channel, home.session.about)
+  end)
+  return true
+end
 
 function M.commands.focus(home, rest, later)
   local name, err
@@ -124,16 +184,16 @@ end
 
 ---Commands in the order of /help. What they do is in the list for completion.
 local HELP_SECTIONS = {
-  { "Agents", { "add", "bots", "focus", "context", "reset", "remove" } },
-  { "Tasks", { "tasks", "cancel", "retry", "resume" } },
+  { "Agents", { "add", "focus", "context", "reset", "remove" } },
+  { "Tasks", { "delegate", "goal", "tasks", "cancel", "retry", "stats" } },
   { "Messages", { "reply", "search", "pin", "unpin", "recall" } },
-  { "Channels", { "channel", "fork", "handoff", "rename", "star", "clear", "archive", "restore" } },
+  { "Channels", { "channel", "about", "fork", "handoff", "rename", "clear", "archive", "restore" } },
   { "Help", { "help" } },
 }
 
 local HELP_SYNTAX = {
-  { "@name task", "Give an agent a task; @all calls every provider" },
-  { "after:name", "Start when that agent has finished, with its answer" },
+  { "@name task", "Start a task in a fresh session. Use /reply #r12 to continue a session" },
+  { "after:name", "Wait for earlier tasks of the named agent and receive their answers" },
   { "#r1", "Refer to an answer, so that the agent gets it" },
   { "role: model: effort:", "Settings of a new agent, after its name in /add" },
   { "text without @name", "A note that the agents see with their next task" },
@@ -165,6 +225,14 @@ function M.help_lines()
       return { "/" .. name .. (entry.argument_hint and " " .. entry.argument_hint or ""), entry.description }
     end, part[2]))
   end
+  local bot_commands = require("huddle.bot_commands")
+  local bots = bot_commands.list_valid()
+  if #bots > 0 then
+    section("Workflows and Bot commands", vim.tbl_map(function(cmd)
+      local hint = bot_commands.argument_hint(cmd)
+      return { "/" .. cmd.name .. (hint and " " .. hint or ""), cmd.description or "" }
+    end, bots))
+  end
   section("In a message", HELP_SYNTAX)
   return lines
 end
@@ -179,25 +247,41 @@ function M.commands.help(_, rest, later)
   return true
 end
 
+---@param verb "delegate"|"goal"
+local function lead_goal(home, verb, rest)
+  local target, goal = rest:match("^(%S+)%s*(.*)$")
+  local name, err = (target or ""):gsub("^@", ""), nil
+  if not vim.list_contains(require("huddle.config").provider_names(), name) then
+    name, err = home.session:one_named(verb, target or "")
+    if not name or name == "all" then
+      return false, err or "/" .. verb .. " takes one agent, which leads the others"
+    end
+  end
+  return home.session:delegate(name, goal, verb == "goal")
+end
+
+function M.commands.delegate(home, rest)
+  return lead_goal(home, "delegate", rest)
+end
+
+function M.commands.goal(home, rest)
+  return lead_goal(home, "goal", rest)
+end
+
 function M.commands.reset(home, rest)
   return home.session:reset_named(rest)
 end
 
-function M.commands.reply(home, rest, later)
+function M.commands.reply(home, rest)
+  local target, body = rest:match("^(%S+)%s+(.+)$")
+  if target and (target:match("^@.+$") or target:match("^#t%d+$")) then
+    return home.session:reply_running(target, body)
+  end
   local id, text = rest:match("^#?r(%d+)%s+(.+)$")
   if not id then
-    return false, "name the answer and write the reply: /reply #r3 what about tabs?"
+    return false, "name the answer or running task: /reply #r3|@name|#t5 text"
   end
-  local ok, err = home.session:reply(tonumber(id), text)
-  if not ok then
-    return false, err
-  end
-  later(function()
-    -- The thread can be far above the prompt.
-    home:show()
-    home:goto_message(home.session.messages[#home.session.messages])
-  end)
-  return true
+  return home.session:reply(tonumber(id), text)
 end
 
 function M.commands.search(home, rest, later)
@@ -231,22 +315,30 @@ function M.commands.search(home, rest, later)
   return true
 end
 
+function M.commands.stats(home, rest, later)
+  if rest ~= "" then
+    return false, "/stats takes no arguments; it shows all goals of /delegate and /goal, and workflow runs"
+  end
+  local lines, err = workflows.stats(home.session)
+  if not lines then
+    return false, err
+  end
+  later(function()
+    show_scratch("Goals and workflows in #" .. home._channel .. " · q closes", lines)
+  end)
+  return true
+end
+
 function M.commands.rename(home, rest)
   local name = group_mod.channel_name(rest)
   if name and name ~= home._channel and M.is_taken(home._cwd, name) then
     return false, "there is a channel " .. name .. " already"
   end
-  local starred = channels.starred(home._cwd)[home._channel]
-  local old = home._channel
   local ok, err = home.session:rename(rest)
   if not ok then
     return false, err
   end
   home:set_channel_name(home.session.channel)
-  if starred then
-    channels.set_starred(home._cwd, old, false)
-    channels.set_starred(home._cwd, home._channel, true)
-  end
   return true
 end
 
@@ -280,18 +372,6 @@ function M.commands.fork(home, rest, later)
       util.notify(string.format("unfinished tasks stay in #%s; #%s has only their messages", home._channel, name), vim.log.levels.INFO)
     end
   end)
-  return true
-end
-
-function M.commands.star(home, rest)
-  if rest ~= "" then
-    return false, "/star takes no arguments; it stars this channel, or takes the star away"
-  end
-  local on = not channels.starred(home._cwd)[home._channel]
-  if not channels.set_starred(home._cwd, home._channel, on) then
-    return false, "could not save the star"
-  end
-  util.notify(string.format("#%s is %s", home._channel, on and "starred: it comes first in the list of channels" or "not starred any more"), vim.log.levels.INFO)
   return true
 end
 

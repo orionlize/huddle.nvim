@@ -129,8 +129,12 @@ end
 ---@return any
 local function redact(val, depth)
   depth = depth or 0
-  if depth > 6 or type(val) ~= "table" then
+  if type(val) ~= "table" then
     return val
+  end
+  if depth > 6 then
+    -- An uninspected table may still contain secrets or a cycle.
+    return "[TRUNCATED]"
   end
   if next(val) == nil then
     if getmetatable(val) == EMPTY_DICT_MT then
@@ -204,6 +208,83 @@ function M.format_tokens(n)
     return string.format("%.1fk", n / 1000)
   end
   return tostring(math.floor(n))
+end
+
+---What agents have used for one or more turns.
+---@class huddle.Usage
+---@field input integer tokens read, with those from the cache
+---@field cached integer the part of `input` that came from the cache
+---@field output integer
+---@field cost? number in USD, as the CLI estimates it; nil if it does not tell
+---@field partial? boolean `cost` is not for all of it
+---@field secs? integer how long it took
+
+local USAGE_COUNTS = { "input", "cached", "output" }
+
+---@param value any such as from a file
+---@return huddle.Usage?
+function M.to_usage(value)
+  if type(value) ~= "table" then
+    return nil
+  end
+  local out = { cost = tonumber(value.cost), partial = value.partial == true or nil, secs = tonumber(value.secs) }
+  for _, key in ipairs(USAGE_COUNTS) do
+    out[key] = math.max(0, tonumber(value[key]) or 0)
+  end
+  return out
+end
+
+---@param a? huddle.Usage
+---@param b? huddle.Usage
+---@return huddle.Usage? sum a new table, or one of the two if the other is nil
+function M.add_usage(a, b)
+  if not a or not b then
+    return a or b
+  end
+  local out = { partial = (a.partial or b.partial or (a.cost == nil) ~= (b.cost == nil)) or nil }
+  for _, key in ipairs(USAGE_COUNTS) do
+    out[key] = a[key] + b[key]
+  end
+  out.cost = (a.cost or b.cost) and (a.cost or 0) + (b.cost or 0) or nil
+  out.secs = (a.secs or b.secs) and (a.secs or 0) + (b.secs or 0) or nil
+  return out
+end
+
+---@param usd number
+---@return string
+function M.format_cost(usd)
+  return string.format(usd >= 0.01 and "$%.2f" or "$%.4f", usd)
+end
+
+---@param secs integer
+---@return string
+function M.format_secs(secs)
+  if secs < 60 then
+    return secs .. "s"
+  elseif secs < 3600 then
+    return string.format("%dm %02ds", math.floor(secs / 60), secs % 60)
+  end
+  return string.format("%dh %02dm", math.floor(secs / 3600), math.floor(secs / 60) % 60)
+end
+
+---Tokens and cost in short, such as "↑5.2k ⟳40.0k ↓1.2k · $0.12". `↑` leaves out what came from the cache (`⟳`), which
+---costs much less. A "+" after the cost says that a part of it has no known cost.
+---@param usage? huddle.Usage
+---@param long? boolean with the time, and "(+40.0k cached)" instead of "⟳40.0k", for places with more room than a title
+---@return string "" if nothing is known
+function M.usage_label(usage, long)
+  local parts = {}
+  if usage and long and usage.secs then
+    parts[#parts + 1] = M.format_secs(usage.secs)
+  end
+  if usage and usage.input + usage.output > 0 then
+    local cached = usage.cached > 0 and string.format(long and " (+%s cached)" or " ⟳%s", M.format_tokens(usage.cached)) or ""
+    parts[#parts + 1] = string.format("↑%s%s ↓%s", M.format_tokens(math.max(0, usage.input - usage.cached)), cached, M.format_tokens(usage.output))
+  end
+  if usage and usage.cost and usage.cost > 0 then
+    parts[#parts + 1] = M.format_cost(usage.cost) .. (usage.partial and "+" or "")
+  end
+  return table.concat(parts, " · ")
 end
 
 ---@param msg string
@@ -482,6 +563,21 @@ function M.extract_command_prefix(cmd)
     return nil, false
   end
 
+  if base == "timeout" or base == "nice" then
+    return nil, false
+  end
+  local function subcommand_prefix(tool, index)
+    if not is_plain_subcommand(tokens[index]) then
+      return nil, false
+    end
+    if RUN_SUBCOMMAND_TOOLS[tool] and tokens[index] == "run" then
+      index = index + 1
+      if not is_plain_subcommand(tokens[index]) then
+        return nil, false
+      end
+    end
+    return table.concat(tokens, " ", 1, index), true
+  end
   if WRAPPER_COMMANDS[base] then
     local second = tokens[2]
     if is_plain_executable(second) then
@@ -492,8 +588,11 @@ function M.extract_command_prefix(cmd)
         end
         return nil, false
       end
-      if SUBCOMMAND_TOOLS[sbase] and is_plain_subcommand(tokens[3]) then
-        return first .. " " .. second .. " " .. tokens[3], true
+      if WRAPPER_COMMANDS[sbase] then
+        return nil, false
+      end
+      if SUBCOMMAND_TOOLS[sbase] then
+        return subcommand_prefix(sbase, 3)
       end
       return first .. " " .. second, true
     end
@@ -504,13 +603,7 @@ function M.extract_command_prefix(cmd)
   end
 
   if SUBCOMMAND_TOOLS[base] then
-    if is_plain_subcommand(tokens[2]) then
-      if RUN_SUBCOMMAND_TOOLS[base] and tokens[2] == "run" and is_plain_subcommand(tokens[3]) then
-        return first .. " " .. tokens[2] .. " " .. tokens[3], true
-      end
-      return first .. " " .. tokens[2], true
-    end
-    return first, true
+    return subcommand_prefix(base, 2)
   end
 
   if is_plain_executable(first) then
@@ -521,6 +614,26 @@ function M.extract_command_prefix(cmd)
     return trimmed, false
   end
   return nil, false
+end
+
+---Names of what the user can define by name in the configuration: commands, workflows and roles.
+---@param defs table<any, any>?
+---@return string[] names sorted
+---@return string[] invalid what is wrong with each entry that is left out; `false` only disables a default
+function M.definition_names(defs)
+  local names, invalid = {}, {}
+  for name, def in pairs(defs or {}) do
+    if type(name) ~= "string" then
+      invalid[#invalid + 1] = string.format("[%s] has no name; write it as name = { ... }", tostring(name))
+    elseif type(def) == "table" then
+      names[#names + 1] = name
+    elseif def ~= false then
+      invalid[#invalid + 1] = string.format("%s has to be a table or false, not a %s", name, type(def))
+    end
+  end
+  table.sort(names)
+  table.sort(invalid)
+  return names, invalid
 end
 
 return M

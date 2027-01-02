@@ -163,15 +163,13 @@ function M.channel_handoff(home, args)
   end
 
   local writer, readers = nil, {}
-  local mentioned, _, _, _, _, broadcast = group_mod.parse_mentions(goal, group:topic_names(), true)
-  for _, mention in ipairs(mentioned) do
-    if group.topics[mention] then
+  for _, mention in ipairs((group_mod.parse_mentions(goal, group:topic_names()))) do
+    if group:takes_only_replies(mention) then
+      return false, group:only_replies(mention)
+    elseif group.topics[mention] then
       writer = writer or mention
     elseif vim.tbl_contains(config.provider_names(), mention) then
-      -- `@all` stands for the providers that can be started.
-      if not broadcast[mention] or providers.resolve(mention, config.options.providers[mention]) then
-        readers[#readers + 1] = mention
-      end
+      readers[#readers + 1] = mention
     else
       return false, "there is no topic " .. mention
     end
@@ -179,7 +177,7 @@ function M.channel_handoff(home, args)
   writer = writer or home:topic_at_cursor()
   if not writer then
     for _, answer in ipairs(group:answers(math.huge)) do
-      writer = writer or (group.topics[answer.from] and answer.from)
+      writer = writer or (not answer.internal and group.topics[answer.from] and answer.from)
     end
   end
   if not writer then
@@ -220,7 +218,7 @@ function M.channel_handoff(home, args)
       target:focus_prompt(false)
     end
     util.notify(string.format("handoff draft ready in #%s: edit it, then send", channel), vim.log.levels.INFO)
-  end)
+  end, group:last_thread(writer))
   if not task then
     return false, err
   end
@@ -277,7 +275,7 @@ local function start_log_handoff(source, provider, goal)
       target:focus_prompt(false)
     end
     util.notify("handoff draft ready: edit it, then send", vim.log.levels.INFO)
-  end)
+  end, source.session.group_key)
   if not task then
     util.notify(err or "failed to request handoff", vim.log.levels.WARN)
     return
@@ -295,7 +293,9 @@ end
 function M.chat_handoff(source, args)
   local err
   if source._log_of then
-    err = source.session.removed and source.session.group_name .. " was removed from the channel" or nil
+    err = source.session.removed and source.session.group_name .. " was removed from the channel"
+      or source.session.workflow_bot and source.session.group_name .. " is an internal workflow agent"
+      or nil
   else
     err = not_ready(source)
   end
@@ -353,10 +353,12 @@ local function start_review(source, provider)
   parts[#parts + 1] = "The user's request was:\n\n" .. quote(request)
   parts[#parts + 1] = "The other agent answered:\n\n" .. quote(answer)
   local cfg = config.options.providers[provider]
+  local permissions = roles.PERMISSIONS["read-only"][cfg.adapter or provider] or {}
   view_mod.open({
     provider = provider,
     cwd = source.session.cwd,
-    overrides = roles.PERMISSIONS["read-only"][cfg.adapter or provider],
+    -- As for a role, a custom command of claude gets the mode too.
+    overrides = vim.tbl_extend("force", permissions, { chosen_options = { permission_mode = permissions.permission_mode } }),
     initial_prompt = table.concat(parts, "\n\n"),
   })
 end
@@ -378,15 +380,16 @@ function M.review()
       util.notify("unknown provider: " .. tostring(provider), vim.log.levels.ERROR)
       return
     end
-    start_review(source, provider)
-    return
+    if config.is_usable(provider) then
+      start_review(source, provider)
+      return
+    end
   end
   local names = vim.tbl_filter(function(name)
-    return name ~= source.session.provider_name
-      and providers.resolve(name, config.options.providers[name]) ~= nil
-  end, config.provider_names())
+    return name ~= source.session.provider_name and config.is_usable(name)
+  end, config.selected_providers())
   if #names == 0 then
-    util.notify("no other provider is available; set review_provider in setup()", vim.log.levels.WARN)
+    util.notify("no other provider is available; select one with :Huddle provider, or set review_provider in setup()", vim.log.levels.WARN)
     return
   end
   if #names == 1 then

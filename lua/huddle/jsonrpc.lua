@@ -45,10 +45,11 @@ function M.new(opts)
       end
     end,
     on_exit = function(code, signal)
-      self:_fail_all_pending(string.format("CLI process exited (code=%d, signal=%d)", code, signal))
+      local failure = self:_fail_all_pending(string.format("CLI process exited (code=%d, signal=%d)", code, signal))
       if self._opts.on_exit then
         self._opts.on_exit(code, signal)
       end
+      if failure then error(failure, 0) end
     end,
   })
 
@@ -66,8 +67,9 @@ function JsonRpcClient:is_running()
 end
 
 function JsonRpcClient:stop()
-  self:_fail_all_pending("CLI client stopped")
+  local failure = self:_fail_all_pending("CLI client stopped")
   self._transport:stop()
+  if failure then error(failure, 0) end
 end
 
 ---@param handlers { on_notification?: fun(method: string, params: table), on_request?: fun(method: string, params: table, respond: fun(result: any, err?: table)), on_stderr?: fun(line: string), on_exit?: fun(code: integer, signal: integer), request_timeout_ms?: integer }
@@ -92,17 +94,22 @@ function JsonRpcClient:set_handlers(handlers)
   end
 end
 
+---Report callback errors only after all timers and the transport have been cleaned up.
 ---@param msg string
+---@return string?
 function JsonRpcClient:_fail_all_pending(msg)
   local pending = self._pending
   self._pending = {}
+  local errors = {}
   for _, entry in pairs(pending) do
     if entry.timer then
       entry.timer:stop()
       entry.timer:close()
     end
-    entry.cb({ code = -32000, message = msg }, nil)
+    local ok, err = xpcall(entry.cb, debug.traceback, { code = -32000, message = msg }, nil)
+    if not ok then errors[#errors + 1] = tostring(err) end
   end
+  if #errors > 0 then return table.concat(errors, "\n") end
 end
 
 ---@param payload table
@@ -170,7 +177,7 @@ function JsonRpcClient:_handle_server_request(id, method, params)
     if err ~= nil then
       self:_send_json({ id = id, error = err })
     else
-      self:_send_json({ id = id, result = result ~= nil and result or vim.empty_dict() })
+      self:_send_json({ id = id, result = result == nil and vim.empty_dict() or result })
     end
   end
 

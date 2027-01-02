@@ -1,4 +1,5 @@
----The channels of a directory as files: the last message of each, the starred ones, and the archive.
+---The channels of a directory as files: the last message of each, and the archive.
+local channel_meta = require("huddle.channel_meta")
 local group_mod = require("huddle.group")
 
 local M = {}
@@ -19,40 +20,34 @@ local function decode(name)
   end))
 end
 
+---@param msg table
+---@return boolean whether it is something that was said and is still there; not for the internal steps of a workflow
+function M.is_said(msg)
+  return type(msg) == "table" and type(msg.text) == "string" and group_mod.is_public(msg)
+end
+
+---@param messages huddle.GroupMessage[]
+---@return huddle.GroupMessage? the last thing that was said
+function M.last_said(messages)
+  for i = #messages, 1, -1 do
+    if M.is_said(messages[i]) then
+      return messages[i]
+    end
+  end
+end
+
+---Channels that the user has described. They are kept also without a message.
 ---@param cwd string
----@return table<string, boolean> by name
-function M.starred(cwd)
-  local ok, data = pcall(function()
-    return vim.json.decode(table.concat(vim.fn.readfile(channel_dir(cwd) .. "/channels.json"), "\n"))
-  end)
-  local out = {}
-  for _, name in ipairs(ok and type(data) == "table" and type(data.starred) == "table" and data.starred or {}) do
-    out[name] = true
+---@return string[] names, except the main one
+function M.described(cwd)
+  local out, dir = {}, channel_dir(cwd)
+  for file, kind in vim.fs.dir(dir) do
+    local name = kind == "file" and file:match("^(.*)%.meta%.json$")
+    if name and channel_meta.load(dir .. "/" .. file).about then
+      out[#out + 1] = decode(name)
+    end
   end
   return out
-end
-
----@param cwd string
----@param name string
----@param on boolean
----@return boolean ok
-function M.set_starred(cwd, name, on)
-  local all = M.starred(cwd)
-  all[name] = on or nil
-  local names = vim.tbl_keys(all)
-  table.sort(names)
-  local path = channel_dir(cwd) .. "/channels.json"
-  local ok, res = pcall(function()
-    vim.fn.mkdir(channel_dir(cwd), "p", tonumber("700", 8))
-    return vim.fn.writefile({ vim.json.encode({ starred = names }) }, path .. ".tmp") == 0 and vim.fn.rename(path .. ".tmp", path) == 0
-  end)
-  return ok and res
-end
-
----@param msg table
----@return boolean whether it is something that was said and is still there
-function M.is_said(msg)
-  return type(msg) == "table" and type(msg.text) == "string" and not msg.recalled and not group_mod.is_control(msg)
 end
 
 ---The last message in a log. Only the end of the file is read, unless there is none in it.
@@ -74,7 +69,7 @@ function M.last_message(path)
       return msg
     end
   end
-  return from > 0 and vim.iter(group_mod.load_messages(path)):filter(M.is_said):last() or nil
+  return from > 0 and M.last_said((group_mod.load_messages(path))) or nil
 end
 
 ---@class huddle.ArchivedChannel
@@ -116,6 +111,11 @@ function M.restore(cwd, archived, name)
   local ok, err = vim.uv.fs_rename(archived.path, path)
   if not ok then
     return false, "could not restore: " .. tostring(err)
+  end
+  -- Without an id, all its answers count as read.
+  local meta = channel_meta.path(archived.path)
+  if channel_meta.replace(channel_meta.path(path), { about = channel_meta.load(meta).about }) then
+    vim.uv.fs_unlink(meta)
   end
   if name ~= archived.name then
     -- The sessions of its agents know the old name.

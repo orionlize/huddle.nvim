@@ -71,14 +71,15 @@ end
 ---@param query huddle.SearchQuery
 ---@return boolean
 local function matches(msg, query)
-  if query.from and vim.fn.tolower(msg.from) ~= query.from and vim.fn.tolower((msg.from:gsub("#%d+$", ""))) ~= query.from and vim.fn.tolower(msg.provider or "") ~= query.from then
+  local from = msg.by or msg.from
+  if query.from and vim.fn.tolower(from) ~= query.from and vim.fn.tolower((from:gsub("#%d+$", ""))) ~= query.from and vim.fn.tolower(msg.provider or "") ~= query.from then
     return false
   elseif (query.since or query.until_) and not msg.time then
     return false
   elseif (query.since and msg.time < query.since) or (query.until_ and msg.time > query.until_) then
     return false
   end
-  local text = #query.words > 0 and vim.fn.tolower(msg.text) or ""
+  local text = #query.words > 0 and vim.fn.tolower(group_mod.public_text(msg)) or ""
   return vim.iter(query.words):all(function(word)
     return text:find(word, 1, true) ~= nil
   end)
@@ -124,7 +125,7 @@ function M.run(cwd, query)
     end
     for i, msg in ipairs(group_mod.load_messages(path)) do
       if channels.is_said(msg) and matches(msg, query) then
-        local who = msg.id and string.format("%s #r%d", msg.from, msg.id) or "You"
+        local who = msg.id and string.format("%s #r%d", msg.from, msg.id) or msg.by or "You"
         local where = "#" .. name .. (archived and " (archived)" or "")
         local time = msg.time and os.date("%Y-%m-%d %H:%M", msg.time) or "no time"
         out[#out + 1] = {
@@ -132,7 +133,7 @@ function M.run(cwd, query)
           archived = archived,
           msg = msg,
           index = i,
-          label = table.concat({ where, time, who, snippet(msg.text, query.words) }, " · "),
+          label = table.concat({ where, time, who, snippet(group_mod.public_text(msg), query.words) }, " · "),
         }
       end
     end
@@ -166,9 +167,9 @@ function M.show_archived(result)
       if i == result.index then
         row = #lines + 1
       end
-      local who = msg.id and string.format("%s · #r%d", msg.from, msg.id) or "You"
+      local who = msg.id and string.format("%s · #r%d", msg.from, msg.id) or msg.by or "You"
       lines[#lines + 1] = "## " .. who .. (msg.time and os.date(" · %Y-%m-%d %H:%M", msg.time) or "")
-      vim.list_extend(lines, vim.split(msg.text, "\n", { plain = true }))
+      vim.list_extend(lines, vim.split(group_mod.public_text(msg), "\n", { plain = true }))
       lines[#lines + 1] = ""
     end
   end

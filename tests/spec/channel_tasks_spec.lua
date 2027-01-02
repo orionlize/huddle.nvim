@@ -20,19 +20,23 @@ end
 
 run_test("channel: tasks wait for other agents", function()
   with_group(function(h)
+    h.show_answers()
     local g, parse = h.g, h.group.parse_mentions
     local _, after = parse("@mock_claude fix, @mock_codex after:mock_claude,@mock_agy review")
     assert_true(vim.deep_equal(after, { mock_claude = {}, mock_codex = { "mock_claude", "mock_agy" } }), vim.inspect(after))
     local names
     names, after = parse("after:mock_agy @mock_claude @mock_codex go hereafter:mock_claude")
-    assert_true(#names == 2 and vim.deep_equal(after, { mock_claude = { "mock_agy" }, mock_codex = { "mock_agy" } }), vim.inspect(after))
+    assert_true(#names == 2 and vim.deep_equal(after, { mock_claude = {}, mock_codex = {} }), vim.inspect(after))
+    h.say("/add mock_agy")
+    h.say("after:mock_agy#01 @mock_agy#01 go")
+    h.noted("put after: behind the agent")
+    assert_true(not g:is_busy(), "not sent")
 
     -- The user names the dependency.
     h.say("/add mock_claude,mock_codex @mock_claude fix, @mock_codex after:mock_claude review")
     h.wait_prompt("mock_claude#01", 1)
     h.has("## mock_codex#01\nWaiting for mock_claude#01\n")
     assert_true(h.prompts["mock_claude#01"][1]:find("- mock_codex#01 (waiting for you to finish)", 1, true) ~= nil, h.prompts["mock_claude#01"][1])
-    assert_true(not h.prompts["mock_claude#01"][1]:find("WAIT_FOR", 1, true), "waiting back would never end")
     -- Unrelated work does not have to wait, and leaves the waiting task alone.
     h.say("/add mock_codex what time is it?")
     local p = h.wait_prompt("mock_codex#02", 1)
@@ -44,37 +48,32 @@ run_test("channel: tasks wait for other agents", function()
     assert_true(p:find('needs_reply="true">\n/add mock_claude,mock_codex @mock_claude fix', 1, true) and p:find(">\nFIXED\n", 1, true), p)
     h.done("mock_codex#01", "looks good")
 
-    -- The agent decides to wait, and its status line is reused.
-    h.say("@mock_claude#01 refactor")
+    -- An agent is told what others do, but only the user decides who waits.
+    h.go_on("@mock_claude#01 refactor")
     h.wait_prompt("mock_claude#01", 2)
-    h.say("@mock_codex#01 document the refactoring")
+    h.go_on("@mock_codex#01 document the refactoring")
     p = h.wait_prompt("mock_codex#01", 2)
-    assert_true(p:find("- mock_claude#01 (in progress): @mock_claude#01 refactor", 1, true) and p:find("WAIT_FOR: name", 1, true), p)
-    local items = #g._items
-    h.done("mock_codex#01", "I need the result.\nWAIT_FOR: mock_claude#1")
-    assert_true(h.text():find("## mock_codex#01 · %[log%]%b()\nWaiting for mock_claude#01\n") ~= nil and #g._items == items, h.text())
-    assert_true(not vim.iter(g.messages):any(function(m) return m.text:find("WAIT_FOR", 1, true) end), "waiting is not an answer")
+    assert_true(p:find("- mock_claude#01 (in progress): @mock_claude#01 refactor", 1, true) and not p:find("WAIT_FOR", 1, true), p)
+    h.done("mock_codex#01", "WAIT_FOR: mock_claude#01")
+    assert_true(not g._running["mock_codex#01"] and g.messages[#g.messages].text == "WAIT_FOR: mock_claude#01", "an answer like any other")
     h.done("mock_claude#01", "REFACTORED")
-    p = h.wait_prompt("mock_codex#01", 3)
-    assert_true(p:find(">\nREFACTORED\n", 1, true) and p:find('needs_reply="true">\n@mock_codex#01 document', 1, true), p)
-    h.done("mock_codex#01", "WAIT_FOR: mock_claude")
-    assert_true(not g:is_busy(), "there is nothing left to wait for")
 
     -- Circles are refused, and work is not built on something that failed.
     h.v:clear_prompt()
     h.say("@mock_claude#01 after:mock_codex#01 a @mock_codex#01 after:mock_claude#01 b")
     assert_true(not g:is_busy() and h.v:get_prompt_text():find("after:", 1, true), "a circle should not be sent")
-    h.say("@mock_claude#01 x @mock_codex#01 after:mock_claude y")
+    h.go_on("@mock_claude#01 x @mock_codex#01 after:mock_claude#01 y")
     h.wait_prompt("mock_claude#01", 3)
     h.finish["mock_claude#01"]({ message = "boom" }, nil)
     vim.wait(30)
     h.has("Not run: mock_claude#01 did not finish.")
-    assert_true(#h.prompts["mock_codex#01"] == 3 and not g:is_busy(), "dependent task should not run")
+    assert_true(#h.prompts["mock_codex#01"] == 2 and not g:is_busy(), "dependent task should not run")
   end)
 end)
 
 run_test("channel: after: a topic waits for its tasks only, also of the same message", function()
   with_group(function(h)
+    h.show_answers()
     local g = h.g
     -- The number of a topic that this message opens can be used in it.
     h.say("/add mock_codex,mock_claude @mock_codex review @mock_claude after:mock_codex#1 commit")
@@ -85,8 +84,11 @@ run_test("channel: after: a topic waits for its tasks only, also of the same mes
     assert_true(h.wait_prompt("mock_claude#01", 1):find("REVIEWED", 1, true) ~= nil, "output of the dependency")
     h.done("mock_claude#01", "ok")
 
-    -- The order of the mentions does not matter.
+    -- Only what comes before it can be waited for.
     h.say("/add mock_codex @mock_claude#1 after:mock_codex#2 c @mock_codex b @mock_codex#1 a")
+    h.noted("mock_claude#01 waits for mock_codex#02, whose task comes later in the message")
+    assert_true(not g:is_busy() and not g.topics["mock_codex#02"], "not sent")
+    h.say("/add mock_codex @mock_codex b @mock_codex#1 a @mock_claude#1 after:mock_codex#2 c")
     h.wait_prompt("mock_codex#01", 2)
     h.wait_prompt("mock_codex#02", 1)
     h.done("mock_codex#01", "A")
@@ -106,8 +108,8 @@ run_test("channel: after: a topic waits for its tasks only, also of the same mes
     h.wait_prompt("mock_claude#02", 1)
     h.done("mock_claude#02", "Z")
 
-    -- Another topic of a provider is no circle; the same one is, and nothing is changed by the refusal.
-    h.say("@mock_claude#1 after:mock_codex#1 b @mock_codex#1 after:mock_claude#2 c")
+    -- A real circle is refused, and nothing is changed by the refusal.
+    h.go_on("@mock_codex#1 c @mock_claude#1 after:mock_codex#1 b")
     h.wait_prompt("mock_codex#01", 3)
     h.done("mock_codex#01", "c")
     h.wait_prompt("mock_claude#01", 3)
@@ -165,21 +167,21 @@ run_test("channel: after: names in a list never start agents", function()
     h.say("/add mock_claude work")
     h.wait_prompt("mock_claude#01", 1)
     for text, want in pairs({
-      ["@mock_codex after:mock_c|laude go"] = "@mock_codex after:mock_claude go",
-      ["@mock_codex after:@mock_c|laude,mock_agy go"] = "@mock_codex after:@mock_claude,mock_agy go",
-      ["@mock_codex after:mock_agy,,m|ock_claude#1. Go"] = "@mock_codex after:mock_agy,,mock_claude. Go",
-      ["@mock_codex after:|@mock_agy go"] = "@mock_codex after:mock_claude go",
-      ["@mock_codex after:|review"] = "@mock_codex after:mock_claudereview",
-      ["@mock_codex after:mock_c|提交"] = "@mock_codex after:mock_claude提交",
+      ["@mock_codex after:mock_c|laude go"] = "@mock_codex after:mock_claude#01 go",
+      ["@mock_codex after:@mock_c|laude,mock_agy go"] = "@mock_codex after:@mock_claude#01,mock_agy go",
+      ["@mock_codex after:mock_agy,,m|ock_claude#1. Go"] = "@mock_codex after:mock_agy,,mock_claude#01. Go",
+      ["@mock_codex after:|@mock_agy go"] = "@mock_codex after:mock_claude#01 go",
+      ["@mock_codex after:|review"] = "@mock_codex after:mock_claude#01review",
+      ["@mock_codex after:mock_c|提交"] = "@mock_codex after:mock_claude#01提交",
     }) do
-      local got = accept(text, "mock_claude")
+      local got = accept(text, "mock_claude#01")
       assert_true(got == want, text .. ": " .. tostring(got))
     end
     assert_true(accept("@mock_codex after:typo,@mock_c|", "mock_claude") == nil, "nothing to offer in a list that is refused")
     assert_true(accept("@mock_codex after:typo,@mock_c|", "@mock_claude") == nil, "and no mention")
 
-    h.say(accept("/add mock_codex after:mock_agy,,@mock_c|laude go", "mock_claude"))
-    assert_true(vim.deep_equal(g.messages[#g.messages].to, { "mock_codex#01" }), "only codex gets a task")
+    h.say(accept("/add mock_codex after:,@mock_c|laude go", "mock_claude#01"))
+    assert_true(vim.deep_equal(h.last_user().to, { "mock_codex#01" }), "only codex gets a task")
     h.has("## mock_codex#01\nWaiting for mock_claude#01\n")
     assert_true(not g.members["mock_claude#02"] and not g.members["mock_codex#01"], "nobody should start")
     h.done("mock_claude#01", "WORKED")
@@ -226,12 +228,14 @@ run_test("channel: after: completes agents that can be waited for", function()
     end
     assert_true(found >= 2, "providers should be offered")
 
-    -- Nobody works: only agents of the same message, on any line, but not the one that waits.
+    -- Nobody works: only agents that the message mentions before it, but not the one that waits.
     expect("@mock_claude after:|", {})
-    expect("@mock_claude fix\n@mock_codex after:| review\n@mock_agy x", { all = "every agent", mock_claude = "in this message", mock_agy = "in this message" })
+    expect("/add mock_claude:a, mock_codex:b\n@a x\n@b after:|", { a = "in this message" })
+    expect("/add mock_claude:评审, mock_codex:b\n@评审 x\n@b after：评|", { ["评审"] = "in this message" })
+    expect("@mock_claude fix\n@mock_codex after:| review\n@mock_agy x", { mock_claude = "in this message" })
     -- Unless it was mentioned before too, on the same line or above.
     expect("@mock_claude fix， @mock_claude after:|, commit", { mock_claude = "in this message" })
-    expect("@mock_claude fix\n@mock_codex x\n@mock_claude after:|", { all = "every agent", mock_claude = "in this message", mock_codex = "in this message" })
+    expect("@mock_claude fix\n@mock_codex x\n@mock_claude after:|", { mock_claude = "in this message", mock_codex = "in this message" })
     expect("@mock_claude after:| x @mock_claude y", {})
     expect("> after:|", {})
 
@@ -239,35 +243,30 @@ run_test("channel: after: completes agents that can be waited for", function()
     h.wait_prompt("mock_claude#01", 1)
     g.members["mock_claude#01"]:_on_event({ type = "tool_call", id = "t", title = "Read a.lua", status = "in_progress" })
     local _, items = complete(h.v, "@mock_codex after:@mock_c|")
-    assert_true(#items == 1 and items[1].label == "mock_claude" and items[1].labelDetails.description == "Read a.lua · 1 tool call", vim.inspect(items))
+    assert_true(#items == 1 and items[1].label == "mock_claude#01" and items[1].labelDetails.description == "Read a.lua · 1 tool call", vim.inspect(items))
     assert_true(items[1].documentation.value == "mock_claude#01: /add mock_claude first job", items[1].documentation.value)
     assert_true(items[1].kind == 18, "blink.cmp adds brackets after functions: " .. tostring(items[1].kind))
     local range = items[1].textEdit.range
     assert_true(range.start.character == #"@mock_codex after:@" and range["end"].character == #"@mock_codex after:@mock_c", vim.inspect(range))
     -- Its own earlier tasks can be waited for too.
-    expect("请@mock_claude，after:|", { mock_claude = "Read a.lua · 1 tool call" })
+    expect("请@mock_claude#01，after:|", { ["mock_claude#01"] = "Read a.lua · 1 tool call" })
 
-    -- With several sessions, the plain name means all of them.
     h.say("/add mock_claude second job")
     h.wait_prompt("mock_claude#02", 1)
     h.say("/add mock_codex after:mock_claude#02 check")
     expect("@mock_agy after:|", {
-      all = "every agent",
-      mock_claude = "all: mock_claude#01, mock_claude#02",
       ["mock_claude#01"] = "Read a.lua · 1 tool call",
       ["mock_claude#02"] = "Thinking...",
-      mock_codex = "Waiting for mock_claude#02",
+      ["mock_codex#01"] = "Waiting for mock_claude#02",
     })
-    expect("@mock_agy after:mock_claude#01,mock_codex,|", {
-      all = "every agent",
-      mock_claude = "all: mock_claude#01, mock_claude#02",
+    expect("@mock_agy after:mock_claude#01,mock_codex#01,|", {
       ["mock_claude#02"] = "Thinking...",
     })
 
     -- It works in a log, whose prompts go to the group; other text and other chats are left alone.
     local log = h.v._logs[g.members["mock_claude#02"]]
-    assert_true(complete(log, "after:|").mock_codex == "Waiting for mock_claude#02", "completion in a log")
-    for _, text in ipairs({ "hereafter:|", "after: |", "after:mock_codex now,|", "note:|" }) do
+    assert_true(complete(log, "after:|")["mock_codex#01"] == "Waiting for mock_claude#02", "completion in a log")
+    for _, text in ipairs({ "hereafter:|", "after: |", "after:mock_codex#01 now,|", "note:|" }) do
       expect(text, {})
     end
     vim.api.nvim_set_current_buf(h.v.buf)
@@ -376,8 +375,8 @@ run_test("channel: cancelling one agent leaves others running and blocks only it
     h.say("/add mock_claude,mock_codex @mock_claude a @mock_codex b")
     h.wait_prompt("mock_claude#01", 1)
     h.wait_prompt("mock_codex#01", 1)
-    h.say("/add mock_agy after:mock_claude c")
-    h.say("@mock_codex#01 after:mock_codex#01 d")
+    h.say("/add mock_agy after:mock_claude#01 c")
+    h.go_on("@mock_codex#01 after:mock_codex#01 d")
     h.has("Waiting for mock_claude#01")
     h.has("Waiting for mock_codex#01")
 
@@ -389,7 +388,7 @@ run_test("channel: cancelling one agent leaves others running and blocks only it
     vim.wait(30)
 
     assert_true(not h.prompts["mock_agy#01"], "dependent of cancelled agent must not start")
-    h.has("Blocked: mock_claude#01 cancelled. Send a message to @mock_claude#01 to continue")
+    h.has("Cancelled after")
     assert_true(g.members["mock_codex#01"]:is_busy(), "unrelated agent should keep running")
 
     h.done("mock_codex#01", "B_DONE")
@@ -402,12 +401,13 @@ run_test("channel: cancelling one agent leaves others running and blocks only it
   end)
 end)
 
-run_test("channel: a message to a cancelled topic releases the tasks blocked by it", function()
+run_test("channel: only /retry of a cancelled task releases the tasks blocked by it", function()
   with_group(function(h)
+    h.show_answers()
     local g = h.g
     -- Press <C-c> on the title of the last task of a topic.
     local function cancel_at(name, status)
-      h.v:render_now()
+      h.text()
       local row
       for i, line in ipairs(vim.api.nvim_buf_get_lines(h.v.buf, 0, -1, false)) do
         if vim.startswith(line, "## " .. name) then
@@ -421,7 +421,7 @@ run_test("channel: a message to a cancelled topic releases the tasks blocked by 
       h.has(status)
     end
     local function on_cancel(name)
-      g.members[name].driver.cancel = function() h.finish[name](nil, { stop_reason = "cancelled" }) end
+      h.member(name).driver.cancel = function() h.finish[name](nil, { stop_reason = "cancelled" }) end
     end
 
     h.say("/add mock_claude,mock_codex,mock_agy @mock_claude a @mock_codex after:mock_claude b @mock_agy after:mock_codex c")
@@ -433,47 +433,65 @@ run_test("channel: a message to a cancelled topic releases the tasks blocked by 
     cancel_at("mock_claude#01", "Blocked: mock_claude#01 cancelled.")
     assert_true(h.notes[#h.notes]:find("already over", 1, true) ~= nil, "a finished task's line must not cancel all")
 
-    -- A new topic of the same provider releases nothing, and a circle is refused without changes.
+    -- Other work releases nothing, neither in a new topic of the provider nor in the same one.
     h.say("/add mock_claude other")
     h.wait_prompt("mock_claude#02", 1)
     h.done("mock_claude#02", "OTHER")
-    h.has("Blocked: mock_claude#01 cancelled.")
-    local count = #g.messages
-    h.say("@mock_claude#01 after:mock_agy go")
-    vim.wait(30)
-    assert_true(#g.messages == count and h.notes[#h.notes]:find("has to unblock", 1, true) ~= nil, "circle should be refused: " .. vim.inspect(h.notes))
-    h.has("Blocked: mock_claude#01 cancelled.")
-
-    -- Continue, cancel again, continue again.
-    h.say("@mock_claude#01 go on")
+    h.go_on("@mock_claude#01 fix the README")
     h.wait_prompt("mock_claude#01", 2)
+    h.done("mock_claude#01", "README_DONE")
+    h.has("Blocked: mock_claude#01 cancelled.")
+    assert_true(not h.prompts["mock_codex#01"], "still blocked")
+
+    -- Retry, cancel again, retry again.
+    h.say("/retry mock_claude#01")
+    assert_true(h.wait_prompt("mock_claude#01", 3):find('needs_reply="true">\n/add mock_claude,mock_codex,mock_agy @mock_claude a', 1, true) ~= nil, "the cancelled task")
     h.has("Waiting for mock_claude#01")
     h.lacks("Blocked:")
-    cancel_at("mock_claude#01", "Blocked: mock_claude#01 cancelled.")
-    h.say("@mock_claude#01 really go on")
-    h.wait_prompt("mock_claude#01", 3)
+    g:cancel_topic("mock_claude#01")
+    wait_for(function() return not g._running["mock_claude#01"] end, 5000, "cancelled again")
+    h.has("Blocked: mock_claude#01 cancelled.")
+    h.say("/retry mock_claude#01")
+    h.wait_prompt("mock_claude#01", 4)
     assert_true(not h.prompts["mock_codex#01"], "still waiting")
     h.done("mock_claude#01", "A_DONE")
     local p = h.wait_prompt("mock_codex#01", 1)
-    assert_true(p:find("A_DONE", 1, true) ~= nil, "output of the new task: " .. p)
+    assert_true(p:find("A_DONE", 1, true) and not p:find("README_DONE", 1, true), "output of the new attempt: " .. p)
     h.done("mock_codex#01", "B_DONE")
     h.wait_prompt("mock_agy#01", 1)
     h.done("mock_agy#01", "C_DONE")
     assert_true(not g:is_busy() and #g._tasks == 0, "all done")
 
-    -- A queued task can be cancelled alone; its agent gets the text when it is continued.
+    -- A queued task can be cancelled alone. When it is retried, it still waits for what it waited for.
     h.say("/add mock_codex,mock_agy @mock_claude#01 d @mock_codex after:mock_claude#01 e @mock_agy after:mock_codex f")
-    h.wait_prompt("mock_claude#01", 4)
+    h.wait_prompt("mock_claude#01", 5)
     cancel_at("mock_codex#02", "Blocked: mock_codex#02 cancelled.")
-    assert_true(g.members["mock_claude#01"]:is_busy(), "the running task goes on")
-    h.say("@mock_codex#02 now")
+    assert_true(h.member("mock_claude#01"):is_busy(), "the running task goes on")
+    h.say("/retry mock_codex#02")
+    assert_true(not h.prompts["mock_codex#02"], "waits again")
+    h.done("mock_claude#01", "D_DONE")
     p = h.wait_prompt("mock_codex#02", 1)
-    assert_true(p:find('referenced="true">\n/add mock_codex,mock_agy @mock_claude#01 d', 1, true) ~= nil, p)
+    assert_true(p:find("D_DONE", 1, true) ~= nil, p)
     h.done("mock_codex#02", "E_DONE")
     h.wait_prompt("mock_agy#02", 1)
 
+    -- A task that an edit took out of its message cannot be retried, so the blocked one says what else to do.
+    h.go_on("@mock_agy#02 g")
+    local msg = g.messages[#g.messages]
+    h.go_on("@mock_codex#02 after:mock_agy#02 h")
+    local blocked = g._tasks[#g._tasks]
+    assert_true(g:begin_edit(msg) and g:edit_message(msg, "@mock_claude#01 g"), "edited")
+    h.wait_prompt("mock_claude#01", 6)
+    h.done("mock_claude#01", "G_DONE")
+    assert_true(#blocked.deps == 2, "both tasks of agy")
+    h.done("mock_agy#02", "F_DONE")
+    h.has("Blocked: mock_agy#02 cancelled. Edit this message to go on without it")
+    g:cancel_task(blocked)
+    h.go_on("@mock_agy#02 more")
+    h.wait_prompt("mock_agy#02", 2)
+
     -- Elsewhere, everything is cancelled, blocked tasks too.
-    h.say("@mock_codex#02 after:mock_agy#02 g")
+    h.go_on("@mock_codex#02 after:mock_agy#02 g")
     on_cancel("mock_agy#02")
     cancel_at("mock_agy#02", "Blocked: mock_agy#02 cancelled.")
     h.v:focus_prompt(false)
@@ -493,7 +511,7 @@ run_test("channel: /cancel cancels the named tasks", function()
       assert_true(h.v:get_prompt_text() == text, "should stay in the prompt: " .. text)
     end
     local function on_cancel(name)
-      g.members[name].driver.cancel = function() h.finish[name](nil, { stop_reason = "cancelled" }) end
+      h.member(name).driver.cancel = function() h.finish[name](nil, { stop_reason = "cancelled" }) end
     end
     local function labels(v, line)
       local res
@@ -505,7 +523,7 @@ run_test("channel: /cancel cancels the named tasks", function()
     assert_true(#labels(h.v, "/cancel @") == 0, "nothing to offer")
     h.say("/add mock_claude,mock_codex @mock_claude a @mock_codex b")
     h.say("/add mock_claude c")
-    h.say("@mock_claude#01 d")
+    h.go_on("@mock_claude#01 d")
     h.say("/add mock_agy after:mock_claude#01 e")
     for _, name in ipairs({ "mock_claude#01", "mock_claude#02", "mock_codex#01" }) do
       h.wait_prompt(name, 1)
@@ -513,7 +531,7 @@ run_test("channel: /cancel cancels the named tasks", function()
     end
     local count = #g.messages
     local got, items = labels(h.v, "/cancel @mock_codex#01 @mock_c")
-    assert_true(vim.deep_equal(got, { "@mock_claude#01", "@mock_codex#01", "@mock_claude#02", "@mock_agy#01", "@all" }), vim.inspect(got))
+    assert_true(vim.deep_equal(got, { "@mock_claude#01", "@mock_codex#01", "@mock_claude#02", "@mock_agy#01", "all" }), vim.inspect(got))
     assert_true(items[1].textEdit.range.start.character == #"/cancel @mock_codex#01 ", vim.inspect(items[1]))
     assert_true(labels(h.v, "/cancel mock")[1] == "mock_claude#01", "without @")
 
@@ -526,7 +544,7 @@ run_test("channel: /cancel cancels the named tasks", function()
     -- One topic: its next task starts, the others go on.
     h.say("/cancel mock_claude#1")
     h.wait_prompt("mock_claude#01", 2)
-    assert_true(h.v:get_prompt_text() == "" and #g.messages == count, "a command is not a message")
+    assert_true(h.v:get_prompt_text() == "" and not vim.iter(g.messages):any(function(m) return m.from == "user" and m.text:find("^/cancel") end), "a command is not a message")
     assert_true(g.members["mock_codex#01"]:is_busy() and g.members["mock_claude#02"]:is_busy(), "others go on")
 
     -- Several, one by its provider's name only.
@@ -539,6 +557,7 @@ run_test("channel: /cancel cancels the named tasks", function()
 
     h.say("/add mock_codex @mock_claude#01 f @mock_codex after:mock_claude#01 g")
     h.wait_prompt("mock_claude#01", 3)
+    on_cancel("mock_claude#01")
     h.say("/cancel all")
     wait_for(function() return #g._tasks == 0 end, 5000, "all cancelled")
   end)
@@ -554,15 +573,15 @@ run_test("channel: cancelling a task whose CLI is still starting", function()
       return m, e
     end
     h.say("/add mock_claude,mock_codex @mock_claude a @mock_codex after:mock_claude b")
-    h.say("@mock_claude#01 c")
+    h.go_on("@mock_claude#01 c")
     g._new_member = new_member
     g:cancel_topic("mock_claude#01")
     -- The topic goes on with its next task; what waited for the cancelled one is blocked.
     h.wait_prompt("mock_claude#01", 1)
-    h.has("Blocked: mock_claude#01 cancelled.")
+    h.has("Cancelled after")
     h.done("mock_claude#01", "C_DONE")
-    assert_true(not h.prompts["mock_codex#01"], "only a new message releases it")
-    h.say("@mock_claude#01 a again")
+    assert_true(not h.prompts["mock_codex#01"], "only a retry releases it")
+    h.say("/retry mock_claude#01")
     h.wait_prompt("mock_claude#01", 2)
     h.done("mock_claude#01", "A_DONE")
     assert_true(h.wait_prompt("mock_codex#01", 1):find("A_DONE", 1, true) ~= nil, "released")
@@ -576,7 +595,7 @@ run_test("channel: /clear while busy cancels work and ignores late callbacks", f
     h.say("/add mock_claude,mock_codex @mock_claude a @mock_codex b")
     h.wait_prompt("mock_claude#01", 1)
     h.wait_prompt("mock_codex#01", 1)
-    h.say("@mock_claude#01 queued_job")
+    h.go_on("@mock_claude#01 queued_job")
     local old_claude = old_group.members["mock_claude#01"]
     local old_codex = old_group.members["mock_codex#01"]
     local old_finish_claude = h.finish["mock_claude#01"]
@@ -625,7 +644,7 @@ run_test("channel: /clear while busy cancels work and ignores late callbacks", f
       end
       return m, e
     end
-    h.say("@mock_claude#01 fresh")
+    h.go_on("@mock_claude#01 fresh")
     local p = h.wait_prompt("mock_claude#01", 2)
     assert_true(p:find("fresh", 1, true) ~= nil and not p:find("LATE_", 1, true), p)
     h.done("mock_claude#01", "FRESH_OK")
@@ -641,16 +660,19 @@ run_test("channel: abnormal agent exit fails only that task and allows recovery"
     h.wait_prompt("mock_codex#01", 1)
     local old_claude = g.members["mock_claude#01"]
 
+    local transport = old_claude.driver._transport
     old_claude.driver._opts.on_exit(1, 0, false)
-    wait_for(function() return old_claude.state == "stopped" and not g._running["mock_claude#01"] end, 5000, "crash settled")
-    vim.wait(30)
+    old_claude.driver:stop()
+    wait_for(function()
+      return transport._exited and old_claude.state == "stopped" and not g._running["mock_claude#01"]
+    end, 5000, "crash settled and mock process exited")
 
     h.has("Failed: CLI process exited (code=1, signal=0)")
     assert_true(g.members["mock_codex#01"]:is_busy(), "other agent should keep running")
     h.done("mock_codex#01", "SURVIVED")
 
     -- Calling the crashed provider again starts a fresh session.
-    h.say("@mock_claude#01 recover")
+    h.go_on("@mock_claude#01 recover")
     local p = h.wait_prompt("mock_claude#01", 2)
     assert_true(g.members["mock_claude#01"] ~= old_claude and p:find("recover", 1, true) ~= nil, "should start a new session")
     h.done("mock_claude#01", "RECOVERED")
@@ -660,6 +682,7 @@ end)
 
 run_test("channel: out-of-order completion and FIFO queueing on a busy session", function()
   with_group(function(h)
+    h.show_answers()
     local g = h.g
     h.say("/add mock_claude,mock_codex @mock_claude task_a @mock_codex task_b")
     h.wait_prompt("mock_claude#01", 1)
@@ -668,17 +691,18 @@ run_test("channel: out-of-order completion and FIFO queueing on a busy session",
     -- Finish in reverse order.
     h.done("mock_codex#01", "RESP_B")
     h.done("mock_claude#01", "RESP_A")
-    assert_true(g.messages[2].from == "mock_codex#01" and g.messages[2].text == "RESP_B", vim.inspect(g.messages))
-    assert_true(g.messages[3].from == "mock_claude#01" and g.messages[3].text == "RESP_A", vim.inspect(g.messages))
+    local non_acks = h.non_acks()
+    assert_true(non_acks[2].from == "mock_codex#01" and non_acks[2].text == "RESP_B", vim.inspect(g.messages))
+    assert_true(non_acks[3].from == "mock_claude#01" and non_acks[3].text == "RESP_A", vim.inspect(g.messages))
     h.has("## mock_claude#01 · #r2 · [log](")
     h.has("RESP_A")
     h.has("RESP_B")
 
     -- Send 10 sequential messages to a specific busy session: strictly FIFO, no loss or duplication.
-    h.say("@mock_claude#01 job_0")
+    h.go_on("@mock_claude#01 job_0")
     h.wait_prompt("mock_claude#01", 2)
     for i = 1, 10 do
-      h.say("@mock_claude#01 job_" .. i)
+      h.go_on("@mock_claude#01 job_" .. i)
     end
     assert_true(#h.prompts["mock_claude#01"] == 2, "only one prompt should be in flight on #1")
     for i = 1, 10 do
@@ -705,13 +729,13 @@ run_test("channel: multi-level and fan-in dependency failure propagation", funct
     h.has("Not run: mock_codex#01 did not finish.")
 
     -- Fan-in: A and B parallel, C waits for both; A fails, B continues.
-    h.say("@mock_claude#01 a2 @mock_codex#01 b2 @mock_agy#01 after:mock_claude,mock_codex c2")
+    h.go_on("@mock_claude#01 a2 @mock_codex#01 b2 @mock_agy#01 after:mock_claude#01,mock_codex#01 c2")
     h.wait_prompt("mock_claude#01", 2)
     h.wait_prompt("mock_codex#01", 1)
     h.finish["mock_claude#01"]({ message = "a2 boom" }, nil)
     vim.wait(30)
     assert_true(not h.prompts["mock_agy#01"], "C must not run when A fails")
-    assert_true(g.members["mock_codex#01"]:is_busy(), "parallel task B must keep running")
+    assert_true(h.member("mock_codex#01"):is_busy(), "parallel task B must keep running")
     h.done("mock_codex#01", "B2_OK")
     assert_true(not h.prompts["mock_agy#01"] and not g:is_busy(), "C must remain dropped after B finishes")
   end)
@@ -728,13 +752,13 @@ run_test("channel: unread messages while busy and truncation preserves task and 
     h.done("mock_codex#01", "CODEX_ANS")
     h.done("mock_claude#01", "CLAUDE_ANS")
 
-    h.say("@mock_claude#01 second")
+    h.go_on("@mock_claude#01 second")
     local p = h.wait_prompt("mock_claude#01", 2)
     assert_true(p:find("note: while busy", 1, true) ~= nil, p)
     assert_true(not p:find("CODEX_ANS", 1, true), "answers of other topics are not included: " .. p)
     assert_true(p:find("second", 1, true) ~= nil, p)
     assert_true(not p:find("CLAUDE_ANS", 1, true), "agent should not re-read its own output: " .. p)
-    assert_true(not p:find("first", 1, true), "agent should not re-read already-read task: " .. p)
+    assert_true(not p:find("/add mock_claude first", 1, true), "agent should not re-read already-read task: " .. p)
     h.done("mock_claude#01", "OK")
 
     -- Truncation must keep both the current task and required dependency output.
@@ -744,9 +768,9 @@ run_test("channel: unread messages while busy and truncation preserves task and 
       for i = 1, 5 do
         h.say("filler note " .. i .. ": " .. string.rep("x", 80))
       end
-      h.say("@mock_codex#01 produce dep")
+      h.go_on("@mock_codex#01 produce dep")
       h.wait_prompt("mock_codex#01", 2)
-      h.say("@mock_claude#01 after:mock_codex CURRENT_MUST_KEEP " .. string.rep("c", 150))
+      h.go_on("@mock_claude#01 after:mock_codex#01 CURRENT_MUST_KEEP " .. string.rep("c", 150))
       h.has("Waiting for mock_codex#01")
       h.done("mock_codex#01", "DEP_MUST_KEEP " .. string.rep("d", 150))
       local tp = h.wait_prompt("mock_claude#01", 3)
@@ -766,7 +790,7 @@ run_test("channel: recalling during startup stops the CLI and preserves the next
     hold_start(h.g)
     h.say("/add mock_claude:dev DROP_START")
     local first = h.g.members.dev
-    h.say("@dev KEEP_NEXT")
+    h.go_on("@dev KEEP_NEXT")
     assert_true(h.g:recall({ h.g.messages[1] }), "recalled before sending")
     local p = h.wait_prompt("dev", 1)
     assert_true(first.state == "stopped" and first ~= h.g.members.dev, "replaced the starting CLI")
@@ -779,15 +803,15 @@ run_test("channel: failed startup drops queued work and dependents, then allows 
   with_group(function(h)
     local finish_start = hold_start(h.g)
     h.say("/add mock_claude:dev start")
-    h.say("@dev second")
-    h.say("@dev third")
+    h.go_on("@dev second")
+    h.go_on("@dev third")
     h.say("/add mock_agy:reader after:dev review")
     finish_start({ message = "startup failed" })
     wait_for(function() return not h.g:is_busy() end, 1000, "failed startup settled")
     h.has("Not run: dev did not start")
     h.has("Not run: dev did not finish")
     assert_true(not h.prompts.dev and not h.prompts.reader, "no queued work sent")
-    h.say("@dev retry")
+    h.go_on("@dev retry")
     local p = h.wait_prompt("dev", 1)
     assert_true(p:find("retry", 1, true), p)
     h.done("dev", "RECOVERED")
@@ -815,7 +839,7 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     takes_messages("dev")
     h.say("/add mock_codex:reader after:dev review")
     event("dev", { type = "assistant_delta", text = "ANSWER_ONE" })
-    h.say("@dev SECOND")
+    h.go_on("@dev SECOND")
     h.has("Queued")
     assert_true(#steered == 0 and #h.prompts.dev == 1, "queued by default")
     h.v:send_now()
@@ -838,26 +862,33 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     h.done("reader", "ok")
 
     -- A message the agent did not get before the turn was cancelled comes with the next one.
-    h.say("@dev THIRD")
+    h.go_on("@dev THIRD")
     h.wait_prompt("dev", 2)
-    h.say("@dev after:dev LATER")
+    h.go_on("@dev after:dev LATER")
     h.v:send_now()
     assert_true(#steered == 1, "after: waits")
-    h.say("@dev FOURTH")
+    h.go_on("@dev FOURTH")
     h.v:send_now()
     assert_true(#steered == 2 and not steered[2].text:find("LATER", 1, true), "added past a task that waits")
     h.g:cancel_topic("dev")
+    h.has("Cancelling...")
+    h.lacks("has not read your message yet")
     h.finish.dev(nil, { stop_reason = "cancelled" })
     wait_for(function() return not h.g._running.dev end, 1000, "cancelled")
-    h.say("@dev FIFTH")
+    h.go_on("@dev FIFTH")
     p = h.wait_prompt("dev", 3)
     assert_true(p:find("FOURTH", 1, true) and p:find("FIFTH", 1, true) and not p:find("THIRD", 1, true), p)
     h.done("dev", "ANSWER_FIVE")
-    h.wait_prompt("dev", 4)
+    assert_true(#h.prompts.dev == 3, "LATER is blocked by the cancelled turn")
+    h.say("/retry dev")
+    p = h.wait_prompt("dev", 4)
+    assert_true(p:find("THIRD", 1, true) and p:find("FOURTH", 1, true), p)
+    h.done("dev", "ANSWER_FOUR")
+    h.wait_prompt("dev", 5)
 
     -- Recalling the first message of a turn also withdraws the shared answer.
-    h.say("@dev SIXTH")
-    h.say("@dev SEVENTH")
+    h.go_on("@dev SIXTH")
+    h.go_on("@dev SEVENTH")
     h.v:send_now()
     assert_true(#steered == 2, "asks which one")
     -- The user picks the later one; the other stays queued.
@@ -877,7 +908,7 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     for _, msg in ipairs(h.g.messages) do
       first = msg.text == "@dev after:dev LATER" and msg or first
     end
-    assert_true(h.wait_prompt("dev", 5):find("SIXTH", 1, true), "the other one runs next")
+    assert_true(h.wait_prompt("dev", 6):find("SIXTH", 1, true), "the other one runs next")
     h.done("dev", "ANSWER_SIX")
     assert_true(h.g:recall({ first }), "recalled")
     h.lacks("SHARED")
@@ -888,7 +919,7 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     h.wait_prompt("other", 1)
     h.g.members.other.driver.can_steer = function() return true end
     h.g.members.other.driver.steer = function() error("agy got a message") end
-    h.say("@other TWO")
+    h.go_on("@other TWO")
     h.v:send_now()
     h.has("Queued")
     h.done("other", "one")
@@ -907,7 +938,7 @@ run_test("channel: send_now works while the CLI starts, but not during a handoff
     d.can_steer = d.joins_channel_turn
     d.is_running = d.joins_channel_turn
     d.steer = function(_, text) steered[#steered + 1] = text return true end
-    h.say("@dev SECOND")
+    h.go_on("@dev SECOND")
     h.v:send_now()
     h.has("Sent as soon as the agent has started")
     assert_true(#steered == 0, "not before the start")
@@ -920,12 +951,240 @@ run_test("channel: send_now works while the CLI starts, but not during a handoff
     local got
     assert_true(h.g:ask("@dev HANDOFF", function(task) got = task.output end), "asked")
     h.wait_prompt("dev", 2)
-    h.say("@dev UNRELATED")
+    h.go_on("@dev UNRELATED")
     h.v:send_now()
     assert_true(#steered == 1, "queued behind the handoff")
     h.done("dev", "SUMMARY")
     h.wait_prompt("dev", 3)
     assert_true(got == "SUMMARY", tostring(got))
     h.done("dev", "ok")
+  end)
+end)
+
+run_test("channel: <C-c> from the prompt cancels only the latest task, and repeats skip cancelling turns", function()
+  with_group(function(h)
+    local g = h.g
+    local function press_cancel()
+      vim.api.nvim_set_current_buf(h.v.buf)
+      h.v:focus_prompt(false)
+      vim.fn.maparg("<C-c>", "n", false, true).callback()
+      vim.wait(30)
+    end
+
+    h.say("/add mock_claude:a one")
+    h.wait_prompt("a", 1)
+    h.say("/add mock_codex:b two")
+    h.wait_prompt("b", 1)
+    h.say("/add mock_agy:c three")
+    h.wait_prompt("c", 1)
+
+    -- Leave c's cancel pending asynchronously, finish b synchronously.
+    local cancel_calls = {}
+    for _, name in ipairs({ "a", "b", "c" }) do
+      g.members[name].driver.cancel = function()
+        cancel_calls[#cancel_calls + 1] = name
+        if name == "b" then
+          h.finish[name](nil, { stop_reason = "cancelled" })
+        end
+      end
+    end
+
+    -- First <C-c> cancels only the latest task (c); a and b keep running.
+    press_cancel()
+    assert_true(vim.deep_equal(cancel_calls, { "c" }), vim.inspect(cancel_calls))
+    assert_true(g.members.c.state == "cancelling", "c is cancelling")
+    assert_true(g.members.a:is_busy() and g.members.a.state ~= "cancelling", "a still running")
+    assert_true(g.members.b:is_busy() and g.members.b.state ~= "cancelling", "b still running")
+
+    -- A second <C-c> while c is still cancelling skips c and cancels b, leaving a running.
+    press_cancel()
+    assert_true(vim.deep_equal(cancel_calls, { "c", "b" }), vim.inspect(cancel_calls))
+    assert_true(not g._running.b, "b cancelled")
+    assert_true(g.members.a:is_busy() and g.members.a.state ~= "cancelling", "a still running")
+
+    -- Finish c's async cancel, then a third <C-c> cancels a.
+    h.finish.c(nil, { stop_reason = "cancelled" })
+    wait_for(function() return not g._running.c end, 5000, "c finished cancelling")
+    press_cancel()
+    assert_true(vim.deep_equal(cancel_calls, { "c", "b", "a" }), vim.inspect(cancel_calls))
+    assert_true(g.members.a.state == "cancelling", "a cancelling")
+    h.finish.a(nil, { stop_reason = "cancelled" })
+    wait_for(function() return #g._tasks == 0 end, 5000, "all tasks over")
+  end)
+end)
+
+run_test("channel: a failure that drops a waiting task notifies once, about the task that failed", function()
+  with_group(function(h)
+    t.with_stubs(require("huddle.config").options, { notify_turn_end = true }, function()
+      h.say("/add mock_claude:dev step one\n/add mock_codex:rev after:dev step two")
+      h.wait_prompt("dev", 1)
+      vim.cmd("enew")
+      local notified = {}
+      t.with_stubs(vim, { notify = function(msg, level) notified[#notified + 1] = { msg = msg, level = level } end }, function()
+        h.finish.dev({ message = "boom" }, nil)
+        wait_for(function() return #notified > 0 end, 1000, "notification")
+        vim.wait(40)
+      end)
+      assert_true(#notified == 1 and notified[1].msg:find("dev .*failed") ~= nil and notified[1].level == vim.log.levels.ERROR, vim.inspect(notified))
+    end)
+  end)
+end)
+
+run_test("channel: only the dropped part of two steers is replayed on the next turn", function()
+  with_group(function(h)
+    local g, ids = h.g, {}
+    h.say("/add mock_codex:dev INITIAL")
+    h.wait_prompt("dev", 1)
+    local first = h.running("dev")
+    local live, member = first.live_id, first.member
+    local driver = member.driver
+    driver.can_steer = function() return true end
+    driver.joins_channel_turn = driver.can_steer
+    driver.steer = function(_, _, id)
+      ids[#ids + 1] = id
+      return true
+    end
+    h.say("/add mock_claude:reader after:dev review")
+    local reader = g._tasks[2]
+    for i, text in ipairs({ "APPLIED_PART", "DROPPED_PART" }) do
+      assert_true(g:reply_running(live, text))
+      local current = h.running("dev")
+      assert_true(current.live_id == live and #ids == i and current.msg.text == "@dev " .. text)
+      assert_true(#reader.deps == 1 and reader.deps[1] == current and not h.prompts.reader)
+      member:_on_event({ type = i == 1 and "steer_applied" or "steer_dropped", id = ids[i] })
+    end
+    local turn = h.running("dev")
+    h.done("dev", "SHARED_RESULT")
+    local p = h.wait_prompt("reader", 1)
+    assert_true(p:find("SHARED_RESULT", 1, true) and turn.result.reply_to == turn.msg.uid)
+    assert_true(vim.deep_equal(turn.result.also_reply_to, { first.msg.uid, first.resumed_by.msg.uid }))
+    h.done("reader", "reviewed")
+    h.go_on("@dev NEXT")
+    p = h.wait_prompt("dev", 2)
+    assert_true(select(2, p:gsub("DROPPED_PART", "")) == 1 and not p:find("APPLIED_PART", 1, true), p)
+    h.done("dev", "done")
+    assert_true(#h.prompts.reader == 1 and #g._tasks == 0)
+  end)
+end)
+
+for _, starting in ipairs({ false, true }) do
+  run_test("channel: rejected steer stays queued " .. (starting and "during startup" or "during a turn"), function()
+    with_group(function(h)
+      local g = h.g
+      local ready = starting and hold_start(g)
+      h.say("/add mock_codex:dev ORIGINAL")
+      if not starting then h.wait_prompt("dev", 1) end
+      local old, attempts = h.running("dev"), 0
+      local live, driver = old.live_id, old.member.driver
+      driver.can_steer = function() return true end
+      driver.is_running = driver.can_steer
+      driver.joins_channel_turn = driver.can_steer
+      driver.steer = function()
+        attempts = attempts + 1
+        return false, "rejected by mock"
+      end
+      h.say("/add mock_claude:reader after:dev review")
+      local reader = g._tasks[2]
+      h.go_on("@dev FOLLOW_UP")
+      local queued = g._tasks[3]
+      local ok, err = g:send_now(queued)
+      if starting then
+        assert_true(ok and queued.can_join and attempts == 0)
+        h.say("a note before startup finishes")
+        assert_true(queued.can_join and attempts == 0)
+        h.has("Sent as soon as the agent has started")
+        ready(nil)
+        h.wait_prompt("dev", 1)
+        h.lacks("Sent as soon as the agent has started")
+        h.has("## dev\nQueued")
+        h.noted("rejected by mock")
+        assert_true(not queued.can_join)
+      else
+        assert_true(not ok and err:find("rejected by mock", 1, true), tostring(err))
+      end
+      assert_true(attempts == 1 and queued.state == "queued" and not queued.sent)
+      assert_true(h.running("dev") == old and old.live_id == live and not old.resumed_by)
+      assert_true(reader.deps[1] == old and not g._got.dev[queued.msg])
+      assert_true(not h.prompts.dev[1]:find("FOLLOW_UP", 1, true))
+      h.say("a note while waiting")
+      assert_true(attempts == 1, "another message retried a rejected steer")
+      h.done("dev", "ORIGINAL_RESULT")
+      assert_true(h.wait_prompt("reader", 1):find("ORIGINAL_RESULT", 1, true))
+      local p = h.wait_prompt("dev", 2)
+      assert_true(h.running("dev") == queued and queued.live_id ~= live)
+      assert_true(select(2, p:gsub("FOLLOW_UP", "")) == 1, p)
+      h.done("dev", "followed up")
+      h.done("reader", "reviewed")
+      assert_true(#g._tasks == 0 and #h.prompts.dev == 2 and attempts == 1)
+      if starting then
+        local _, count = table.concat(h.notes, "\n"):gsub("rejected by mock", "")
+        assert_true(count == 1, "the deferred steer rejection is reported once")
+      end
+    end)
+  end)
+end
+
+run_test("tasks: reuse the panel and keep it open when a queued task has no log", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a first")
+    h.wait_prompt("a", 1)
+    h.say("/add mock_codex:b after:a second")
+    h.v:_set_prompt("draft")
+    local tasks = require("huddle.tasks")
+    local count = #vim.api.nvim_list_wins()
+    tasks.open(h.v)
+    local panel = h.v._tasks_panel
+    assert_true(panel.list[2].name == "b" and panel.list[2].task.state == "queued", "queued task")
+    vim.api.nvim_win_set_cursor(panel.win, { 4, 0 })
+    -- Keep the panel alive without scheduling its WinLeave cleanup.
+    vim.cmd("noautocmd wincmd p")
+    assert_true(vim.api.nvim_get_current_win() ~= panel.win, "focus left the panel")
+    tasks.open(h.v)
+    assert_true(h.v._tasks_panel == panel and #vim.api.nvim_list_wins() == count + 1, "one panel")
+    assert_true(vim.api.nvim_get_current_win() == panel.win and vim.fn.line(".") == 4, "kept the selected task")
+    vim.api.nvim_feedkeys("l", "xt", false)
+    h.noted("no log: this task has not started")
+    assert_true(h.v._tasks_panel == panel and vim.api.nvim_get_current_win() == panel.win and vim.fn.line(".") == 4, "still on b")
+    assert_true(not h.prompts.b and h.v:get_prompt_text() == "draft", "not released")
+    vim.api.nvim_feedkeys("q", "xt", false)
+    assert_true(not h.v._tasks_panel and not vim.api.nvim_buf_is_valid(panel.buf), "panel wiped")
+  end)
+end)
+
+run_test("tasks: @ on an internal workflow agent leaves the prompt and panel intact", function()
+  local workflows = { tiny = { steps = { { agent = "dev", prompt = "{goal}" } } } }
+  t.with_stubs(require("huddle.config").options, { workflows = workflows }, function()
+    with_group(function(h)
+      h.say("/tiny check")
+      h.wait_prompt("dev", 1)
+      h.v:_set_prompt("draft")
+      require("huddle.tasks").open(h.v)
+      local panel = h.v._tasks_panel
+      assert_true(panel.list[1].internal and panel.list[1].name == "dev", "workflow agent")
+      vim.api.nvim_feedkeys("@", "xt", false)
+      h.noted("dev is an internal workflow agent")
+      assert_true(vim.api.nvim_get_current_win() == panel.win and h.v._tasks_panel == panel, "panel stays open")
+      assert_true(h.v:get_prompt_text() == "draft" and not h.g.topics.dev, "no mention")
+      panel.close()
+    end)
+  end)
+end)
+
+run_test("tasks: silence starts at one minute since the last update and excludes permission waits", function()
+  local tasks = require("huddle.tasks")
+  local now = 200 * 1e9
+  local function line(status, seconds)
+    local entry = {
+      name = "dev", status = status, text = "work", agent = "", spent = "", deps = "", title = "",
+      task = { state = "running", started_ns = now - 120 * 1e9, heard_ns = now - seconds * 1e9 },
+    }
+    return tasks.build({ entry })[1]
+  end
+  t.with_stubs(vim.uv, { hrtime = function() return now end }, function()
+    assert_true(not line("running", 59):find("silent for", 1, true), "recent update")
+    local silent = line("running", 60)
+    assert_true(silent:find("2m 00s · silent for 1m 00s", 1, true), silent)
+    local waiting = line("permission", 90)
+    assert_true(waiting:find("needs you", 1, true) and not waiting:find("silent for", 1, true), waiting)
   end)
 end)

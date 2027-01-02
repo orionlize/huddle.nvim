@@ -1,4 +1,4 @@
----/focus, threads, unread answers, /context, /search, /reset, file conflicts, and /rename, /archive, /restore, /star.
+---/focus, /reply, unread answers, /context, /search, /reset, file conflicts, and /rename, /archive, /restore.
 local t = require("helpers")
 local bc = require("huddle")
 
@@ -8,7 +8,6 @@ local run_test = t.run_test
 local with_group = t.with_group
 local with_stubs = t.with_stubs
 
-local channels = require("huddle.channels")
 local search = require("huddle.search")
 local view_mod = require("huddle.view")
 
@@ -75,7 +74,7 @@ run_test("focus: only one agent is shown, and nothing that needs the user is hid
     h.lacks("AAA")
     h.has("Only b, your notes, and warnings")
     -- Work goes on, and a question of the other agent is shown.
-    h.say("@a more")
+    h.go_on("@a more")
     h.wait_prompt("a", 2)
     h.lacks("@a more")
     h.g.members.a:_on_event({ type = "permission", tool_call = { title = "rm x" }, options = {}, respond = function() end })
@@ -131,36 +130,21 @@ run_test("focus: the window starts at the top", function()
   end)
 end)
 
-run_test("threads: replies stand below their answer, fold, and give newcomers the discussion", function()
+run_test("reply: a message to the agent of an answer, with a reference to it", function()
   with_group(function(h)
     ask(h, "/add mock_claude:a one", "a", "ROOT")
     ask(h, "/add mock_codex:b two", "b", "LATER")
-    local p = ask(h, "/reply #r1 why?", "a", "BECAUSE")
-    has(p, "@a #r1 why?")
+    has(ask(h, "/reply #r1 why?", "a", "BECAUSE"), "@a #r1 why?")
     local text = h.text()
-    assert_true(text:find("BECAUSE", 1, true) < text:find("LATER", 1, true), "below the root: " .. text)
-    wait_for(function() return not h.v:is_cursor_in_prompt() end, 1000, "went to the thread")
+    assert_true(text:find("BECAUSE", 1, true) > text:find("LATER", 1, true), "in the order of time: " .. text)
 
-    -- A reply to a reply is in the same thread; b has not seen it so far.
-    p = ask(h, "/reply #r3 @b do you agree?", "b", "AGREED")
+    -- Others get only the answer that it is about.
+    local p = ask(h, "/reply #r3 @b do you agree?", "b", "AGREED")
     has(p, "BECAUSE")
-    has(p, "@a #r1 why?")
-    assert_true(h.g.messages[#h.g.messages].thread == 1, vim.inspect(h.g.messages[#h.g.messages]))
+    lacks(p, "ROOT")
     p = ask(h, "/reply #r1 /add mock_agy:c sum up", "c", "SUM")
     has(p, "ROOT")
-    has(p, "AGREED")
-    has(virt_text(h.v), "▾ 6 in thread")
-
-    h.v:goto_message(h.g:_answer(3))
-    press("za")
-    h.lacks("BECAUSE")
-    h.has("LATER")
-    assert_true(h.v:topic_at_cursor() == "a" and h.v._folds[1], "on the root")
-    h.v:focus_prompt(false)
-    h.v:_update_hint()
-    has(virt_text(h.v), "▸ 6 in thread")
-    h.v:goto_message(h.g:_answer(4))
-    h.has("AGREED")
+    lacks(p, "AGREED")
 
     -- With the key, in a window.
     h.v:goto_message(h.g:_answer(5))
@@ -169,11 +153,7 @@ run_test("threads: replies stand below their answer, fold, and give newcomers th
     press("<CR>")
     has(h.wait_prompt("c", 2), "@c #r5 thanks")
     h.done("c", "WELCOME")
-    assert_true(h.g:_answer(6).thread == 1, "same thread")
 
-    reopen(h)
-    text = h.text()
-    assert_true(text:find("WELCOME", 1, true) < text:find("LATER", 1, true), "after a restart: " .. text)
     refused(h, "/reply #r9 x", "there is no answer #r9")
     refused(h, "/reply x", "name the answer")
     h.say("/remove a")
@@ -181,55 +161,49 @@ run_test("threads: replies stand below their answer, fold, and give newcomers th
   end)
 end)
 
-run_test("threads: a newcomer gets the root, and recalling after a restart reaches all readers", function()
+run_test("reply: channels saved with threads are shown in the order of time", function()
+  with_group(function(h)
+    local path = h.g:path()
+    vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+    vim.fn.writefile(vim.tbl_map(vim.json.encode, {
+      { from = "user", text = "/add mock_claude:a one", to = { "a" }, names = { a = "mock_claude" }, uid = "1" },
+      { from = "a", id = 1, text = "ROOT", provider = "mock_claude", reply_to = "1" },
+      { from = "user", text = "LATER", uid = "2" },
+      { from = "user", text = "@a #r1 why?", to = { "a" }, names = { a = "mock_claude" }, uid = "3", thread = 1 },
+      { from = "a", id = 2, text = "BECAUSE", provider = "mock_claude", reply_to = "3", thread = 1 },
+    }), path)
+    reopen(h)
+    local text = h.text()
+    local root, later, because = text:find("ROOT", 1, true), text:find("LATER", 1, true), text:find("BECAUSE", 1, true)
+    assert_true(root and later and because and root < later and later < because, text)
+  end)
+end)
+
+run_test("recall: after a restart it reaches the agents that have read the message", function()
   with_group(function(h)
     local function reset_by_recall(text)
       local msg = vim.iter(h.g.messages):find(function(m) return m.text:find(text, 1, true) end)
       assert_true(msg and h.g:recall({ msg }), "recalled: " .. text)
-      local last = h.g.messages[#h.g.messages]
-      return last.reset or {}
+      return h.g.messages[#h.g.messages].reset or {}
     end
-    local function session(name)
-      h.g.members[name]:_on_event({ type = "session", session_id = "s-" .. name })
-    end
-    ask(h, "/add mock_claude:a one", "a", "ROOT")
-    ask(h, "/reply #r1 why?", "a", "SUB")
-    h.say("/add mock_agy:other")
-    h.say("/reply #r2 @b what do you think?")
-    h.v:clear_prompt()
-    h.say("/add mock_codex:b")
-    h.say("/reply #r2 @b what do you think?")
-    local p = h.wait_prompt("b", 1)
-    local root, asked, sub = p:find("ROOT", 1, true), p:find("why?", 1, true), p:find("SUB", 1, true)
-    assert_true(root and asked and sub and root < asked and asked < sub, p)
-    assert_true(select(2, p:gsub("SUB", "")) == 1, "only once: " .. p)
-    session("b")
-    h.done("b", "OPINION")
-
-    -- a gets a message but gives no answer; b reads it in the thread.
-    h.say("/reply #r1 @a WRONG")
-    h.wait_prompt("a", 3)
-    session("a")
-    h.g:cancel_task(h.g._running.a)
-    h.finish.a(nil, { stop_reason = "cancelled" })
-    vim.wait(40)
-    ask(h, "/reply #r1 @b go on", "b", "READ IT")
-    reopen(h)
-    assert_true(h.g._session_ids.a == "s-a" and h.g._session_ids.b == "s-b", vim.inspect(h.g._session_ids))
-    local names = reset_by_recall("WRONG")
-    assert_true(vim.deep_equal(names, { "a", "b" }), vim.inspect(names))
-    assert_true(not h.g._session_ids.a and not h.g._session_ids.b, "not resumed")
-
-    -- b has read this one in a turn that gave no answer, or that Neovim interrupted.
-    for i, how in ipairs({ "cancelled", "interrupted" }) do
-      ask(h, "@b fresh" .. i, "b", "OK" .. i)
-      session("b")
-      h.say("/reply #r1 @other SECRET" .. i)
+    ask(h, "/add mock_claude:other,mock_codex:b @b one", "b", "ROOT")
+    for i, how in ipairs({ "answered", "cancelled", "interrupted" }) do
+      local count = #(h.prompts.b or {})
+      h.go_on("@b fresh" .. i)
+      h.wait_prompt("b", count + 1)
+      h.done("b", "OK" .. i)
+      h.g.members.b:_on_event({ type = "session", session_id = "s-b" })
+      -- b is told what the other one is doing while it works.
+      h.go_on("@other SECRET" .. i)
       h.wait_prompt("other", 1)
+      h.go_on("@b and now" .. i)
+      local p = h.prompts.b[#h.prompts.b]
+      wait_for(function() p = h.prompts.b[#h.prompts.b] return p:find("and now" .. i, 1, true) end, 1000, "prompt")
+      has(p, "SECRET" .. i)
       h.done("other", "x")
-      h.say("/reply #r1 @b and now" .. i)
-      h.wait_prompt("b", 2)
-      if how == "cancelled" then
+      if how == "answered" then
+        h.done("b", "READ IT")
+      elseif how == "cancelled" then
         h.g:cancel_task(h.g._running.b)
         h.finish.b(nil, { stop_reason = "cancelled" })
         vim.wait(40)
@@ -240,6 +214,7 @@ run_test("threads: a newcomer gets the root, and recalling after a restart reach
       reopen(h)
       assert_true(h.g._session_ids.b == "s-b", how)
       assert_true(vim.tbl_contains(reset_by_recall("SECRET" .. i), "b"), how)
+      assert_true(not h.g._session_ids.b, "not resumed")
     end
   end)
 end)
@@ -306,6 +281,10 @@ run_test("context: shows the next prompt without changing it", function()
     h.say("/context a")
     wait_for(function() return vim.api.nvim_get_current_buf() ~= h.v.buf end, 1000, "window")
     has(t.buf_text(0), "# Context of a")
+    -- The next task has a session of its own, also after earlier answers.
+    has(t.buf_text(0), "Session: new")
+    has(t.buf_text(0), 'You are "a"')
+    assert_true(not t.buf_text(0):find("TWO", 1, true), "not what earlier tasks have")
     press("q")
     assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "closed")
     refused(h, "/context", "name the agent")
@@ -333,9 +312,9 @@ end)
 
 run_test("reset: an agent starts again without its messages, but keeps its role and answers", function()
   with_group(function(h)
-    ask(h, "/add mock_claude:a role:tester SECRET", "a", "FIRST")
+    ask(h, "/add mock_claude:a role:developer SECRET", "a", "FIRST")
     h.g.members.a:_on_event({ type = "session", session_id = "s-1" })
-    h.say("@a two")
+    h.go_on("@a two")
     h.wait_prompt("a", 2)
     refused(h, "/reset a", "a is working")
     h.done("a", "SECOND")
@@ -343,11 +322,11 @@ run_test("reset: an agent starts again without its messages, but keeps its role 
     h.has("New sessions without the earlier messages: a")
     h.has("SECOND")
     for round = 1, 2 do
-      h.say("@a three")
+      h.go_on("@a three")
       local p = h.wait_prompt("a", round == 1 and 3 or 1)
       lacks(p, "SECRET")
       lacks(p, "SECOND")
-      has(p, 'Your role in this channel is "tester"')
+      has(p, 'Your role in this channel is "developer"')
       has(p, "You are \"a\" in the channel")
       assert_true(h.g.members.a.resume_id == nil, "new session")
       if round == 1 then
@@ -358,6 +337,33 @@ run_test("reset: an agent starts again without its messages, but keeps its role 
     h.done("a", "THREE")
     has(ask(h, "@a four #r1", "a", "FOUR"), "FIRST")
   end)
+end)
+
+run_test("reset: nothing is reset if one of the agents cannot start a new session", function()
+  local providers = require("huddle.config").options.providers
+  for _, broken in ipairs({ { adapter = "codex", cmd = { "/no/such/cli" } }, false }) do
+    with_group(function(h)
+      ask(h, "/add mock_claude:a one", "a", "FIRST")
+      ask(h, "/add mock_codex:b two", "b", "SECOND")
+      local a, b, count = h.g.members.a, h.g.members.b, #h.g.messages
+      local states = { a.state, b.state }
+      local saved = providers.mock_codex
+      providers.mock_codex = broken or nil
+      local ok, err = pcall(function()
+        refused(h, "/reset all", "b cannot start a new session, so nothing was reset")
+        assert_true(h.g.members.a == a and h.g.members.b == b, "the sessions are kept")
+        assert_true(a.state == states[1] and b.state == states[2], "and not stopped")
+        assert_true(#h.g.messages == count, "no /reset in the channel")
+        assert_true(h.g:has_context("a") and h.g:has_context("b"), "the context is kept")
+        h.say("/reset a")
+        assert_true(h.g.members.a ~= a and not h.g:has_context("a"), "the other one can be reset")
+      end)
+      providers.mock_codex = saved
+      assert_true(ok, tostring(err))
+      h.say("/reset b")
+      assert_true(h.g.members.b ~= b and #h.g.members.b.blocks == 0, "works again with the CLI")
+    end)
+  end
 end)
 
 run_test("conflicts: two agents that edit one file at the same time", function()
@@ -382,7 +388,7 @@ run_test("conflicts: two agents that edit one file at the same time", function()
     h.done("c", "C")
 
     -- One after the other is fine.
-    h.say("@c three")
+    h.go_on("@c three")
     h.wait_prompt("c", 2)
     local _, before = h.text():gsub("at the same time", "")
     h.g.members.c:_on_event(edit_event("t6", file))
@@ -438,7 +444,7 @@ run_test("search: words, agents, times, and channels, also in the archive", func
   end)
 end)
 
-run_test("channels: rename, star, archive, and restore", function()
+run_test("channels: rename, order, archive, and restore", function()
   with_group(function(h)
     refused(h, "/rename x", "main keeps its name")
     refused(h, "/archive", "main cannot be archived")
@@ -452,30 +458,40 @@ run_test("channels: rename, star, archive, and restore", function()
     refused(h, "/archive", "nothing in this channel")
     ask(h, "/add mock_claude:a one", "a", "ONE")
     h.g.members.a:_on_event({ type = "session", session_id = "s-1" })
-    h.say("@a two")
+    h.go_on("@a two")
     h.wait_prompt("a", 2)
     refused(h, "/rename new", "agents are working")
     refused(h, "/archive", "unfinished tasks")
     h.done("a", "TWO")
-    h.say("/star")
     refused(h, "/rename main", "already")
     h.say("/rename 新的")
     assert_true(h.g.channel == "新的" and h.v._channel == "新的", h.g.channel)
     has(vim.api.nvim_buf_get_name(h.v.buf), "huddle://channel-新的/")
     assert_true(vim.deep_equal(vim.tbl_map(function(c) return c.name end, view_mod.channels(h.cwd)), { "main", "新的" }), vim.inspect(view_mod.channels(h.cwd)))
-    assert_true(channels.starred(h.cwd)["新的"] and not channels.starred(h.cwd).old, "the star moves too")
-    local p = ask(h, "@a three", "a", "THREE")
+    h.go_on("@a three")
+    local p = h.wait_prompt("a", 3)
+    h.done("a", "THREE")
     has(p, "This channel is called 新的 now")
     lacks(ask(h, "@a four", "a", "FOUR"), "is called")
 
     bc.open_channel({ cwd = h.cwd, channel = "aaa" })
     table.insert(h.views, view_mod.get(vim.api.nvim_get_current_buf()))
     vim.api.nvim_set_current_buf(h.v.buf)
-    assert_true(view_mod.channels(h.cwd)[2].name == "新的", "starred first")
+    -- After main, the one that was used last comes first.
+    local function names()
+      return vim.tbl_map(function(c) return c.name end, view_mod.channels(h.cwd))
+    end
+    view_mod.get(h.views[#h.views].buf).session:send_prompt("a note")
+    vim.uv.fs_utime(h.group.log_path(h.cwd, "aaa"), 1000, 1000)
+    assert_true(vim.deep_equal(names(), { "main", "新的", "aaa" }), vim.inspect(names()))
+    vim.uv.fs_utime(h.group.log_path(h.cwd, "aaa"), 4e9, 4e9)
+    assert_true(vim.deep_equal(names(), { "main", "aaa", "新的" }), vim.inspect(names()))
+    vim.uv.fs_utime(h.group.log_path(h.cwd, "aaa"), 1000, 1000)
     local labels
-    with_stubs(vim.ui, { select = function(items, opts) labels = vim.tbl_map(opts.format_item, items) end }, function() view_mod.select_channel(h.cwd) end)
-    has(labels[2], "★ #新的 — ")
-    has(labels[2], "a: FOUR")
+    view_mod.select_channel(h.cwd)
+    has(vim.fn.getline(3), "#新的")
+    has(vim.fn.getline(4), "a: FOUR")
+    t.in_panel("q")
 
     h.say("/archive")
     wait_for(function() return h.v._closed end, 1000, "archived")
@@ -484,7 +500,10 @@ run_test("channels: rename, star, archive, and restore", function()
     with_stubs(vim.ui, { select = function(items, opts, cb)
       labels = vim.tbl_map(opts.format_item, items)
       cb(items[#items])
-    end }, function() view_mod.select_channel(h.cwd) end)
+    end }, function()
+      view_mod.select_channel(h.cwd)
+      t.in_panel("A")
+    end)
     has(labels[1], "#新的 · archived ")
     local restored = view_mod.get(vim.api.nvim_get_current_buf())
     table.insert(h.views, restored)
@@ -513,18 +532,18 @@ run_test("channels: rename, star, archive, and restore", function()
   end)
 end)
 
-run_test("threads: a new session with an old name gets the root that the name wrote", function()
+run_test("reply: a new session with an old name gets the answer that the name wrote", function()
   for _, how in ipairs({ "reset", "remove", "reset while queued" }) do
     with_group(function(h)
       local function count(text, part)
         return select(2, text:gsub(part, ""))
       end
       ask(h, "/add mock_claude:a one", "a", "ROOT")
-      ask(h, "/reply #r1 /add mock_codex:b explain", "b", "SUB")
+      h.say("/add mock_codex:b")
       if how == "reset while queued" then
         h.say("@b work")
-        h.wait_prompt("b", 2)
-        h.say("/reply #r2 @a after:b go on")
+        h.wait_prompt("b", 1)
+        h.say("/reply #r1 @a after:b go on")
         h.say("/reset a")
         h.done("b", "WORKED")
       else
@@ -534,23 +553,230 @@ run_test("threads: a new session with an old name gets the root that the name wr
           h.say("/remove a")
           h.say("/add mock_agy:a")
         end
-        h.say("/reply #r2 @a go on")
+        h.say("/reply #r1 @a go on")
       end
       local p = h.wait_prompt("a", 2)
-      assert_true(count(p, "ROOT") == 1 and count(p, "SUB") == 1, how .. ": " .. p)
-      assert_true(p:find("ROOT", 1, true) < p:find("SUB", 1, true), how .. ": " .. p)
+      assert_true(count(p, "ROOT") == 1, how .. ": " .. p)
       h.g.members.a:_on_event({ type = "session", session_id = "s-a" })
       h.done("a", "MORE")
 
       -- The session knows it now, also after a restart, so it is not sent again but a recall reaches it.
-      p = ask(h, "/reply #r2 @a and then?", "a", "THEN")
+      p = ask(h, "@a and then?", "a", "THEN")
       lacks(p, "ROOT")
       reopen(h)
       assert_true(h.g._session_ids.a == "s-a", how)
-      p = ask(h, "/reply #r2 @a at last?", "a", "LAST")
+      p = ask(h, "@a at last?", "a", "LAST")
       lacks(p, "ROOT")
       assert_true(h.g:recall({ h.g:_answer(1) }), how)
       assert_true(vim.tbl_contains(h.g.messages[#h.g.messages].reset or {}, "a"), how .. ": recall reaches a")
     end)
   end
+end)
+
+---@param h table
+---@param pattern string
+local function cursor_to(h, pattern)
+  h.v:render_now()
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  assert_true(vim.fn.search(pattern, "cW") > 0, "no line " .. pattern .. " in:\n" .. h.text())
+end
+
+run_test("card: a message to several agents has a line for each, and za opens one answer or all", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a,mock_codex:b,mock_agy:c @a one @b two @c after:a three")
+    h.wait_prompt("a", 1)
+    h.wait_prompt("b", 1)
+    h.has("▸ Agents · 0/3 completed\na            ")
+    h.has("c            Waiting for a")
+    h.lacks("## a")
+
+    h.done("a", "ANSWER_A")
+    h.wait_prompt("c", 1)
+    h.has("▸ Agents · 1/3 completed\na            Done")
+    h.lacks("ANSWER_A")
+
+    -- One answer.
+    cursor_to(h, "^a  ")
+    assert_true(h.v:topic_at_cursor() == "a", "the keys for a title work on the line")
+    h.v:toggle_block_at_cursor()
+    h.has("## a · #r1")
+    h.has("ANSWER_A")
+    cursor_to(h, "^## a")
+    h.v:toggle_block_at_cursor()
+    h.lacks("ANSWER_A")
+    -- There is nothing to open yet.
+    cursor_to(h, "^b  ")
+    h.v:toggle_block_at_cursor()
+    h.noted("this step has no answer")
+
+    -- What waits for the user is shown in full.
+    h.member("b"):_on_event({ type = "permission", tool_call = { toolCallId = "p", title = "rm x" }, options = { { optionId = "a", name = "Allow", kind = "allow_once" } }, respond = function() end })
+    h.has("### Permission Required\nrm x")
+    h.g:resolve_permission(h.g.pending_permissions[1], { optionId = "a", name = "Allow", kind = "allow_once" })
+    h.lacks("## b")
+
+    -- A failure is not completed, and its error can be read.
+    h.finish["b"]("BROKEN " .. ("x"):rep(150), nil)
+    vim.wait(30)
+    h.done("c", "ANSWER_C")
+    h.has("▸ Agents · 2/3 completed")
+    cursor_to(h, "^b  ")
+    h.v:toggle_block_at_cursor()
+    h.has(("x"):rep(150))
+    h.v:toggle_block_at_cursor()
+
+    -- All answers.
+    cursor_to(h, "^▸ Agents")
+    h.v:toggle_block_at_cursor()
+    h.has("▾ Agents · 2/3 completed")
+    h.has("ANSWER_A")
+    h.has("ANSWER_C")
+    cursor_to(h, "^▾ Agents")
+    h.v:toggle_block_at_cursor()
+    h.lacks("ANSWER_A")
+
+    -- Going to an answer opens it.
+    h.v:goto_task(h.g.turn_of[vim.iter(h.g.blocks):find(function(b) return b.text == "ANSWER_C" end).id])
+    assert_true(vim.api.nvim_get_current_line():match("^## c") ~= nil, "at the answer")
+    h.lacks("ANSWER_A")
+
+    -- Another reading of the log links the answers to the message again.
+    vim.api.nvim_buf_delete(h.v.buf, { force = true })
+    vim.wait(30)
+    h.open()
+    h.has("▸ Agents · 2/3 completed\na            Done")
+    h.lacks("ANSWER_A")
+  end)
+end)
+
+run_test("card: a message to one agent has none, and a focus shows the message and the answer of its agent", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a,mock_codex:b BOTH")
+    h.wait_prompt("a", 1)
+    h.wait_prompt("b", 1)
+    h.done("a", "ANSWER_A")
+    h.done("b", "ANSWER_B")
+    h.say("@a ALONE")
+    h.wait_prompt("a", 2)
+    h.done("a", "ANSWER_ALONE")
+    h.has("ANSWER_ALONE")
+    assert_true(select(2, h.text():gsub("Agents ·", "")) == 1, h.text())
+
+    h.v:set_focus("b")
+    h.has("BOTH")
+    h.has("ANSWER_B")
+    h.lacks("ANSWER_A")
+    h.lacks("Agents ·")
+    h.lacks("ALONE")
+    h.v:set_focus(nil)
+    h.has("▸ Agents · 2/2 completed")
+    h.lacks("ANSWER_B")
+  end)
+end)
+
+run_test("card: a later message in the same turn takes over the line of its agent only", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a,mock_codex:b BOTH")
+    h.wait_prompt("a", 1)
+    h.wait_prompt("b", 1)
+    local driver = h.member("a").driver
+    driver.can_steer = function() return true end
+    driver.joins_channel_turn = driver.can_steer
+    driver.steer = function(_, _, id)
+      vim.schedule(function() h.member("a"):_on_event({ type = "steer_applied", id = id }) end)
+      return true
+    end
+    h.go_on("@a MORE")
+    local queued = vim.iter(h.g._items):map(function(item) return item.task end):find(function(task) return task.state == "queued" end)
+    assert_true(queued ~= nil, "queued")
+    assert_true(h.g:send_now(queued))
+    vim.wait(30)
+    h.done("a", "ANSWER_A")
+    h.done("b", "ANSWER_B")
+    -- It is the answer to the second message, which has no card.
+    h.has("ANSWER_A")
+    h.lacks("ANSWER_B")
+    h.has("▸ Agents · 2/2 completed\na            Done")
+    cursor_to(h, "^a  ")
+    h.v:render_now()
+    assert_true(vim.api.nvim_get_current_line():match("^a  ") ~= nil, "the cursor stays")
+    h.v:toggle_block_at_cursor()
+    assert_true(vim.api.nvim_get_current_line():match("^## a") ~= nil, "at the answer")
+  end)
+end)
+
+run_test("card: a channel that is shown again opens the first new answer", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a,mock_codex:b BOTH")
+    h.wait_prompt("a", 1)
+    h.wait_prompt("b", 1)
+    h.v:render_now()
+    vim.cmd("enew")
+    h.done("a", "ANSWER_A")
+    h.done("b", "ANSWER_B")
+    vim.api.nvim_set_current_buf(h.v.buf)
+    vim.wait(50)
+    assert_true(vim.api.nvim_get_current_line():match("^## a") ~= nil, "at " .. vim.api.nvim_get_current_line())
+    h.has("ANSWER_A")
+    h.lacks("ANSWER_B")
+  end)
+end)
+
+run_test("search: enforces MAX_RESULTS cap, h/w time units, @/instance from-matching, missing time, and UTF-8 snippet truncation", function()
+  with_group(function(h)
+    local path = h.group.log_path(h.cwd)
+    vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+    local now = os.time()
+    local lines = {}
+    -- 205 timestamped messages sharing the same time + 1 timeless message + 1 long UTF-8 message
+    for i = 1, 205 do
+      lines[#lines + 1] = vim.json.encode({ from = "user", text = "bulk_hit_" .. i, time = now - 60 })
+    end
+    lines[#lines + 1] = vim.json.encode({ from = "user", text = "timeless_hit" })
+    lines[#lines + 1] = vim.json.encode({
+      from = "dev#02",
+      id = 1,
+      provider = "mock_codex",
+      text = ("前缀"):rep(35) .. "目标关键字" .. ("后缀"):rep(40),
+      time = now - 30,
+    })
+    vim.fn.writefile(lines, path)
+
+    -- MAX_RESULTS = 200 cap with more = true and reverse tie-breaking for equal timestamps
+    local res, more = search.run(h.cwd, assert(search.parse("bulk_hit")))
+    assert_true(#res == search.MAX_RESULTS and more == true, vim.inspect({ #res, more }))
+    assert_true(res[1].msg.text == "bulk_hit_205" and res[200].msg.text == "bulk_hit_6", vim.inspect({ res[1].msg.text, res[200].msg.text }))
+
+    -- Relative h/d/w units with fixed clock, from:@dev#01 stripping @ and matching base name dev#02, from:you -> user, invalid in:
+    local fixed_now, orig_time = 1700000000, os.time
+    with_stubs(os, {
+      time = function(tbl)
+        return tbl == nil and fixed_now or orig_time(tbl)
+      end,
+    }, function()
+      local q_hw = assert(search.parse("bulk_hit since:2h until:0h"))
+      assert_true(q_hw.since == fixed_now - 2 * 3600 and q_hw.until_ == fixed_now, vim.inspect(q_hw))
+      local q_d = assert(search.parse("since:3d"))
+      assert_true(q_d.since == fixed_now - 3 * 86400, vim.inspect(q_d))
+      local q_w = assert(search.parse("since:2w"))
+      assert_true(q_w.since == fixed_now - 2 * 7 * 86400, vim.inspect(q_w))
+    end)
+    assert_true(assert(search.parse("from:you")).from == "user", "you -> user")
+    local _, bad_in = search.parse("in:bad/name")
+    assert_true(bad_in ~= nil, "invalid channel name in in:")
+
+    -- Timeless message excluded when since/until is present, included otherwise
+    assert_true(#search.run(h.cwd, assert(search.parse("timeless_hit"))) == 1, "timeless found without time filter")
+    assert_true(#search.run(h.cwd, assert(search.parse("timeless_hit since:1d"))) == 0, "timeless excluded with since:")
+
+    -- from:@dev matches dev#02 and long multibyte snippet matches exact UTF-8 character slice with ellipsis
+    local utf8_res = search.run(h.cwd, assert(search.parse("目标关键字 from:@dev")))
+    assert_true(#utf8_res == 1, vim.inspect(utf8_res))
+    local parts = vim.split(utf8_res[1].label, " · ", { plain = true })
+    local snip = parts[#parts]
+    local want_snip = "..." .. ("前缀"):rep(20) .. "目标关键字" .. ("后缀"):rep(37) .. "后..."
+    assert_true(snip == want_snip, "snippet mismatch: " .. vim.inspect({ got = snip, want = want_snip }))
+    local utf8_ok, positions = pcall(vim.str_utf_pos, snip)
+    assert_true(utf8_ok and #positions == 126, vim.inspect({ utf8_ok, positions and #positions }))
+  end)
 end)

@@ -47,6 +47,8 @@ local M = {}
 ---@class huddle.Session
 ---@field group? huddle.Group the channel this session works for
 ---@field group_name? string name of this session in the group, such as "claude#02"
+---@field group_key? string internal key in group maps (`group_name`, or `<run_id>:<name>` for a workflow bot)
+---@field workflow_bot? boolean internal agent of a workflow run, not a channel topic
 ---@field resume_id? string CLI session that a session of a group continues
 ---@field fork_at? number the session of a group is a copy of `resume_id` as it was at this time, in seconds
 ---@field options_changed? boolean the user has set an option; it is lost when the CLI is restarted
@@ -65,7 +67,8 @@ local M = {}
 ---@field commands table[]
 ---@field skills table[]
 ---@field skills_loaded boolean
----@field usage? table
+---@field usage? { used?: integer, size?: integer, cost?: number } tokens in the context and room for them, and the cost of the session
+---@field turn_usage? huddle.Usage of the current or the last turn
 ---@field pending_permissions huddle.Block[]
 ---@field stderr_tail string[]
 ---@field input_history string[]
@@ -75,6 +78,7 @@ local M = {}
 ---@field private _turn_active boolean
 ---@field private _thinking_started_ns? integer
 ---@field private _started boolean
+---@field private _pending_start? table
 ---@field private _pre_perm_state? string
 ---@field private _on_change? fun(reason: string)
 ---@field private _on_permission? fun(block: huddle.Block)
@@ -358,12 +362,18 @@ function Session:start(load_session_id, fork_at)
   if not self.driver then
     return
   end
+  local pending = {}
+  self._pending_start = pending
   self:_set_state("starting")
   self._closing_on_error = false
   self._started = false
   self:_emit("state")
 
   self.driver:start(load_session_id, function(err, info)
+    if self._pending_start ~= pending then
+      return
+    end
+    self._pending_start = nil
     if err then
       local msg = format_error(err)
       if msg:lower():find("auth", 1, true) or msg:lower():find("login", 1, true) then
@@ -434,12 +444,15 @@ function Session:send_prompt(text, on_done, opts)
   }
   self._turn_active = true
   self._turn_plan_block = nil
+  self.turn_usage = nil
+  local prompt_block, started_ns = self.blocks[#self.blocks], vim.uv.hrtime()
   self:_set_state("thinking")
   self:_emit("prompt")
 
   local turn_start_idx = #self.blocks
   self.driver:send_prompt(trimmed, function(err, res)
     self._turn_active = false
+    local was_cancelled = self.state == "cancelling"
     local reason = type(res) == "table" and res.stop_reason or nil
     self._held_steers = {}
     self:_settle_steers((err or reason == "cancelled" or reason == "interrupted") and "dropped" or "applied")
@@ -472,12 +485,14 @@ function Session:send_prompt(text, on_done, opts)
       self:add_notice("info", "Turn stopped: " .. tostring(res.stop_reason))
     end
     self:_add_changed_files(turn_start_idx + 1)
+    prompt_block.took = math.floor((vim.uv.hrtime() - started_ns) / 1e9 + 0.5)
+    prompt_block.usage = self.turn_usage
     self.last_outcome = err and "failed" or ((reason == "cancelled" or reason == "interrupted") and "cancelled" or "done")
     self:_emit("turn_end")
     if on_done then
       on_done(err, res)
     end
-    self:_send_reject_reasons(not err and reason ~= "cancelled" and reason ~= "interrupted")
+    self:_send_reject_reasons(not err and not was_cancelled and reason ~= "cancelled" and reason ~= "interrupted")
   end)
 
   return true
@@ -533,6 +548,11 @@ function Session:cancel()
     return
   end
   self:_set_state("cancelling")
+  local held = self._held_steers
+  self._held_steers = {}
+  for _, steer in ipairs(held) do
+    self:_finish_steer(steer.id, "dropped")
+  end
   self.driver:cancel()
   self:_emit("state")
 end
@@ -541,11 +561,16 @@ function Session:stop()
   if self.state == "stopped" then
     return
   end
+  -- Stopping the driver may immediately fail a pending start, or finish it after a restart.
+  self._pending_start = nil
   self._reject_reasons = {}
   self._held_steers = {}
   self:_resolve_all_permissions_cancelled()
   self:_finalize_open_tools("cancelled")
   self:_settle_steers("dropped")
+  if self._turn_active then
+    self.last_outcome = "cancelled"
+  end
   self._turn_active = false
   self._started = false
   self:_set_state("stopped")
@@ -589,7 +614,7 @@ function Session:_on_event(event)
           parent_id = event.parent_id,
         })
       end
-      if #self.pending_permissions == 0 and self._turn_active then
+      if #self.pending_permissions == 0 and self._turn_active and self.state ~= "cancelling" then
         self:_set_state("streaming")
       end
       self:_emit("stream")
@@ -663,7 +688,9 @@ function Session:_on_event(event)
     end
     self.pending_permissions[#self.pending_permissions + 1] = blk
     self:_append_block(blk)
-    self:_set_state("permission")
+    if self.state ~= "cancelling" then
+      self:_set_state("permission")
+    end
     self:_emit("permission")
     if self._on_permission then
       self._on_permission(blk)
@@ -691,7 +718,9 @@ function Session:_on_event(event)
     end
     self.pending_permissions[#self.pending_permissions + 1] = blk
     self:_append_block(blk)
-    self:_set_state("permission")
+    if self.state ~= "cancelling" then
+      self:_set_state("permission")
+    end
     self:_emit("permission")
     if self._on_permission then
       self._on_permission(blk)
@@ -722,17 +751,12 @@ function Session:_on_event(event)
       self:_emit("skills")
     end
   elseif etype == "usage" then
-    self.usage = {
-      used = event.used,
-      size = event.size,
-      cost = event.cost,
-      duration_ms = event.duration_ms,
-      num_turns = event.num_turns,
-      input_tokens = event.input_tokens,
-      output_tokens = event.output_tokens,
-      cache_read_tokens = event.cache_read_tokens,
-      cache_creation_tokens = event.cache_creation_tokens,
-    }
+    local before = self.usage or {}
+    -- Not every event has all of it.
+    self.usage = { used = event.used or before.used, size = event.size or before.size, cost = event.cost or before.cost }
+    if event.turn then
+      self.turn_usage = util.add_usage(self.turn_usage, event.turn)
+    end
     self:_emit("usage")
   elseif etype == "notice" then
     self:add_notice(event.level or "info", tostring(event.text or ""), event.tag)
@@ -843,11 +867,31 @@ function Session:_upsert_tool_call(update)
   self:_emit(is_stream_only and "tool_stream" or "tool")
 end
 
+---Allow the waiting requests that a new rule covers. The CLI does not check them again when the rule is added.
+---@param rule string
+---@param except? huddle.Block the request that the rule comes from
+function Session:allow_covered(rule, except)
+  for _, blk in ipairs(vim.list_slice(self.pending_permissions)) do
+    local covered = blk ~= except and vim.iter(blk.options or {}):any(function(opt)
+      return opt._rule == rule
+    end)
+    for _, opt in ipairs(covered and blk.options or {}) do
+      if opt.kind == "allow_once" then
+        self:resolve_permission(blk, vim.tbl_extend("force", opt, { name = "Allowed by " .. rule }))
+        break
+      end
+    end
+  end
+end
+
 ---@param block huddle.Block
 ---@param option? table
 function Session:resolve_permission(block, option)
   if not block or block.perm_state ~= "pending" then
     return
+  end
+  if option and option._rule then
+    self:allow_covered(option._rule, block)
   end
   block._prompting = false
   for i, p in ipairs(self.pending_permissions) do
@@ -876,7 +920,7 @@ function Session:resolve_permission(block, option)
   block.respond = nil
 
   if #self.pending_permissions == 0 then
-    if self._turn_active then
+    if self._turn_active and self.state ~= "cancelling" then
       self:_set_state((self._pre_perm_state == "streaming") and "streaming" or "thinking")
     elseif self.state == "permission" then
       self:_set_state("idle")

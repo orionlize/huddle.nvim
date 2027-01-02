@@ -2,6 +2,8 @@ local commands = require("huddle.commands")
 local completion_blink = require("huddle.completion.blink")
 local config = require("huddle.config")
 local permission = require("huddle.permission")
+local skills = require("huddle.skills")
+local util = require("huddle.util")
 local view = require("huddle.view")
 
 local M = {}
@@ -22,6 +24,20 @@ function M.setup(opts)
       end
     end,
   })
+  if cfg.skills and cfg.skills.auto_install == true then
+    local results, err = skills.install()
+    if not results then
+      util.notify("bundled skills auto_install failed: " .. tostring(err), vim.log.levels.WARN)
+    else
+      local errors = vim.tbl_filter(function(item)
+        return item.status == "error"
+      end, results)
+      if #errors > 0 then
+        local text = skills.format_results(errors)
+        util.notify("bundled skills auto_install:\n" .. text, vim.log.levels.WARN)
+      end
+    end
+  end
   return cfg
 end
 

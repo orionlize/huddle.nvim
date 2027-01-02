@@ -1,4 +1,4 @@
----The window of `/tasks`: what the agents of a channel are doing, what waits, and what did not finish.
+---The window of `/tasks`: the agents of a channel, what they are doing, what waits, and what did not finish.
 local config = require("huddle.config")
 local render = require("huddle.render")
 local util = require("huddle.util")
@@ -10,14 +10,13 @@ local REFRESH_MS = 1000
 
 local STATUS_LABELS = { permission = "needs you", dropped = "not run" }
 
----@param started_ns? integer
----@return string
-local function elapsed(started_ns)
-  if not started_ns then
-    return ""
-  end
-  local secs = math.floor((vim.uv.hrtime() - started_ns) / 1e9)
-  return secs < 60 and secs .. "s" or string.format("%dm%02ds", math.floor(secs / 60), secs % 60)
+-- Shorter breaks are normal.
+local SILENT_SECS = 60
+
+---@param since_ns? integer
+---@return integer
+local function secs_since(since_ns)
+  return since_ns and math.floor((vim.uv.hrtime() - since_ns) / 1e9) or 0
 end
 
 ---@param list table[] as returned by Group:task_list()
@@ -25,18 +24,22 @@ end
 function M.build(list)
   local lines, marks = {}, {}
   if #list == 0 then
-    return { "No task is running, waiting, or left to retry" }, { { row = 0, from = 0, to = -1, group = "HuddleMuted" } }
+    return { "There is no agent in this channel yet; /add opens one" }, { { row = 0, from = 0, to = -1, group = "HuddleMuted" } }
   end
   local width = 0
   for _, entry in ipairs(list) do
-    width = math.max(width, vim.fn.strdisplaywidth(entry.task.name))
+    width = math.max(width, vim.fn.strdisplaywidth(entry.name))
   end
   for _, entry in ipairs(list) do
     local icon = render.STATUS_ICONS[entry.status] or { "● ", "HuddleThinking" }
-    local name = entry.task.name .. (" "):rep(width - vim.fn.strdisplaywidth(entry.task.name))
+    local name = entry.name .. (" "):rep(width - vim.fn.strdisplaywidth(entry.name))
     local parts = { STATUS_LABELS[entry.status] or entry.status }
-    if entry.task.state == "running" then
-      parts[#parts + 1] = elapsed(entry.task.started_ns)
+    if entry.status ~= "idle" and entry.task.state == "running" then
+      parts[#parts + 1] = util.format_secs(secs_since(entry.task.started_ns))
+      local silent = entry.status == "running" and secs_since(entry.task.heard_ns) or 0
+      if silent >= SILENT_SECS then
+        parts[#parts + 1] = "silent for " .. util.format_secs(silent)
+      end
     end
     parts[#parts + 1] = entry.text
     local head = icon[1] .. name
@@ -44,7 +47,10 @@ function M.build(list)
     marks[#marks + 1] = { row = #lines, from = #icon[1], to = #head, group = "HuddleTitle" }
     lines[#lines + 1] = head .. "  " .. table.concat(parts, " · ")
     marks[#marks + 1] = { row = #lines, from = 0, to = -1, group = "HuddleMuted" }
-    lines[#lines + 1] = "    " .. (entry.deps ~= "" and ("after " .. entry.deps .. " · ") or "") .. entry.title
+    local about = vim.tbl_filter(function(part)
+      return part ~= ""
+    end, { entry.agent, entry.spent, entry.deps ~= "" and "after " .. entry.deps or "", entry.title })
+    lines[#lines + 1] = "    " .. table.concat(about, " · ")
   end
   return lines, marks
 end
@@ -67,8 +73,8 @@ function M.open(view)
     height = 1,
     style = "minimal",
     border = "rounded",
-    title = " Tasks in #" .. view._channel .. " ",
-    footer = " ↵ go to · l log · r retry/resume · e edit · x cancel · q close ",
+    title = " Agents and tasks ",
+    footer = " ↵ go to · l log · @ mention · r retry · e edit · x cancel · q close ",
   })
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
@@ -114,10 +120,13 @@ function M.open(view)
       })
     end
     for i, entry in ipairs(panel.list) do
-      if current and (entry.task == current.task or entry.task == current.task.resumed_by) then
+      local task = current and current.task
+      if current and (task and (entry.task == task or entry.task == task.resumed_by) or not task and entry.name == current.name) then
         row = 2 * i - 1 + (row + 1) % 2
       end
     end
+    local spent = util.usage_label(view.session:spent(), true)
+    vim.api.nvim_win_set_config(win, { title = " Agents and tasks in #" .. view._channel .. (spent ~= "" and " · " .. spent or "") .. " " })
     vim.api.nvim_win_set_height(win, math.max(1, math.min(#lines, vim.o.lines - 8)))
     vim.api.nvim_win_set_cursor(win, { math.min(row, #lines), 0 })
   end
@@ -128,6 +137,16 @@ function M.open(view)
     vim.keymap.set("n", lhs, function()
       local entry = at_cursor()
       if not entry then
+        return
+      end
+      if not entry.task then
+        local hint = "@ mentions it in the prompt"
+        if view.session:is_lead(entry.name) then
+          hint = "give it a goal with /delegate @" .. view.session.topics[entry.name].provider
+        elseif view.session:is_worker(entry.name) then
+          hint = "start a new goal with /delegate"
+        end
+        util.notify(entry.name .. " has no answer yet; " .. hint, vim.log.levels.INFO)
         return
       end
       local ok, err = action(entry.task)
@@ -141,6 +160,17 @@ function M.open(view)
     close()
     view:goto_task(task)
   end)
+  vim.keymap.set("n", "@", function()
+    local entry = at_cursor()
+    if not entry then
+      return
+    elseif entry.internal then
+      util.notify(entry.name .. " is an internal workflow agent", vim.log.levels.INFO)
+      return
+    end
+    close()
+    view:mention(entry.name)
+  end, { buffer = buf, silent = true, nowait = true })
   map("l", function(task)
     if not task.member and not task.log_url then
       return false, "no log: this task has not started"

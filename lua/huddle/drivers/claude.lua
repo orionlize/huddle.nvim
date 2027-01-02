@@ -1,3 +1,4 @@
+local readonly = require("huddle.readonly")
 local transport_mod = require("huddle.transport")
 local util = require("huddle.util")
 
@@ -641,15 +642,21 @@ function ClaudeDriver:start(resume_session_id, cb, fork_at)
   elseif resume_session_id and resume_session_id ~= "" then
     self._session_id = resume_session_id
   end
+  self._cost_before = not self._session_id and not resume_session_id and 0 or nil
   local cmd = build_cmd(self._pcfg, resume_session_id, fork_args)
   util.log("spawn", cmd)
   -- Without the echo we could not tell which result ends the turn.
   self._can_steer = vim.tbl_contains(cmd, "--replay-user-messages")
 
+  local env = self._opts.env
+  if self._pcfg.auto_allow_reads then
+    -- Requests do not say where the shell is. With this, a `cd` does not last until the next command.
+    env = vim.tbl_extend("force", env or {}, { CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR = "1" })
+  end
   self._transport = transport_mod.new({
     cmd = cmd,
     cwd = self._opts.cwd,
-    env = self._opts.env,
+    env = env,
     on_line = function(line)
       self:_on_line(line)
     end,
@@ -858,6 +865,7 @@ function ClaudeDriver:_on_line(line)
   local parent_id = (type(msg.parent_tool_use_id) == "string" and msg.parent_tool_use_id ~= "") and msg.parent_tool_use_id or nil
   if mtype == "system" then
     if msg.subtype == "init" then
+      self._shell_cwd = msg.cwd
       if type(msg.session_id) == "string" and msg.session_id ~= "" then
         self._session_id = msg.session_id
         self:_emit({ type = "session", session_id = msg.session_id })
@@ -933,31 +941,7 @@ function ClaudeDriver:_on_line(line)
       self._session_id = msg.session_id
       self:_emit({ type = "session", session_id = msg.session_id })
     end
-    if type(msg.usage) == "table" then
-      local u = msg.usage
-      local used = (u.input_tokens or 0) + (u.output_tokens or 0) + (u.cache_read_input_tokens or 0) + (u.cache_creation_input_tokens or 0)
-      local size = nil
-      if type(msg.modelUsage) == "table" then
-        for _, mu in pairs(msg.modelUsage) do
-          if type(mu) == "table" and type(mu.contextWindow) == "number" then
-            size = mu.contextWindow
-            break
-          end
-        end
-      end
-      self:_emit({
-        type = "usage",
-        used = used,
-        size = size,
-        cost = msg.total_cost_usd,
-        duration_ms = type(msg.duration_ms) == "number" and msg.duration_ms or nil,
-        num_turns = type(msg.num_turns) == "number" and msg.num_turns or nil,
-        input_tokens = u.input_tokens,
-        output_tokens = u.output_tokens,
-        cache_read_tokens = u.cache_read_input_tokens,
-        cache_creation_tokens = u.cache_creation_input_tokens,
-      })
-    end
+    self:_emit_result_usage(msg)
 
     -- A queued message the CLI has not picked up yet runs right after this result.
     local continues = self._active_turn_cb ~= nil and not self._cancelling and next(self._steers) ~= nil
@@ -1026,10 +1010,71 @@ function ClaudeDriver:_on_line(line)
   end
 end
 
+---@param u table usage as the API gives it
+---@return huddle.Usage
+local function api_usage(u)
+  local cached = tonumber(u.cache_read_input_tokens) or 0
+  return {
+    input = (tonumber(u.input_tokens) or 0) + cached + (tonumber(u.cache_creation_input_tokens) or 0),
+    cached = cached,
+    output = tonumber(u.output_tokens) or 0,
+  }
+end
+
+---@param msg table the `result` of a turn
+function ClaudeDriver:_emit_result_usage(msg)
+  if type(msg.usage) ~= "table" then
+    return
+  end
+  local turn, total = api_usage(msg.usage), tonumber(msg.total_cost_usd)
+  local since = msg.model_usage_since_last_result
+  if type(since) == "table" and next(since) then
+    -- Unlike `usage`, this has subagents and what a cancelled turn has used.
+    turn = { input = 0, cached = 0, output = 0 }
+    for _, mu in pairs(since) do
+      local cached = tonumber(mu.cacheReadInputTokens) or 0
+      turn.input = turn.input + (tonumber(mu.inputTokens) or 0) + cached + (tonumber(mu.cacheCreationInputTokens) or 0)
+      turn.cached = turn.cached + cached
+      turn.output = turn.output + (tonumber(mu.outputTokens) or 0)
+      turn.cost = tonumber(mu.costUSD) and (turn.cost or 0) + mu.costUSD or turn.cost
+    end
+  elseif total and self._cost_before then
+    turn.cost = math.max(0, total - self._cost_before)
+  end
+  -- The total of a resumed session goes on from earlier runs, so the first one does not say what the turn has cost.
+  self._cost_before = total or self._cost_before
+
+  local size, largest = nil, nil
+  for name, mu in pairs(type(msg.modelUsage) == "table" and msg.modelUsage or {}) do
+    if type(mu) == "table" and type(mu.contextWindow) == "number" then
+      largest = math.max(largest or 0, mu.contextWindow)
+      if self._answer_model and (name == self._answer_model or mu.canonicalModel == self._answer_model) then
+        size = mu.contextWindow
+      end
+    end
+  end
+  local used = nil
+  if not self._knows_context then
+    -- Close to it if the turn had only one request.
+    used = turn.input + turn.output
+  end
+  self:_emit({ type = "usage", used = used, size = size or largest, cost = total, turn = turn })
+end
+
 ---@param ev table
 ---@param parent_id? string
 function ClaudeDriver:_handle_stream_event(ev, parent_id)
   local etype = ev.type
+  if etype == "message_start" and not parent_id and type(ev.message) == "table" then
+    self._answer_model = ev.message.model
+  elseif etype == "message_delta" and not parent_id and type(ev.usage) == "table" and tonumber(ev.usage.input_tokens) then
+    -- What this one request has read and written is what is in the context now.
+    local usage = api_usage(ev.usage)
+    if usage.input > 0 then
+      self._knows_context = true
+      self:_emit({ type = "usage", used = usage.input + usage.output })
+    end
+  end
   if etype == "message_start" then
     self._stream_blocks = {}
     self._msg_streamed_text = false
@@ -1118,6 +1163,10 @@ function ClaudeDriver:_handle_assistant_message(message, parent_id)
         elseif blk.type == "redacted_thinking" and not self._msg_streamed_thought then
           self:_emit({ type = "thought_delta", text = "[redacted thinking]", parent_id = parent_id })
         elseif blk.type == "tool_use" and blk.id then
+          if blk.name == "EnterWorktree" or blk.name == "ExitWorktree" then
+            -- The shell moves too; the next turn says where it is.
+            self._shell_cwd = false
+          end
           self:_emit({
             type = "tool_call",
             id = blk.id,
@@ -1165,14 +1214,15 @@ end
 
 ---@param tool_name string
 ---@param input any
----@return table
+---@return table? update nil for a command without a rule of its own: the rule would allow every command
 local function build_fallback_permission_update(tool_name, input)
   local rule = { toolName = tool_name }
-  if (tool_name == "Bash" or tool_name == "PowerShell") and type(input) == "table" and type(input.command) == "string" then
-    local prefix, is_prefix = util.extract_command_prefix(input.command)
-    if prefix and prefix ~= "" then
-      rule.ruleContent = is_prefix and (prefix .. ":*") or prefix
+  if tool_name == "Bash" or tool_name == "PowerShell" then
+    local prefix, is_prefix = util.extract_command_prefix(type(input) == "table" and input.command or nil)
+    if not prefix or prefix == "" then
+      return nil
     end
+    rule.ruleContent = is_prefix and (prefix .. ":*") or prefix
   end
   return {
     type = "addRules",
@@ -1182,30 +1232,86 @@ local function build_fallback_permission_update(tool_name, input)
   }
 end
 
+-- What a rule without content covers.
+local EVERY_USE = { Bash = ", every command", PowerShell = ", every command", WebFetch = ", every site" }
+
+local DESTINATIONS = {
+  userSettings = "in all projects",
+  projectSettings = "in this project (shared settings)",
+  localSettings = "in this project",
+  session = "in this session",
+}
+
+---@param update table
+---@return string[] what it changes
+local function describe_permission_update(update)
+  local out = {}
+  if update.type == "setMode" and type(update.mode) == "string" then
+    out[1] = "mode " .. update.mode
+  elseif update.type == "addRules" or update.type == "replaceRules" or update.type == "removeRules" then
+    local verb = update.type == "replaceRules" and "replace rules with " or update.type == "removeRules" and "remove rule " or ""
+    if type(update.behavior) == "string" and (update.behavior ~= "allow" or update.type == "removeRules") then
+      verb = verb .. update.behavior .. " "
+    end
+    for _, rule in ipairs(type(update.rules) == "table" and update.rules or {}) do
+      local tool = type(rule) == "table" and tostring(rule.toolName) or tostring(rule)
+      local content = type(rule) == "table" and type(rule.ruleContent) == "string" and rule.ruleContent or ""
+      out[#out + 1] = verb .. tool .. (content ~= "" and "(" .. content .. ")" or EVERY_USE[tool] or "")
+    end
+  elseif update.type == "addDirectories" or update.type == "removeDirectories" then
+    for _, dir in ipairs(type(update.directories) == "table" and update.directories or {}) do
+      out[#out + 1] = (update.type == "removeDirectories" and "remove directory " or "directory ") .. tostring(dir)
+    end
+  end
+  -- Never leave out what is sent.
+  return #out > 0 and out or { vim.json.encode(update) }
+end
+
+---All that is sent if the option is chosen, by where it is kept.
 ---@param suggestions table[]
 ---@return string
 local function format_permission_suggestions_label(suggestions)
-  local first = type(suggestions) == "table" and suggestions[1] or nil
-  if type(first) ~= "table" then
-    return "Always allow"
-  end
-  if first.type == "setMode" and type(first.mode) == "string" and first.mode ~= "" then
-    return "Always allow (mode: " .. first.mode .. ")"
-  end
-  if (first.type == "addRules" or first.type == "replaceRules") and type(first.rules) == "table" and type(first.rules[1]) == "table" then
-    local r = first.rules[1]
-    local tname = type(r.toolName) == "string" and r.toolName or nil
-    local content = type(r.ruleContent) == "string" and r.ruleContent ~= "" and r.ruleContent or nil
-    if tname and content then
-      return string.format("Always allow: %s(%s)", tname, content)
-    elseif tname then
-      return "Always allow: " .. tname
+  local places, changes = {}, {}
+  for _, update in ipairs(suggestions) do
+    if type(update) ~= "table" then
+      update = { type = tostring(update) }
     end
+    local dest = type(update.destination) == "string" and update.destination or nil
+    local place = dest and " " .. (DESTINATIONS[dest] or "in " .. dest) or ""
+    if not changes[place] then
+      places[#places + 1] = place
+      changes[place] = {}
+    end
+    vim.list_extend(changes[place], describe_permission_update(update))
   end
-  if first.type == "addDirectories" and type(first.directories) == "table" and type(first.directories[1]) == "string" then
-    return "Always allow directory: " .. first.directories[1]
+  local parts = vim.tbl_map(function(place)
+    return "always allow" .. place .. ": " .. table.concat(changes[place], ", ")
+  end, places)
+  return (table.concat(parts, "; "):gsub("^a", "A"):gsub("%s*[\r\n]+%s*", " "))
+end
+
+-- The CLI allows a page only by its site, so research would ask again for each new one.
+local ALL_SITES = {
+  optionId = "allow_all_sites",
+  name = "Always allow in this project: WebFetch, every site",
+  kind = "allow_always",
+  _rule = "WebFetch",
+  _shared = true,
+  _suggestions = { { type = "addRules", behavior = "allow", destination = "localSettings", rules = { { toolName = "WebFetch" } } } },
+}
+
+---The rule that "Always allow" adds for a web request, to answer the waiting ones that it covers too.
+---@param tool_name string
+---@param suggestions table[]
+---@return string? rule nil for other tools: whether a rule covers a command is up to the CLI
+local function web_rule(tool_name, suggestions)
+  local first = suggestions[1]
+  local rule = #suggestions == 1 and type(first) == "table" and first.type == "addRules" and first.behavior == "allow" and type(first.rules) == "table" and #first.rules == 1 and first.rules[1]
+  if (tool_name ~= "WebFetch" and tool_name ~= "WebSearch") or type(rule) ~= "table" or rule.toolName ~= tool_name then
+    return nil
   end
-  return "Always allow"
+  local content = type(rule.ruleContent) == "string" and rule.ruleContent or ""
+  return content ~= "" and string.format("%s(%s)", tool_name, content) or tool_name
 end
 
 ---@param msg table
@@ -1284,20 +1390,38 @@ function ClaudeDriver:_handle_control_request(msg)
       })
       return
     end
+    if self._pcfg.auto_allow_reads and readonly.request(tool_name, req.input, self._opts.cwd, self._shell_cwd) then
+      self:_send_json({
+        type = "control_response",
+        response = {
+          subtype = "success",
+          request_id = req_id,
+          response = { behavior = "allow", updatedInput = req.input },
+        },
+      })
+      return
+    end
     local title = format_tool_title(tool_name, req.input, self._opts.cwd)
     local suggestions = (type(req.permission_suggestions) == "table" and #req.permission_suggestions > 0)
         and req.permission_suggestions
       or { build_fallback_permission_update(tool_name, req.input) }
-    local options = {
-      { optionId = "allow", name = "Allow", kind = "allow_once" },
-      {
+    local options = { { optionId = "allow", name = "Allow", kind = "allow_once" } }
+    if #suggestions > 0 then
+      local rule = web_rule(tool_name, suggestions)
+      local dest = rule and suggestions[1].destination
+      options[2] = {
         optionId = "allow_always",
         name = format_permission_suggestions_label(suggestions),
         kind = "allow_always",
         _suggestions = suggestions,
-      },
-      { optionId = "deny", name = "Deny", kind = "reject_once" },
-    }
+        _rule = rule,
+        _shared = dest == "localSettings" or dest == "projectSettings" or dest == "userSettings",
+      }
+      if tool_name == "WebFetch" and rule ~= "WebFetch" then
+        options[3] = vim.deepcopy(ALL_SITES)
+      end
+    end
+    options[#options + 1] = { optionId = "deny", name = "Deny", kind = "reject_once" }
 
     self:_emit({
       type = "permission",
@@ -1311,7 +1435,7 @@ function ClaudeDriver:_handle_control_request(msg)
       options = options,
       respond = function(option)
         local decision
-        if option and (option.optionId == "allow" or option.optionId == "allow_always") then
+        if option and (option.kind == "allow_once" or option.kind == "allow_always") then
           decision = {
             behavior = "allow",
             updatedInput = req.input ~= nil and req.input or vim.empty_dict(),

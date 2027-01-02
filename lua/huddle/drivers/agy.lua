@@ -1,4 +1,5 @@
 local jsonrpc_mod = require("huddle.jsonrpc")
+local readonly = require("huddle.readonly")
 local util = require("huddle.util")
 
 local M = {}
@@ -245,13 +246,12 @@ local function find_config_option(config_options, id_or_cat)
 end
 
 ---@param usage any
----@param extra? table
+---@param is_turn? boolean it is what a turn has used, and not the state of the session
 ---@return table?
-local function normalize_usage(usage, extra)
+local function normalize_usage(usage, is_turn)
   if type(usage) ~= "table" then
     return nil
   end
-  extra = type(extra) == "table" and extra or {}
   local input_tokens = tonumber(usage.inputTokens or usage.input_tokens or usage.promptTokens or usage.prompt_tokens)
   local output_tokens = tonumber(usage.outputTokens or usage.output_tokens or usage.completionTokens or usage.completion_tokens)
   local total = tonumber(usage.used or usage.totalTokens or usage.total_tokens)
@@ -267,17 +267,15 @@ local function normalize_usage(usage, extra)
   elseif type(usage.total_cost_usd) == "number" then
     cost = usage.total_cost_usd
   end
-  local duration_ms = tonumber(extra.duration_ms or extra.durationMs or usage.duration_ms or usage.durationMs)
+  local cached = tonumber(usage.cachedReadTokens or usage.cache_read_tokens or usage.cacheReadInputTokens) or 0
+  local written = tonumber(usage.cachedWriteTokens or usage.cache_creation_tokens or usage.cacheCreationInputTokens) or 0
   return {
     type = "usage",
     used = total,
     size = size,
     cost = cost,
-    duration_ms = duration_ms,
-    input_tokens = input_tokens,
-    output_tokens = output_tokens,
-    cache_read_tokens = tonumber(usage.cachedReadTokens or usage.cache_read_tokens or usage.cacheReadInputTokens),
-    cache_creation_tokens = tonumber(usage.cachedWriteTokens or usage.cache_creation_tokens or usage.cacheCreationInputTokens),
+    -- `inputTokens` does not have those of the cache.
+    turn = is_turn and (input_tokens or output_tokens) and { input = (input_tokens or 0) + cached + written, cached = cached, output = output_tokens or 0 } or nil,
   }
 end
 
@@ -854,7 +852,8 @@ local function extract_url_host(raw_url, keep_localhost_port)
   if u == "" or u:find("[\r\n%(%)%s]") then
     return nil
   end
-  local authority = u:match("^[%a][%w+.-]*://([^/%?#]+)") or u:match("^([^/%?#]+)")
+  u = u:gsub("^[%a][%w+.-]*://", "")
+  local authority = u:match("^([^/%?#]+)")
   if not authority or authority == "" then
     return nil
   end
@@ -871,11 +870,10 @@ end
 
 ---@param tc table
 ---@param cwd? string
----@return string? rule
----@return string? session_key
+---@return string? rule nil if nothing narrower than the whole tool is known
 local function derive_agy_permission_rule(tc, cwd)
   if type(tc) ~= "table" then
-    return nil, nil
+    return nil
   end
   local raw_in = type(tc.rawInput) == "table" and tc.rawInput or (type(tc.args) == "table" and tc.args or {})
   local tname = type(tc.name) == "string" and tc.name or ""
@@ -969,15 +967,7 @@ local function derive_agy_permission_rule(tc, cwd)
     end
   end
 
-  local session_key = rule
-  if not session_key then
-    if tname ~= "" then
-      session_key = "tool:" .. tname
-    elseif type(tc.title) == "string" and tc.title ~= "" then
-      session_key = "title:" .. tc.title
-    end
-  end
-  return rule, session_key
+  return rule
 end
 
 ---@param settings_path? string
@@ -990,7 +980,15 @@ local function persist_agy_allow_rule(settings_path, rule)
   end
 
   local data = vim.empty_dict()
-  if vim.fn.filereadable(settings_path) == 1 then
+  local stat, _, code = vim.uv.fs_lstat(settings_path)
+  if stat then
+    -- Atomic rename would replace the link itself, even when its target is readable.
+    if stat.type == "link" then
+      return false, "refusing to replace symbolic link " .. settings_path
+    end
+    if stat.type ~= "file" or vim.fn.filereadable(settings_path) ~= 1 then
+      return false, "failed to read " .. settings_path
+    end
     local ok_read, lines = pcall(vim.fn.readfile, settings_path)
     if not ok_read or type(lines) ~= "table" then
       return false, "failed to read " .. settings_path
@@ -998,22 +996,24 @@ local function persist_agy_allow_rule(settings_path, rule)
     local raw = vim.trim(table.concat(lines, "\n"))
     if raw ~= "" then
       local ok_dec, decoded = pcall(vim.json.decode, raw)
-      if not ok_dec or type(decoded) ~= "table" or (next(decoded) ~= nil and vim.islist(decoded)) then
+      if not ok_dec or type(decoded) ~= "table" or vim.islist(decoded) then
         return false, "invalid JSON object in " .. settings_path
       end
       data = decoded
     end
+  elseif code ~= "ENOENT" then
+    return false, "failed to read " .. settings_path
   end
 
   if data.permissions == nil then
     data.permissions = vim.empty_dict()
-  elseif type(data.permissions) ~= "table" or (next(data.permissions) ~= nil and vim.islist(data.permissions)) then
+  elseif type(data.permissions) ~= "table" or vim.islist(data.permissions) then
     return false, "permissions field in " .. settings_path .. " is not an object"
   end
 
   if data.permissions.allow == nil then
     data.permissions.allow = {}
-  elseif type(data.permissions.allow) ~= "table" then
+  elseif not vim.islist(data.permissions.allow) then
     return false, "permissions.allow in " .. settings_path .. " is not an array"
   end
 
@@ -1039,12 +1039,16 @@ local function persist_agy_allow_rule(settings_path, rule)
     return false, "failed to open temp file: " .. tostring(open_err)
   end
   local ok_write, write_err = f:write(encoded)
-  f:close()
-  if not ok_write then
+  local ok_close, close_err = f:close()
+  if not ok_write or not ok_close then
     pcall(vim.uv.fs_unlink, tmp_path)
-    return false, "failed to write temp file: " .. tostring(write_err)
+    return false, "failed to write temp file: " .. tostring(write_err or close_err)
   end
-  pcall(vim.uv.fs_chmod, tmp_path, tonumber("600", 8))
+  local ok_mode, mode_err = vim.uv.fs_chmod(tmp_path, tonumber("600", 8))
+  if not ok_mode then
+    pcall(vim.uv.fs_unlink, tmp_path)
+    return false, "failed to set temp file permissions: " .. tostring(mode_err)
+  end
   local ok_ren, ren_err = vim.uv.fs_rename(tmp_path, settings_path)
   if not ok_ren then
     pcall(vim.uv.fs_unlink, tmp_path)
@@ -1326,8 +1330,9 @@ function AgyDriver:_on_notification(method, params)
       })
     end
   elseif kind == "usage_update" then
-    local ev = normalize_usage(update.usage or update, update)
+    local ev = normalize_usage(update.usage or update)
     if ev then
+      self._knows_context = self._knows_context or ev.used ~= nil
       self:_emit(ev)
     end
   elseif kind == "session_info_update" then
@@ -1399,8 +1404,9 @@ function AgyDriver:_on_request(method, params, respond)
       end
     end
 
-    local rule, session_key = derive_agy_permission_rule(tc, self._opts.cwd)
-    if allow_once_opt and session_key and self._always_allowed_rules[session_key] then
+    local rule = derive_agy_permission_rule(tc, self._opts.cwd)
+    local reads = self._pcfg.auto_allow_reads and readonly.request(tc.name, tc.rawInput or tc.args, self._opts.cwd)
+    if allow_once_opt and (reads or (rule and self._always_allowed_rules[rule])) then
       respond({
         outcome = {
           outcome = "selected",
@@ -1410,14 +1416,14 @@ function AgyDriver:_on_request(method, params, respond)
       return
     end
 
-    if not has_allow_always and allow_once_opt then
+    -- Without a rule it would allow every later use of the tool, such as any command.
+    if rule and not has_allow_always and allow_once_opt then
       local synthetic = {
         optionId = "allow_always",
-        name = rule and ("Always allow: " .. rule) or "Always allow (session)",
+        name = "Always allow: " .. rule,
         kind = "allow_always",
         _agy_allow_once_id = allow_once_opt.optionId,
         _agy_rule = rule,
-        _agy_session_key = session_key,
       }
       table.insert(out_options, (allow_once_idx or 1) + 1, synthetic)
     end
@@ -1434,21 +1440,17 @@ function AgyDriver:_on_request(method, params, respond)
           return
         end
         if option._agy_allow_once_id then
-          if option._agy_session_key then
-            self._always_allowed_rules[option._agy_session_key] = true
-          end
-          if option._agy_rule then
-            local settings_path = resolve_agy_settings_path(self._pcfg, self._opts.cmd)
-            local ok_save, save_err = persist_agy_allow_rule(settings_path, option._agy_rule)
-            if ok_save then
-              util.log("agy_permission_saved", { path = settings_path, rule = option._agy_rule })
-            else
-              self:_emit({
-                type = "notice",
-                level = "warn",
-                text = "Allowed for this session, but failed to sync rule to agy settings: " .. tostring(save_err),
-              })
-            end
+          self._always_allowed_rules[option._agy_rule] = true
+          local settings_path = resolve_agy_settings_path(self._pcfg, self._opts.cmd)
+          local ok_save, save_err = persist_agy_allow_rule(settings_path, option._agy_rule)
+          if ok_save then
+            util.log("agy_permission_saved", { path = settings_path, rule = option._agy_rule })
+          else
+            self:_emit({
+              type = "notice",
+              level = "warn",
+              text = "Allowed for this session, but failed to sync rule to agy settings: " .. tostring(save_err),
+            })
           end
           respond({
             outcome = {
@@ -1529,14 +1531,19 @@ function AgyDriver:_on_request(method, params, respond)
 end
 
 ---@param desired table
----@param done fun()
-function AgyDriver:_apply_initial_overrides(desired, done)
+---@param mode_required boolean the mode was asked for, so without it the session must not go on: it may allow more
+---@param done fun(err?: table)
+function AgyDriver:_apply_initial_overrides(desired, mode_required, done)
   local steps = {}
   if type(desired.mode) == "string" and desired.mode ~= "" then
     local cur_mode = self._modes and self._modes.currentModeId
     if desired.mode ~= cur_mode then
       steps[#steps + 1] = function(next_step)
-        self:set_mode(desired.mode, function()
+        self:set_mode(desired.mode, function(err)
+          if err and mode_required then
+            done({ message = string.format("could not set mode %s: %s", desired.mode, tostring(err.message or err)) })
+            return
+          end
           next_step()
         end)
       end
@@ -1634,7 +1641,8 @@ function AgyDriver:_open_session(resume_session_id, cb)
   }
 
   local is_resume = type(resume_session_id) == "string" and resume_session_id ~= ""
-  if not is_resume and (type(desired.mode) ~= "string" or desired.mode == "") then
+  local is_default_mode = not is_resume and (type(desired.mode) ~= "string" or desired.mode == "")
+  if is_default_mode then
     desired.mode = DEFAULT_MODE
   end
   local method = "session/new"
@@ -1669,8 +1677,18 @@ function AgyDriver:_open_session(resume_session_id, cb)
       cb(sess_err, nil)
       return
     end
+    -- Without an id, no prompt could be sent. Who resumes knows it already.
+    local new_id = type(sess_res) == "table" and sess_res.sessionId
+    if not is_resume and (type(new_id) ~= "string" or new_id == "") then
+      cb({ message = "agy did not return a session id" }, nil)
+      return
+    end
     self:_apply_session_state(sess_res or {})
-    self:_apply_initial_overrides(desired, function()
+    self:_apply_initial_overrides(desired, not is_default_mode, function(mode_err)
+      if mode_err then
+        cb(mode_err, nil)
+        return
+      end
       cb(nil, {
         session_id = self._session_id,
         modes = self._modes,
@@ -1708,7 +1726,7 @@ function AgyDriver:_fork_session(session_id, fork_at, cb)
       return
     end
     self._client:request("session/fork", { sessionId = session_id, cwd = self._opts.cwd, mcpServers = {} }, function(err, res)
-      if err or type(res) ~= "table" or type(res.sessionId) ~= "string" then
+      if err or type(res) ~= "table" or type(res.sessionId) ~= "string" or res.sessionId == "" then
         cb(err or { message = "agy did not copy the session" }, nil)
         return
       end
@@ -1731,7 +1749,11 @@ function AgyDriver:start(resume_session_id, cb, fork_at)
       self._capabilities = type(adopted.capabilities) == "table" and adopted.capabilities or {}
       self._stopping = false
       self._client:set_handlers(self:_client_handlers())
-      self:_open_session(resume_session_id, cb)
+      if resume_session_id and fork_at then
+        self:_fork_session(resume_session_id, fork_at, cb)
+      else
+        self:_open_session(resume_session_id, cb)
+      end
       return
     end
   end
@@ -1852,8 +1874,12 @@ function AgyDriver:_request_prompt(text, steer)
     end
     self._open_prompts = self._open_prompts - 1
     if not err and type(res) == "table" then
-      local usage_ev = normalize_usage(res.usage, res)
+      local usage_ev = normalize_usage(res.usage, true)
       if usage_ev then
+        if self._knows_context then
+          -- The total of all requests of the turn is not what is in the context.
+          usage_ev.used = nil
+        end
         self:_emit(usage_ev)
       end
     end

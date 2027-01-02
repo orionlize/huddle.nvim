@@ -20,7 +20,7 @@ run_test("channel: /recall takes messages out of the chat, the log, and the agen
     h.say("/add mock_agy:dev KEEP_TASK")
     h.wait_prompt("dev", 1)
     h.done("dev", "KEEP_ANSWER")
-    h.say("@dev BAD_TASK")
+    h.go_on("@dev BAD_TASK")
     h.wait_prompt("dev", 2)
     h.done("dev", "BAD_ANSWER")
     h.say("/add mock_agy:reader,mock_agy:other look")
@@ -28,7 +28,7 @@ run_test("channel: /recall takes messages out of the chat, the log, and the agen
     h.wait_prompt("other", 1)
     h.done("reader", "READER_ONE")
     h.done("other", "OTHER_ONE")
-    h.say("@reader see #r2")
+    h.go_on("@reader see #r2")
     assert_true(h.wait_prompt("reader", 2):find("BAD_ANSWER", 1, true) ~= nil, "read")
     h.done("reader", "READER_TWO")
 
@@ -55,7 +55,7 @@ run_test("channel: /recall takes messages out of the chat, the log, and the agen
     h.v:recall_at_cursor()
     h.lacks("BAD_TASK")
     h.has("## You (recalled)")
-    h.say("@dev next")
+    h.go_on("@dev next")
     local p = h.wait_prompt("dev", 3)
     assert_true(p:find("You are", 1, true) and p:find("KEEP_TASK", 1, true) and p:find("KEEP_ANSWER", 1, true), p)
     assert_true(not p:find("BAD_", 1, true) and not p:find("/recall", 1, true), p)
@@ -74,7 +74,9 @@ run_test("channel: /recall takes messages out of the chat, the log, and the agen
     local next_msg = vim.iter(g.messages):find(function(m) return m.text == "@dev next" end)
     assert_true(next_msg ~= nil, "the question stays")
     local look = vim.iter(g.messages):find(function(m) return m.text:find("look", 1, true) end)
+    assert_true(g.topics.other.title == "look", vim.inspect(g.topics.other))
     assert_true(g:recall({ look }), "recalled")
+    assert_true(g.topics.other.title == "", "the title is from the message")
     h.lacks("READER_ONE")
     h.lacks("OTHER_ONE")
     h.has("READER_TWO")
@@ -99,7 +101,7 @@ run_test("channel: /recall while agents are working", function()
     h.wait_prompt("dev", 1)
     g.members["dev"].driver.cancel = function() h.finish["dev"](nil, { stop_reason = "cancelled" }) end
     h.say("/add mock_codex:next after:dev waits")
-    h.say("@dev queued")
+    h.go_on("@dev queued")
     -- The note was read by a running agent: it goes on, and then gets a new session.
     local dev = g.members["dev"]
     assert_true(g:recall({ g.messages[1] }), "note")
@@ -117,7 +119,7 @@ run_test("channel: /recall while agents are working", function()
     -- The turn of another task ends after the recall: its answer is posted, but the session is not resumed.
     h.say("NOTE_TWO")
     h.done("dev", "GOOD")
-    h.say("@dev again")
+    h.go_on("@dev again")
     h.wait_prompt("dev", 3)
     dev = g.members["dev"]
     assert_true(g:recall({ vim.iter(g.messages):find(function(m) return m.text == "NOTE_TWO" end) }), "note two")
@@ -127,7 +129,7 @@ run_test("channel: /recall while agents are working", function()
     vim.api.nvim_buf_delete(h.v.buf, { force = true })
     h.open()
     assert_true(not h.g._session_ids["dev"], "not resumed after a restart")
-    h.say("@dev last")
+    h.go_on("@dev last")
     p = h.wait_prompt("dev", 4)
     assert_true(p:find("FINISHED", 1, true) and not p:find("NOTE_TWO", 1, true), p)
   end)
@@ -171,7 +173,7 @@ run_test("channel: channels are separate chats of one directory", function()
 
     -- Same names, other topics. Only the work going on elsewhere is told.
     main:append_prompt_text("main draft")
-    h.v, h.g, h.prompts, h.finish = v, v.session, {}, {}
+    h.v, h.g, h.prompts, h.finish, h.members = v, v.session, {}, {}, {}
     h.g._new_member = function(self, name, provider)
       local m, e = group._Group._new_member(self, name, provider)
       m.driver.send_prompt = function(_, p, cb)
@@ -185,7 +187,7 @@ run_test("channel: channels are separate chats of one directory", function()
     local p = h.wait_prompt("mock_claude#01", 1)
     assert_true(p:find('the channel "需求"', 1, true) and p:find(group.log_path(h.cwd, "需求"), 1, true), p)
     assert_true(p:find("- mock_claude#01 of the channel main (in progress): /add mock_claude main job", 1, true) ~= nil, p)
-    assert_true(not p:find("MAIN_NOTE", 1, true) and not p:find("WAIT_FOR", 1, true), p)
+    assert_true(not p:find("MAIN_NOTE", 1, true), p)
 
     -- A channel goes on in the background.
     h.notes = {}
@@ -193,7 +195,13 @@ run_test("channel: channels are separate chats of one directory", function()
     main_finish(nil, { stop_reason = "end_turn" })
     wait_for(function() return main._unseen end, 1000, "unseen")
     local list = view_mod.channels(h.cwd)
-    assert_true(vim.deep_equal(list, { { name = "main", status = "new answers" }, { name = "需求", status = "1 running" } }), vim.inspect(list))
+    for _, channel in ipairs(list) do
+      channel.used = nil
+    end
+    assert_true(vim.deep_equal(list, {
+      { name = "main", status = "1 new", unread = 1, running = 0, asks = false, open = true },
+      { name = "需求", status = "1 running", unread = 0, running = 1, asks = false, open = true },
+    }), vim.inspect(list))
     h.lacks("MAIN_DONE")
     h.done("mock_claude#01", "SPEC")
     h.has("## mock_claude#01 · #r1")
@@ -203,18 +211,15 @@ run_test("channel: channels are separate chats of one directory", function()
     assert_true(items and #items == 2 and items[1].label == "main" and items[2].labelDetails.description == "this channel", vim.inspect(items))
     assert_true(items[1].textEdit.range.start.character == 9, vim.inspect(items[1].textEdit))
 
-    -- The picker, also for a new channel.
-    local orig_select, orig_input = vim.ui.select, vim.ui.input
-    vim.ui.select = function(all, opts, cb)
-      assert_true(vim.startswith(opts.format_item(all[1]), "#main — new answers — "), opts.format_item(all[1]))
-      cb(all[#all])
-    end
-    vim.ui.input = function(_, cb) cb("Review") end
-    local ok, err = pcall(function()
-      table.insert(h.views, switch("/channel", "project #review"))
-    end)
-    vim.ui.select, vim.ui.input = orig_select, orig_input
-    assert_true(ok, tostring(err))
+    -- The panel, also for a new channel.
+    h.say("/channel")
+    wait_for(function() return require("huddle.channel_panel").current end, 1000, "panel")
+    assert_true(vim.api.nvim_get_current_line():match("^● #main  +1 new$") ~= nil, vim.api.nvim_get_current_line())
+    with_stubs(vim.ui, { input = function(_, cb) cb("Review") end }, function() t.in_panel("n") end)
+    local review = view_mod.get(vim.api.nvim_get_current_buf())
+    table.insert(h.views, review)
+    assert_true(review._channel == "review", "a new channel from the panel")
+    h.v = review
     assert_true(vim.deep_equal(names(), { "main", "review", "需求" }), vim.inspect(names()))
 
     assert_true(switch("/channel main", "project #main") == main and main:get_prompt_text() == "main draft", "the draft is kept")
@@ -227,7 +232,7 @@ run_test("channel: channels are separate chats of one directory", function()
     main:clear()
     v = bc.open_channel({ cwd = h.cwd, channel = "需求" })
     table.insert(h.views, v)
-    assert_true(#v.session.messages == 2 and not v.session.messages[1].kept, "only main is cleared")
+    assert_true(#h.non_acks(v.session.messages) == 2 and not v.session.messages[1].kept, "only main is cleared")
     v.session:remove_named("all")
     v:clear()
     assert_true(v.session.channel == "需求" and #v.session.messages == 0, "still the same channel")
@@ -271,7 +276,7 @@ run_test("channel: /handoff has an agent draft the first message of a new channe
     refused("/handoff main go on", "already")
     refused("/handoff review @mock_claude#07 go on", "no topic mock_claude#07")
     refused("/handoff review check #r9", "no answer #r9")
-    assert_true(#main.session.messages == 4, "refused commands are not posted")
+    assert_true(#h.non_acks(main.session.messages) == 4, "refused commands are not posted")
 
     -- The last agent writes it, and the draft is for the same provider.
     h.say("/handoff review check 100% of it")
@@ -294,22 +299,11 @@ run_test("channel: /handoff has an agent draft the first message of a new channe
     h.done("mock_claude#01", "<handoff>BUILD</handoff>")
     wait_for(function() return dev:get_prompt_text() == "/add mock_codex\nBUILD" end, 1000, "draft for the other: " .. dev:get_prompt_text())
 
-    -- `@all` in the goal: the draft names every provider that can be started.
-    vim.api.nvim_set_current_buf(main.buf)
-    h.say("/handoff everyone @mock_claude#01 ask @all")
-    h.wait_prompt("mock_claude#01", 3)
-    local every = arrive("everyone")
-    local expected = vim.tbl_filter(function(name)
-      return require("huddle.providers").resolve(name, require("huddle.config").options.providers[name]) ~= nil
-    end, require("huddle.config").provider_names())
-    h.done("mock_claude#01", "<handoff>ASK</handoff>")
-    wait_for(function() return every:get_prompt_text() == "/add " .. table.concat(expected, ",") .. "\nASK" end, 1000, "draft for all: " .. every:get_prompt_text())
-
     -- Cancelled, and the channel cleared meanwhile: no draft, and the user is told.
     for i, stop in ipairs({ function() main.session:cancel() end, function() main:clear() end }) do
       vim.api.nvim_set_current_buf(main.buf)
       h.say("/handoff ops" .. i .. " @mock_claude#01 ship it")
-      h.wait_prompt("mock_claude#01", 3 + i)
+      h.wait_prompt("mock_claude#01", 2 + i)
       local ops = arrive("ops" .. i)
       h.notes = {}
       main.session.members["mock_claude#01"].driver.cancel = function() h.finish["mock_claude#01"](nil, { stop_reason = "cancelled" }) end
@@ -370,6 +364,7 @@ run_test("channel: handoff from a title, a log, the keymap, and into an edited m
     assert_true(not chat._group and chat.session.provider_name == "mock_codex", chat.session.provider_name)
     h.done("mock_claude#01", "<handoff>GO</handoff>")
     wait_for(function() return chat:get_prompt_text() == "GO" end, 1000, "draft in the chat")
+    assert_true(#h.prompts_by_key["mock_claude#01"] == 3, "the session of the log writes it, not a new one")
     assert_true(#h.prompts["mock_codex#01"] == 2, "a mention in the goal calls nobody")
   end)
 end)
@@ -423,7 +418,7 @@ run_test("channel: multiple directories are completely isolated", function()
 
       h.say("/clear")
       assert_true(#h.v.session.messages == 1 and #vim.fn.readfile(h.group.log_path(h.cwd)) == 1, "group A cleared")
-      assert_true(#g_b.messages == 2 and vim.fn.filereadable(h.group.log_path(cwd_b)) == 1, "group B must remain intact")
+      assert_true(#h.non_acks(g_b.messages) == 2 and vim.fn.filereadable(h.group.log_path(cwd_b)) == 1, "group B must remain intact")
     end)
     config.options.auto_prompt_permissions = orig_auto
     assert_true(ok, tostring(err))
@@ -567,9 +562,9 @@ run_test("channel: recall removes queued tasks, waiting tasks and pending refere
     h.say("/add mock_codex:dev busy")
     h.wait_prompt("dev", 1)
     h.say("@dev DROP_QUEUED")
-    local queued = h.g.messages[#h.g.messages]
+    local queued = h.last_user()
     h.say("/add mock_agy:reader after:dev DROP_WAITING")
-    local waiting = h.g.messages[#h.g.messages]
+    local waiting = h.last_user()
     h.say("@dev KEEP_NEXT #r1")
     assert_true(h.g:recall({ queued, waiting }), "recall unsent messages")
     h.say("/recall #r1")
@@ -585,23 +580,108 @@ end)
 run_test("commands: open, complete and select channels in the current directory", function()
   with_group(function(h)
     with_stubs(vim.fn, { getcwd = function() return h.cwd end }, function()
+      local before_buf = vim.api.nvim_get_current_buf()
+      h.notes = {}
       vim.cmd("Huddle Review")
+      assert_true(vim.api.nvim_get_current_buf() == before_buf, "unknown subcommand must not open a channel")
+      wait_for(function() return table.concat(h.notes, "\n"):find("unknown subcommand 'Review'", 1, true) ~= nil end, 1000, "unknown subcommand notice")
+
+      vim.cmd("Huddle channel Review")
       local review = require("huddle.view").get(vim.api.nvim_get_current_buf())
       table.insert(h.views, review)
       assert_true(review.session.channel == "review" and review.session.cwd == h.cwd, "named channel")
-      local names = vim.fn.getcompletion("Huddle re", "cmdline")
-      assert_true(vim.deep_equal(names, { "ref", "resume", "review" }), vim.inspect(names))
-      with_stubs(vim.ui, { select = function(items, _, cb)
-        assert_true(vim.api.nvim_get_current_buf() == review.buf, "nothing opens before the choice")
-        assert_true(items[1].name == "main" and items[2].name == "review" and not items[3].name, vim.inspect(items))
-        cb(items[1])
-      end }, function() vim.cmd("Huddle") end)
+
+      vim.cmd("Huddle channel next")
+      local next_ch = require("huddle.view").get(vim.api.nvim_get_current_buf())
+      table.insert(h.views, next_ch)
+      assert_true(next_ch.session.channel == "next" and next_ch.session.cwd == h.cwd, "channel named like a subcommand")
+
+      assert_true(vim.deep_equal(vim.fn.getcompletion("Huddle re", "cmdline"), { "ref", "resume" }), vim.inspect(vim.fn.getcompletion("Huddle re", "cmdline")))
+      assert_true(vim.deep_equal(vim.fn.getcompletion("Huddle channel re", "cmdline"), { "review" }), vim.inspect(vim.fn.getcompletion("Huddle channel re", "cmdline")))
+      assert_true(vim.deep_equal(vim.fn.getcompletion("Huddle channel n", "cmdline"), { "next" }), vim.inspect(vim.fn.getcompletion("Huddle channel n", "cmdline")))
+      assert_true(#vim.fn.getcompletion("Huddle channel review ", "cmdline") == 0, "no completion after channel name")
+
+      vim.cmd("Huddle")
+      assert_true(vim.fn.bufwinid(next_ch.buf) ~= -1, "nothing opens before the choice")
+      t.in_panel("<CR>")
       assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "reuses main")
-      with_stubs(vim.ui, { select = function(items, _, cb)
-        assert_true(items[2].name == "review", vim.inspect(items))
-        cb(items[2])
-      end }, function() vim.cmd("Huddle") end)
-      assert_true(vim.api.nvim_get_current_buf() == review.buf, "picker reused the named channel")
+
+      vim.cmd("Huddle channel")
+      t.in_panel("<CR>", "review")
+      assert_true(vim.api.nvim_get_current_buf() == review.buf, "panel reused the named channel")
+
+      h.notes = {}
+      vim.cmd("Huddle channel foo bar")
+      assert_true(vim.api.nvim_get_current_buf() == review.buf, "multi-word channel name should be rejected")
+      wait_for(function() return table.concat(h.notes, "\n"):find("channel name", 1, true) ~= nil end, 1000, "invalid channel name notice")
     end)
+  end)
+end)
+
+run_test("channel: agents are not asked for an ack, and those in logs of earlier versions are not shown", function()
+  with_group(function(h)
+    h.say("/add mock_claude:dev FIRST")
+    local prompt = h.wait_prompt("dev", 1)
+    assert_true(not prompt:find("ack>", 1, true), prompt)
+    h.done("dev", "<ack>sample</ack> is the tag")
+    assert_true(h.g:_answer(1).text == "<ack>sample</ack> is the tag", "an answer is left as it is")
+
+    local path = h.group.log_path(h.cwd)
+    vim.api.nvim_buf_delete(h.v.buf, { force = true })
+    vim.wait(30)
+    local function line(msg) return vim.json.encode(vim.tbl_extend("force", { time = os.time() }, msg)) end
+    vim.fn.writefile({
+      line({ from = "user", text = "@dev OLD_TASK", to = { "dev" }, uid = "u-old", names = { dev = "mock_claude" } }),
+      line({ from = "dev", kind = "ack", ack_id = 1, request_uid = "u-old", generated = true, provider = "mock_claude", text = "ON_IT" }),
+      line({ from = "dev", kind = "answer", id = 2, reply_to = "u-old", reply_to_ack = 1, provider = "mock_claude", session_id = "s-old", text = "OLD_ANSWER" }),
+      line({ from = "user", text = "NOTE" }),
+      -- `read` counts the ack too.
+      line({ from = "user", text = "", session = { name = "dev", id = "s-later", read = 5 } }),
+    }, path, "a")
+    h.prompts, h.finish, h.members, h.prompts_by_key, h.finish_by_key = {}, {}, {}, {}, {}
+    h.open()
+    h.has("OLD_TASK")
+    h.has("## dev · #r2")
+    h.has("OLD_ANSWER")
+    h.lacks("ON_IT")
+    h.lacks("Reply to you")
+    assert_true(h.g._last_id == 2 and h.g:_answer(2).text == "OLD_ANSWER", "ids")
+    assert_true(h.g.messages[h.g._read.dev + 1].text == "NOTE", "the session has read what is before the note")
+
+    -- Its text goes with the message that it was for.
+    local ok, err = h.g:recall({ vim.iter(h.g.messages):find(function(msg) return msg.uid == "u-old" end) })
+    assert_true(ok, tostring(err))
+    local log = table.concat(vim.fn.readfile(path), "\n")
+    assert_true(not log:find("ON_IT", 1, true) and not log:find("OLD_ANSWER", 1, true) and log:find("NOTE", 1, true) ~= nil, log)
+  end)
+end)
+
+run_test("channel: renaming a paused channel moves its tasks and preserves their dependencies", function()
+  with_group(function(h)
+    local store = require("huddle.task_store")
+    local open = bc.open_channel
+    local function channel(name)
+      vim.api.nvim_buf_delete(h.v.buf, { force = true })
+      h.prompts, h.finish = {}, {}
+      with_stubs(bc, { open_channel = function() return open({ cwd = h.cwd, channel = name }) end }, h.open)
+    end
+    channel("old")
+    h.say("/add mock_claude:a,mock_codex:b @a build @b after:a review")
+    h.wait_prompt("a", 1)
+    local old = store.path(h.g:path())
+    channel("old")
+    assert_true(#h.g._tasks == 2 and not h.running("a"), "paused on reopening")
+    h.say("/rename renamed")
+    assert_true(h.g.channel == "renamed" and not vim.uv.fs_stat(old), "no tasks under the old name")
+    local new = store.path(h.g:path())
+    assert_true(#store.load(new).tasks == 2, "snapshot follows rename")
+    channel("renamed")
+    h.say("/retry")
+    h.wait_prompt("a", 1)
+    assert_true(not h.prompts.b, "still waiting for the build")
+    h.done("a", "BUILD_RESULT")
+    assert_true(h.wait_prompt("b", 1):find("BUILD_RESULT", 1, true), "review receives build")
+    h.done("b", "reviewed")
+    assert_true(not vim.uv.fs_stat(new), "nothing remains to retry")
   end)
 end)
