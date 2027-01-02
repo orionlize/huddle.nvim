@@ -77,11 +77,7 @@ local function finished(h, name, ran, count)
   local run, last = runs[#runs], list[#list]
   assert_true(run.name == name and run.ran == ran and #run.steps == count, vim.inspect(run))
   assert_true(last ~= nil and last.summary_of == run.id and last.from == name and last.outcome == nil and run.result == last.id, vim.inspect(last))
-  if last.reply_to_ack ~= nil then
-    h.has(string.format("## %s · #a%d", name, last.reply_to_ack))
-  else
-    h.has(string.format("▸ %s · %d/%d · ", name, count, count))
-  end
+  h.has(string.format("▸ %s · %d/%d · ", name, count, count))
   h.has("## Workflow Summary · #r" .. last.id)
 end
 
@@ -283,7 +279,7 @@ end)
 
 run_test("workflow: stats show what the runs and their steps took, also after a restart", function()
   with_workflows({}, function(h)
-    refused(h, "/stats", "no answer of a workflow in this channel yet")
+    refused(h, "/stats", "no answer of a workflow or /delegate in this channel yet")
     local function done(name, usage, text)
       h.running(name).usage = usage
       h.done(name, text)
@@ -352,6 +348,25 @@ run_test("workflow: disabling bugfix leaves feature available", function()
   with_workflows({ bugfix = false }, function(h)
     refused(h, "/bugfix crash", "unknown command /bugfix")
     assert_true(not vim.tbl_contains(workflows.names(), "bugfix") and workflows.get("feature") ~= nil, "only bugfix disabled")
+  end)
+end)
+
+run_test("workflow: a fallback answer before startup is not part of the agent's session", function()
+  with_workflows({ probe = { steps = {
+    { agent = "dev", prompt = "{goal}", output = function(text) return text or "unavailable" end },
+  } } }, function(h)
+    local create, ready = h.g._new_member
+    h.g._new_member = function(...)
+      local member = create(...)
+      member.driver.start = function(_, _, cb) ready = cb end
+      return member
+    end
+    h.say("/probe test")
+    local task = h.running("dev")
+    ready("cannot launch")
+    t.wait_for(function() return task.result end, 1000, "fallback answer")
+    assert_true(task.result.text == "unavailable" and not task.sent and not h.prompts.dev)
+    assert_true(not (h.g._got[task.bot] or {})[task.result], "the agent never saw the fallback")
   end)
 end)
 
@@ -733,7 +748,6 @@ run_test("deepresearch: limits, broken answers and the final report", function()
 end)
 
 run_test("workflow: a run is one card with a line for each step, open questions, and the last answer", function()
-  t.with_live_mode(function()
   with_workflows({}, function(h)
     local function count(part)
       return select(2, h.text():gsub(vim.pesc(part), ""))
@@ -779,7 +793,8 @@ run_test("workflow: a run is one card with a line for each step, open questions,
     h.v:toggle_block_at_cursor()
 
     h.done("reviewer", "NO PROBLEM\nVerdict: ok")
-    h.has("▸ feature · 3/3 · 0s")
+    local completed = "▸ feature · 3/3 · " .. require("huddle.util").format_secs(h.g:workflow_runs()[1].secs)
+    h.has(completed)
     h.has("dev          Skipped: the verdict of reviewer is ok")
     -- The result is what dev did, not that the reviewer has nothing to say.
     h.has("## Workflow Summary · #r1")
@@ -799,15 +814,13 @@ run_test("workflow: a run is one card with a line for each step, open questions,
     h.open()
     h.has("## You\n/feature add --json\n\n▸ ")
     h.has("DID IT")
-    h.has("▸ feature · 3/3 · 0s")
+    h.has(completed)
     h.lacks("NO PROBLEM")
     h.lacks("Add or update tests")
-  end)
   end)
 end)
 
 run_test("workflow: the card is in sight again after a permission request that was longer than the window", function()
-  t.with_live_mode(function()
   with_workflows({}, function(h)
     h.say("/feature add --json")
     h.wait_prompt("dev", 1)
@@ -824,11 +837,9 @@ run_test("workflow: the card is in sight again after a permission request that w
     vim.cmd("redraw")
     assert_true(vim.fn.line("w0") == before and h.v:is_cursor_in_prompt(), "scrolled back: " .. vim.fn.line("w0") .. ", before " .. before)
   end)
-  end)
 end)
 
 run_test("workflow: ]e finds a failed agent in a collapsed card", function()
-  t.with_live_mode(function()
   with_workflows({}, function(h)
     h.say("/add mock_claude:a,mock_codex:b")
     h.say("@a one\n@b two")
@@ -842,7 +853,6 @@ run_test("workflow: ]e finds a failed agent in a collapsed card", function()
     h.v:jump("error", 1)
     local line = vim.api.nvim_get_current_line()
     assert_true(line:match("^b ") ~= nil, "at the line of b: " .. line .. "\n" .. h.text())
-  end)
   end)
 end)
 
@@ -1079,19 +1089,27 @@ run_test("workflow: review goes on without parts if the reader fails or does not
   end)
 end)
 
-run_test("workflow: review can have a provider of its own with a shorter prompt cache", function()
-  local review = vim.tbl_extend("force", config.defaults.workflows.review, { provider = "claude_review" })
-  config.options.providers.claude_review = { adapter = "claude", cmd = { "true" }, env = { FORCE_PROMPT_CACHING_5M = "1" } }
+run_test("workflow: env is for the agents of the workflow only, on top of that of their provider", function()
+  local cfg = config.options.providers.mock_claude
+  local saved = cfg.env
+  cfg.env = { KEPT = "1", FORCE_PROMPT_CACHING_5M = "0" }
+  local review = vim.tbl_extend("force", config.defaults.workflows.review, { env = { FORCE_PROMPT_CACHING_5M = "1" } })
   local ok, err = pcall(with_workflows, { review = review }, function(h)
-    local steps = assert(require("huddle.workflows").steps(h.g, "review", "x"))
-    assert_true(#steps == 6, "all steps")
-    for _, step in ipairs(steps) do
-      assert_true(step.provider == "claude_review", step.agent .. " uses " .. tostring(step.provider))
+    local function env_of(workflow)
+      local key = h.g:_add_workflow_bot("run-" .. workflow, "reader", "mock_claude", nil, workflow)
+      return assert(h.g:_resolve_member(key, "mock_claude")).env
     end
-    local resolved = assert(require("huddle.providers").resolve("claude_review", config.options.providers.claude_review))
-    assert_true(resolved.adapter == "claude" and resolved.env.FORCE_PROMPT_CACHING_5M == "1", vim.inspect(resolved))
+    local env = env_of("review")
+    assert_true(env.KEPT == "1" and env.FORCE_PROMPT_CACHING_5M == "1", vim.inspect(env))
+    assert_true(env_of("plan").FORCE_PROMPT_CACHING_5M == "0", "not for another workflow")
+    assert_true(cfg.env.FORCE_PROMPT_CACHING_5M == "0", "the provider is unchanged")
+    for _, bad in ipairs({ "x", { A = 1 }, { "x" } }) do
+      config.options.workflows.review = vim.tbl_extend("force", review, { env = bad })
+      local workflow, why = require("huddle.workflows").get("review")
+      assert_true(not workflow and why:find("env", 1, true) ~= nil, tostring(why))
+    end
   end)
-  config.options.providers.claude_review = nil
+  cfg.env = saved
   assert_true(ok, tostring(err))
 end)
 
@@ -1114,7 +1132,25 @@ run_test("workflow: review reads the parts of a change also with markup around t
   _, data = survey("Part correctness: none\nPart correctness2: none\nPart security: none\nPart tests: a_spec.lua\nVerdict: large")
   assert_true(data and vim.deep_equal(data.parts, { tests = "a_spec.lua" }), "only tests: " .. vim.inspect(data))
   assert_true(survey("Part correctness: none\nPart correctness2: none\nPart security: none\nPart tests: none\nVerdict: large") == nil, "nobody would review it")
+  assert_true(survey("Part correctness:   \nPart tests: a_spec.lua\nVerdict: large") == nil, "blank assignment")
   assert_true(survey("no verdict") == nil and survey("fine\nVerdict: clean") ~= nil, "small changes")
+end)
+
+run_test("workflow: a security-only review still requires an explicit split of both code parts", function()
+  local survey = require("huddle.checks").survey
+  local security = "Part security: policy.txt\nVerdict: large"
+  local none = "Part correctness: none\nPart correctness2: none\n"
+  local _, data = survey(none .. security)
+  assert_true(data and vim.deep_equal(data.parts, { security = "policy.txt" }))
+  assert_true(survey("Part correctness2: none\n" .. security) == nil)
+  assert_true(survey(none .. "Part correctness2: src.lua\n" .. security) == nil)
+end)
+
+run_test("workflow: findings omit empty notes and keep reviewers that answered without a split", function()
+  local findings = require("huddle.checks").findings({ "correctness", "security" })
+  local answers = { correctness = { text = "wrong result" }, security = { text = "unsafe" } }
+  local report = findings({ answers = answers })
+  assert_true(report == "Answer of correctness:\n\nwrong result\n\nAnswer of security:\n\nunsafe", report)
 end)
 
 local copying = {
@@ -1307,7 +1343,7 @@ end)
 
 run_test("workflow: summaries, completion, goal dialog, and health check", function()
   with_workflows({}, function(h)
-    assert_true(vim.deep_equal(workflows.names(), { "bugfix", "deepresearch", "design", "feature", "plan", "review" }), vim.inspect(workflows.names()))
+    assert_true(vim.deep_equal(workflows.names(), { "bugfix", "deepresearch", "design", "feature", "goalcheck", "plan", "review" }), vim.inspect(workflows.names()))
     assert_true(
       workflows.summary("design") == "designer → critic after designer if designer says ready → designer after critic if critic says changes",
       workflows.summary("design")
@@ -2132,6 +2168,27 @@ run_test("workflow: the result comes from a marked step, one without verdicts, o
   end)
 end)
 
+run_test("workflow: a skipped status at the end of a log without a summary leaves the last answer visible", function()
+  with_workflows({}, function(h)
+    local function step(i, name)
+      return vim.json.encode({ from = "user", to = { name }, names = { [name] = "mock_claude" },
+        text = "STEP " .. i, uid = "u" .. i, workflow = { id = "old", name = "feature", step = i } })
+    end
+    vim.fn.mkdir(vim.fn.fnamemodify(h.g:path(), ":h"), "p")
+    vim.fn.writefile({
+      step(1, "dev"),
+      vim.json.encode({ from = "dev", id = 1, text = "NO CHANGES", reply_to = "u1", provider = "mock_claude" }),
+      step(2, "reviewer"),
+      vim.json.encode({ from = "reviewer", id = 2, text = "Skipped", reply_to = "u2", provider = "mock_claude",
+        status_reply = true, outcome = "skipped" }),
+    }, h.g:path())
+    reopen(h)
+    h.has("## dev · #r1")
+    h.has("NO CHANGES")
+    h.lacks("## reviewer · #r2")
+  end)
+end)
+
 run_test("workflow: runs of earlier versions keep the ids of their answers", function()
   with_workflows({}, function(h)
     local mark = { id = "old", name = "feature" }
@@ -2305,5 +2362,218 @@ run_test("workflow: retry from the result resumes independent paused branches to
     h.wait_prompt("b", 1)
     h.done("a", "done")
     h.done("b", "checked")
+  end)
+end)
+
+run_test("checks: condition accepts only met/unmet and plan handles missing reviewer", function()
+  local checks = require("huddle.checks")
+  local shown, data = checks.condition("All good\nVerdict: met")
+  assert_true(shown ~= nil and data and data.verdict == "met", vim.inspect({ shown, data }))
+  shown, data = checks.condition("Missing test\nVerdict: unmet")
+  assert_true(shown ~= nil and data and data.verdict == "unmet", vim.inspect({ shown, data }))
+  for _, bad in ipairs({ "Fine\nVerdict: ok", "Clean\nVerdict: clean", "No verdict here" }) do
+    assert_true(checks.condition(bad) == nil, "condition must reject: " .. tostring(bad))
+  end
+  assert_true(checks.condition(nil) == nil, "condition must reject nil")
+
+  local inp, reason, ans = checks.plan({ goal = "g", answers = { planner = { text = "PLAN" } } })
+  assert_true(inp == nil and reason == "the plan was not reviewed" and ans == nil, vim.inspect({ inp, reason, ans }))
+  inp, reason, ans = checks.plan({ goal = "g", answers = { planner = { text = "PLAN" }, reviewer = { text = "LGTM\nVerdict: ok" } } })
+  assert_true(inp == nil and reason == nil and ans == "PLAN", vim.inspect({ inp, reason, ans }))
+  inp, reason, ans = checks.plan({ goal = "g", answers = { planner = { text = "PLAN" }, reviewer = { text = "FIX X\nVerdict: changes" } } })
+  assert_true(inp == "Answer of reviewer:\n\nFIX X\nVerdict: changes" and reason == nil and ans == nil, vim.inspect({ inp, reason, ans }))
+end)
+
+run_test("workflows: validation edge cases, parse_provider, empty start goal, and delegation stats", function()
+  local saved_wfs = config.options.workflows
+  config.options.workflows = vim.tbl_extend("force", vim.deepcopy(config.defaults.workflows), {
+    bad_step = { steps = { "not a table" } },
+    no_agent = { steps = { { agent = "", prompt = "x" } } },
+    no_prompt = { steps = { { agent = "a", prompt = "   " } } },
+    self_dep = { steps = { { agent = "a", prompt = "x", after = "a" } } },
+    empty_when = { steps = { { agent = "a", prompt = "x", verdicts = { ok = "fine" } }, { agent = "b", prompt = "y", after = "a", when = { a = {} } } } },
+    hyphen_verdict = { steps = { { agent = "a", prompt = "x", verdicts = { ["bad-"] = "nope" } } } },
+    bad_meaning = { steps = { { agent = "a", prompt = "x", verdicts = { ok = 123 } } } },
+    bad_output = { steps = { { agent = "a", prompt = "x", output = false } } },
+    bad_io = { steps = { { agent = "a", prompt = "x", input = "fn" } } },
+    bad_fresh = { steps = { { agent = "a", prompt = "x", fresh = "yes" } } },
+    with_sum = { steps = { { agent = "a", prompt = "{goal}" } }, summary = { prompt = "sum" } },
+  })
+  local ok, err = pcall(function()
+    for name, want in pairs({
+      bad_step = "has no agent",
+      no_agent = "has no agent",
+      no_prompt = "has no prompt",
+      self_dep = "waits for a",
+      empty_when = "without a verdict",
+      hyphen_verdict = "verdict bad-",
+      bad_meaning = "verdict ok",
+      bad_output = "input or output that is not a function",
+      bad_io = "input or output that is not a function",
+      bad_fresh = "fresh that is not a boolean",
+    }) do
+      local wf, werr = workflows.get(name)
+      assert_true(wf == nil and werr and werr:find(want, 1, true) ~= nil, name .. ": " .. tostring(werr))
+    end
+
+    -- parse_provider: valid agent, summary agent, unknown provider/agent, URL token
+    local p, a = workflows.parse_provider("with_sum", "mock_claude:summary")
+    assert_true(p == "mock_claude" and a == "summary", vim.inspect({ p, a }))
+    assert_true(workflows.parse_provider("with_sum", "nope:a") == nil, "unknown provider")
+    assert_true(workflows.parse_provider("with_sum", "mock_claude:ghost") == nil, "unknown agent")
+    assert_true(workflows.parse_provider("with_sum", "https://example.com") == nil, "URL is not provider:agent")
+
+    -- start rejects empty goal
+    local sok, serr = workflows.start({}, "with_sum", "   ")
+    assert_true(not sok and serr and serr:find("say what to do", 1, true) ~= nil, tostring(serr))
+
+    -- stats renders delegation-only and combined goal_stats with cache % and resumes
+    local fake_group = {
+      workflow_runs = function() return {} end,
+      delegations = function()
+        return {
+          {
+            lead = "lead#01",
+            time = 1700000000,
+            goal = "Ship feature",
+            rounds = 2,
+            turns = 3,
+            secs = 75,
+            usage = { input = 1000, cached = 500, output = 200, cost = 0.12 },
+            parts = {
+              { kind = "root", round = 0, name = "lead#01", turns = 1, answer = 1, usage = { input = 200, cached = 0, output = 50 } },
+              { kind = "work", round = 1, name = "dev", turns = 2, resumes = 1, answered = true, answer = 2, usage = { input = 500, cached = 400, output = 100 } },
+              { kind = "collect", round = 1, name = "lead#01", turns = 1, answered = false, usage = { input = 300, cached = 100, output = 50 } },
+            },
+          },
+        }
+      end,
+    }
+    local lines, st_err = workflows.stats(fake_group)
+    assert_true(lines ~= nil and st_err == nil, tostring(st_err))
+    local out = table.concat(lines, "\n")
+    has(out, "# Goals of /delegate and /goal, newest first")
+    has(out, "2 rounds · 3 turns · 1m 15s")
+    has(out, "50.0% of the input from the cache")
+    has(out, "round 1, dev: 2 turns")
+    has(out, "resumes #r1")
+    has(out, "after round 1, lead#01:")
+    has(out, "no answer")
+    local goal = fake_group:delegations()[1]
+    fake_group.delegations = function() return { goal } end
+    for _, input in ipairs({ 0, 1000 }) do
+      goal.usage.input, goal.usage.cached = input, 0
+      local stats = table.concat(assert(workflows.stats(fake_group)), "\n")
+      assert_true(not stats:find("of the input from the cache", 1, true), stats)
+    end
+  end)
+  config.options.workflows = saved_wfs
+  assert_true(ok, tostring(err))
+end)
+
+run_test("deepresearch: unbalanced braces in JSON strings, all-incomplete claims, source dedup, and missing researcher cap", function()
+  local d = require("huddle.deepresearch")
+  -- Longest {...} fallback rescues JSON with unbalanced braces inside string values
+  local _, plan = d.plan('Here:\n{"questions": ["Compare }A{ and {B}"]}\nDone.')
+  assert_true(plan and plan.questions[1] == "Compare }A{ and {B}", vim.inspect(plan))
+
+  -- All incomplete claims -> placeholder line + uncertainties capped at MAX_CLAIMS (6)
+  local shown, cdata = d.claims(vim.json.encode({
+    claims = { { claim = "only claim" }, { claim = "no url", evidence = "e", source_title = "T" } },
+    uncertainties = { "u1", "u2", "u3", "u4", "u5", "u6", "u7" },
+  }))
+  assert_true(shown and shown:find("No claim with evidence and a source.", 1, true) ~= nil, tostring(shown))
+  assert_true(#cdata.claims == 0 and cdata.dropped == 2 and #cdata.uncertainties == 6, vim.inspect(cdata))
+
+  -- Missing researcher note + duplicate source collapse in report
+  local run = {
+    goal = "Compare",
+    answers = {
+      planner = { data = { questions = { "Q1", "Q2" } } },
+      research1 = {
+        data = {
+          claims = {
+            { claim = "Fact 1", evidence = "e1", source_title = "Doc", source_locator = "https://a.org/doc" },
+            { claim = "Fact 2", evidence = "e2", source_title = "Doc", source_locator = "https://a.org/doc" },
+          },
+          uncertainties = {},
+          dropped = 0,
+        },
+      },
+      -- research2 intentionally missing
+      verifier1 = { data = { verdicts = { { claim_id = "claim-1", supported = true, reason = "ok", evidence = "e1", source_title = "Doc", source_locator = "https://a.org/doc" } } } },
+      verifier2 = { data = { verdicts = { { claim_id = "claim-2", supported = true, reason = "ok", evidence = "e2", source_title = "Doc", source_locator = "https://a.org/doc" } } } },
+    },
+  }
+  local cands, cnotes = d.candidates(run)
+  assert_true(#cands == 2 and cnotes[1]:find("Question 2 failed or has no usable research: Q2", 1, true) ~= nil, vim.inspect(cnotes))
+  local report = d.report("<report-body>Both [S1] and [S2].</report-body>", run)
+  has(report, "- [S1] [S2] Doc — https://a.org/doc")
+  has(report, "Question 2 failed or has no usable research: Q2")
+
+  -- Total candidate claims across researchers are capped at MAX_CANDIDATES (24) and surplus is counted in dropped
+  local function seven_claims(prefix)
+    local out = {}
+    for i = 1, 7 do
+      out[i] = { claim = prefix .. i, evidence = "e", source_title = "T", source_locator = "https://x.org/" .. prefix .. i }
+    end
+    return { data = { claims = out, uncertainties = {}, dropped = 0 } }
+  end
+  local full_run = {
+    goal = "Cap test",
+    answers = {
+      planner = { data = { questions = { "Q1", "Q2", "Q3", "Q4" } } },
+      research1 = seven_claims("r1_"),
+      research2 = seven_claims("r2_"),
+      research3 = seven_claims("r3_"),
+      research4 = seven_claims("r4_"),
+    },
+  }
+  local capped, cap_notes = d.candidates(full_run)
+  assert_true(#capped == d.MAX_CANDIDATES and capped[24].id == "claim-24", vim.inspect({ #capped, capped[24] }))
+  assert_true(#cap_notes == 1 and cap_notes[1] == "4 incomplete or surplus claims were left out before the check.", vim.inspect(cap_notes))
+end)
+
+run_test("workflow: a summary waits once per agent and a provider override only drops an incompatible model", function()
+  local probe = {
+    env = { MODE = "local" },
+    steps = {
+      { agent = "a", provider = "mock_claude", model = "opus", prompt = "{goal}" },
+      { agent = "b", after = "a", prompt = "review" },
+      { agent = "a", after = "b", prompt = "fix" },
+    },
+    summary = {},
+  }
+  with_workflows({ probe = probe }, function(h)
+    assert_true(workflows.default_provider("a", { role = "developer" }) == "mock_claude")
+    has(workflows.summary("probe"), "a after b → summary after a, b")
+    for _, provider in ipairs({ "mock_claude", "mock_codex" }) do
+      local steps = assert(workflows.steps(h.g, "probe", "work", { a = provider }))
+      assert_true(vim.deep_equal(steps[4].after, { "a", "b" }), vim.inspect(steps[4].after))
+      local model = (steps[1].options or {}).model
+      assert_true(model == (provider == "mock_claude" and "opus" or nil), provider)
+    end
+  end)
+end)
+
+run_test("workflow: a step with computed input reads only data from its own run", function()
+  local probe = { steps = {
+    { agent = "writer", prompt = "{goal}", output = function(text) return text, { draft = text } end },
+    { agent = "reader", after = "writer", prompt = "check", input = function(run) return run.answers.writer.data.draft end },
+  } }
+  with_workflows({ probe = probe }, function(h)
+    local previous
+    for i = 1, 2 do
+      h.say("/probe task " .. i)
+      h.wait_prompt("writer", i)
+      local writer = h.running("writer")
+      h.done("writer", "DRAFT_" .. i)
+      local prompt = h.wait_prompt("reader", i)
+      has(prompt, "DRAFT_" .. i)
+      local got = h.g._got[h.g:thread_of(h.running("reader"))]
+      assert_true(got[writer.result] and not got[previous], "read only this run")
+      previous = writer.result
+      h.done("reader", "ok")
+    end
   end)
 end)

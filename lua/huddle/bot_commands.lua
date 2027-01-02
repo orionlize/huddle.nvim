@@ -444,6 +444,11 @@ local function execute(home, cmd, values, explicit, input, chosen)
   if prompt == "" then
     return false, string.format("/%s produced an empty prompt", cmd.name)
   end
+  for _, name in ipairs((group_mod.parse_mentions(prompt, group:topic_names()))) do
+    if group:takes_only_replies(name) then
+      return false, group:only_replies(name)
+    end
+  end
   local command_str = M.format_command(cmd, explicit, input, chosen)
 
   if cmd.workflow then

@@ -10,7 +10,6 @@ local run_test = t.run_test
 local with_group = t.with_group
 
 run_test("channel: notes, mentions, shared history, queueing, restore, and clear", function()
-  t.with_live_mode(function()
   with_group(function(h)
     h.show_answers()
     local group, g = h.group, h.g
@@ -98,11 +97,9 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     h.say("/clear")
     assert_true(#archives() == 2, "an archive is never overwritten")
   end)
-  end)
 end)
 
 run_test("channel: agents show one status line, then their output; the rest is in their log", function()
-  t.with_live_mode(function()
   with_group(function(h)
     local g = h.g
     h.say("/add mock_claude fix it")
@@ -173,7 +170,6 @@ run_test("channel: agents show one status line, then their output; the rest is i
     h.finish["mock_claude#01"]({ message = "boom" }, nil)
     vim.wait(30)
     h.has("Failed: Prompt failed: boom")
-  end)
   end)
 end)
 
@@ -893,7 +889,9 @@ run_test("titles: the user and each agent have their own color above Markdown hi
             local d = m[4]
             if d.hl_eol then out.line = d.hl_group end
             if d.line_hl_group then out.line = d.line_hl_group end
-            if d.virt_text_pos == "overlay" and m[3] == 0 then out.icon = d.virt_text[1][1] end
+            if d.virt_text_pos == "overlay" and m[3] == 0 and vim.trim(d.virt_text[1][1]) ~= "" then out.icon = d.virt_text[1][1] end
+            local last = d.virt_text_pos == "inline" and d.virt_text[#d.virt_text]
+            if last and last[2] == "HuddleUserAvatar" then out.icon = last[1] end
             if d.hl_group and m[3] == 0 and not d.hl_eol then
               out.text = d.hl_group
               assert_true(d.priority > vim.hl.priorities.treesitter, "title must be above treesitter")
@@ -966,22 +964,23 @@ run_test("channel: messages have bars, details at the right, and keys at the cur
       h.say("remember the tabs")
       h.say("/add mock_claude:dev fix it")
       h.wait_prompt("dev", 1)
-      h.member("dev"):_on_event({ type = "assistant_delta", text = "<ack>I'll look into this.</ack>" })
       local info = h.g:channel_info()
       assert_true(info.running == 1 and info.agents[1].status == "running", vim.inspect(info))
-      vim.fn.search("^## dev · #a1", "w")
+      vim.fn.search("^## dev", "w")
       h.v:_update_hint()
-      shows("\\m menu · ↵ log · o thread · r add instruction · <C%-c> cancel[^\n]*#a1 · %d%d:%d%d")
-      assert_true(not screen():find("@ reply", 1, true), "running ack title must not advertise @ reply")
+      shows("\\m menu · ↵ log · o thread · r add instruction · <C%-c> cancel · p question")
+      assert_true(not screen():find("@ reply", 1, true), "running title must not advertise @ reply")
       h.done("dev", ("word "):rep(40) .. "\n\nend")
       vim.fn.search("^## dev · #r1", "w")
       h.v:_update_hint()
-      shows("▎ [^\n]*dev %(mock_claude%) +\\m menu · ↵ log · o thread · # ref · r reply · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
+      shows("▎ [^\n]*dev %(mock_claude%) +\\m menu · ↵ log · o thread · # ref · r reply · [^\n]*recall · p question   #r1 · %d%d:%d%d · log ↗")
       assert_true(not screen():find("@ reply", 1, true), "answer title must not advertise @ reply")
       -- Also in the second screen line, and in empty ones.
-      shows("\n▎ word word[^\n]*\n▎ word word[^\n]*\n▎ +\n▎ end *\n")
-      shows("You  → dev +%d%d:%d%d")
-      shows("You +note · %d%d:%d%d")
+      shows("\n▎ word word[^\n]*\n▎ word word[^\n]*\n▎ +\n▎ end *\n▎ +\n▎ %d+%.%ds *\n")
+      -- The avatar of the user is at the right edge.
+      local icon = vim.pesc(require("huddle.config").options.avatars.user)
+      shows("%d%d:%d%d +You  → dev  +" .. icon .. " *\n")
+      shows("note · %d%d:%d%d +You  +" .. icon .. " *\n")
       vim.fn.search("^end", "w")
       h.v:_update_hint()
       assert_true(not screen():find("↵ log", 1, true), "no keys elsewhere")
@@ -1030,7 +1029,6 @@ run_test("channel: mentions and the like are highlighted, also in the prompt", f
 end)
 
 run_test("channel: is drawn again only when what it shows of an agent changes", function()
-  t.with_live_mode(function()
   with_group(function(h)
     h.say("/add mock_claude one")
     h.wait_prompt("mock_claude#01", 1)
@@ -1081,7 +1079,6 @@ run_test("channel: is drawn again only when what it shows of an agent changes", 
     h.done("mock_claude#01", "all good")
     shows("all good")
     shows("## mock_claude#01 · #r1")
-  end)
   end)
 end)
 
@@ -1183,5 +1180,107 @@ run_test("titles: r, c, and o work on the line of a title only, and the hints fo
     end)
     vim.o.columns = columns
     assert_true(ok, tostring(err))
+  end)
+end)
+
+run_test("channel: refused commands keep the prompt and do not start work or open a picker", function()
+  with_group(function(h)
+    t.with_stubs(vim.ui, { select = function() error("unexpected picker") end }, function()
+      for _, case in ipairs({
+        { "/recall", "there is no message to recall" },
+        { "/tasks x", "/tasks takes no arguments" },
+        { "/retry x", "there is no task to retry" },
+      }) do
+        h.say(case[1])
+        h.noted(case[2])
+        assert_true(h.v:get_prompt_text() == case[1] and not h.v._tasks_panel, case[1])
+        assert_true(#h.g.messages == 0 and #h.g._tasks == 0, "no message or task")
+      end
+    end)
+    h.say("/add mock_claude:a first")
+    h.wait_prompt("a", 1)
+    h.finish.a({ message = "failed" })
+    wait_for(function() return #h.g:retryable() == 1 end, 1000, "failed task")
+    h.say("/retry x")
+    h.noted("/retry takes only names")
+    assert_true(#h.g:retryable() == 1 and not h.g:is_busy() and #h.prompts.a == 1, "bad name did not retry all")
+    assert_true(h.v:get_prompt_text() == "/retry x", "can correct the target")
+  end)
+end)
+
+run_test("channel: a second edit preserves the first edit, its hold and the original draft", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a first")
+    h.wait_prompt("a", 1)
+    h.say("/add mock_codex:b after:a second")
+    local second = h.last_user()
+    h.say("/add mock_agy:c after:a third")
+    local third = h.last_user()
+    h.v:_set_prompt("draft")
+    h.v:edit_message(second)
+    h.v:_set_prompt("@b after:a changed")
+    h.v:edit_message(third)
+    h.noted("already editing a message")
+    assert_true(h.v._edit.msg == second and h.v:get_prompt_text() == "@b after:a changed", "first edit is intact")
+    h.done("a", "ready")
+    h.wait_prompt("c", 1)
+    assert_true(not h.prompts.b, "only the edited task stays on hold")
+    h.v:focus_prompt(false)
+    h.v:cancel_at_cursor()
+    assert_true(not h.v._edit and h.v:get_prompt_text() == "draft", "draft restored")
+    local prompt = h.wait_prompt("b", 1)
+    assert_true(prompt:find("second", 1, true) and not prompt:find("changed", 1, true), prompt)
+  end)
+end)
+
+local function refused_reply(h, task, reason)
+  h.v:_set_prompt("keep this draft")
+  h.v:goto_task(task)
+  local before, win = #h.g.messages, vim.api.nvim_get_current_win()
+  h.notes = {}
+  h.v:reply_at_cursor()
+  h.noted(reason)
+  assert_true(vim.api.nvim_get_current_win() == win and not h.v._reply_drafts, "no reply window or draft")
+  assert_true(h.v:get_prompt_text() == "keep this draft" and #h.g.messages == before, "no prompt change or submission")
+end
+
+run_test("channel: reply refuses queued and unanswered failed tasks", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a first")
+    h.wait_prompt("a", 1)
+    local running = h.running("a")
+    h.say("/add mock_codex:b after:a next")
+    local queued = h.g._tasks[2]
+    assert_true(queued.name == "b" and queued.state == "queued", "b waits for a")
+    refused_reply(h, queued, "this task is queued")
+    h.finish.a({ message = "no output" })
+    wait_for(function() return running.state == "over" end, 1000, "failed task")
+    refused_reply(h, running, "this task has no answer to reply to yet")
+  end)
+end)
+
+run_test("channel: reply to an old answer cannot bring back a removed agent", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a first")
+    h.wait_prompt("a", 1)
+    local task = h.running("a")
+    h.done("a", "answer")
+    h.say("/remove @a")
+    refused_reply(h, task, "a was removed from this channel")
+    assert_true(not h.g.topics.a and #h.prompts.a == 1, "agent stays removed")
+  end)
+end)
+
+run_test("channel: the workflow summary is a reference, not a reply target", function()
+  local workflows = { tiny = { steps = { { agent = "dev", prompt = "{goal}" } } } }
+  t.with_stubs(require("huddle.config").options, { workflows = workflows }, function()
+    with_group(function(h)
+      h.say("/tiny check")
+      h.wait_prompt("dev", 1)
+      h.done("dev", "verified")
+      local summary = vim.iter(vim.tbl_values(h.g.turn_of)):find(function(task) return task.summary_of end)
+      refused_reply(h, assert(summary), "#r1 is the result of the workflow tiny")
+      assert_true(not h.g.topics.dev and not h.g.topics.tiny, "no channel agent created")
+    end)
   end)
 end)

@@ -164,7 +164,9 @@ function M.channel_handoff(home, args)
 
   local writer, readers = nil, {}
   for _, mention in ipairs((group_mod.parse_mentions(goal, group:topic_names()))) do
-    if group.topics[mention] then
+    if group:takes_only_replies(mention) then
+      return false, group:only_replies(mention)
+    elseif group.topics[mention] then
       writer = writer or mention
     elseif vim.tbl_contains(config.provider_names(), mention) then
       readers[#readers + 1] = mention
@@ -378,15 +380,16 @@ function M.review()
       util.notify("unknown provider: " .. tostring(provider), vim.log.levels.ERROR)
       return
     end
-    start_review(source, provider)
-    return
+    if config.is_usable(provider) then
+      start_review(source, provider)
+      return
+    end
   end
   local names = vim.tbl_filter(function(name)
-    return name ~= source.session.provider_name
-      and providers.resolve(name, config.options.providers[name]) ~= nil
-  end, config.provider_names())
+    return name ~= source.session.provider_name and config.is_usable(name)
+  end, config.selected_providers())
   if #names == 0 then
-    util.notify("no other provider is available; set review_provider in setup()", vim.log.levels.WARN)
+    util.notify("no other provider is available; select one with :Huddle provider, or set review_provider in setup()", vim.log.levels.WARN)
     return
   end
   if #names == 1 then

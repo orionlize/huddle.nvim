@@ -145,11 +145,11 @@ run_test("unread: what was recalled, cancelled, or has no text does not count af
 
     h.go_on("@b three")
     h.wait_prompt("b", 2)
-    h.member("b"):_on_event({ type = "assistant_delta", text = "<ack>Working on three.</ack>" })
+    h.member("b"):_on_event({ type = "assistant_delta", text = "Working on three." })
     vim.cmd("enew")
     h.finish.b({ message = "nope" }, nil)
     vim.wait(30)
-    -- In background mode, a failure posts a persisted reply referencing its ack, so it stays unread after restart.
+    -- What the agent had written is saved as an answer.
     eq(state(h).unread, 1, "a failure is new in this run")
     eq(meta(h).unread, 1, "persisted failure reply stays unread after restart")
     close(h)
@@ -438,5 +438,44 @@ run_test("channel file: two Neovims do not undo what the other has read or writt
     h.wait_prompt("a", 3)
     h.done("a", "THREE")
     eq(meta(h), { read = 2, unread = 1, about = "theirs" })
+  end)
+end)
+
+run_test("about: failed writes and replacements preserve metadata and permit a retry", function()
+  with_group(function(h)
+    local path = meta_mod.path(log(h))
+    local tmp = string.format("%s.%d.tmp", path, vim.fn.getpid())
+    assert_true(h.g:set_about("old"))
+    assert_true(meta_mod.update(path, function(m) m.read, m.unread = 3, 2 end))
+    local before = vim.fn.readfile(path)
+    local write, rename = vim.fn.writefile, vim.fn.rename
+    for _, failure in ipairs({ "write", "rename" }) do
+      local reached = false
+      with_stubs(vim.fn, {
+        writefile = function(lines, file, ...)
+          if failure == "write" and file == tmp then
+            reached = true
+            write({ "partial" }, file)
+            error("disk full")
+          end
+          return write(lines, file, ...)
+        end,
+        rename = function(from, to)
+          if failure == "rename" and to == path then
+            reached = true
+            return -1
+          end
+          return rename(from, to)
+        end,
+      }, function()
+        local ok, err = h.g:set_about("new")
+        assert_true(reached and not ok and err == "could not write " .. path, failure)
+      end)
+      eq(h.g.about, "old")
+      eq(vim.fn.readfile(path), before)
+      assert_true(not vim.uv.fs_stat(tmp), "partial metadata removed")
+    end
+    assert_true(h.g:set_about("new"))
+    eq(meta(h), { about = "new", read = 3, unread = 2 })
   end)
 end)

@@ -70,7 +70,7 @@ local function prompt_questions(session, blk)
   local labels = {}
 
   local function format_option_label(item)
-    local lbl = tostring(item.label or item.name or (item.value ~= nil and item.value or ""))
+    local lbl = tostring(item.label or item.name or (item.value == nil and "" or item.value))
     if type(item.description) == "string" and item.description ~= "" then
       lbl = lbl .. " — " .. item.description
     end
@@ -242,7 +242,10 @@ local function prompt_questions(session, blk)
             return
           end
           local n = tonumber(trimmed)
+          -- `tonumber` also takes "nan" and "inf", which JSON does not have.
           local bad = (n == nil)
+            or n ~= n
+            or math.abs(n) == math.huge
             or (q.value_type == "integer" and math.floor(n) ~= n)
             or (q.minimum ~= nil and n < q.minimum)
             or (q.maximum ~= nil and n > q.maximum)

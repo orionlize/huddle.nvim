@@ -1,3 +1,4 @@
+local goal_cards = require("huddle.goal_cards")
 local changes = require("huddle.changes")
 local channel_commands = require("huddle.channel_commands")
 local channel_meta = require("huddle.channel_meta")
@@ -52,8 +53,11 @@ local view_seq = 0
 ---@field private _title_marks table<huddle.Title, integer>
 ---@field private _hinted? huddle.Title title that shows the keys for the message at the cursor
 ---@field private _rails table<integer, string>
+---@field private _margins table<integer, integer>
+---@field private _right_cols table<integer, integer>
 ---@field private _agent_groups table<string, string>
 ---@field private _width? integer the transcript was rendered for
+---@field private _mixed? boolean it was rendered for windows of different widths
 ---@field private _anim_frame integer
 ---@field private _anim_timer? uv.uv_timer_t
 ---@field private _anim_running boolean
@@ -202,6 +206,8 @@ local function attach_view(buf, buf_name, fields, warm_client)
     _titles = {},
     _title_marks = {},
     _rails = {},
+    _margins = {},
+    _right_cols = {},
     _agent_groups = {},
     _anim_frame = 0,
     _anim_timer = nil,
@@ -229,10 +235,11 @@ local function attach_view(buf, buf_name, fields, warm_client)
   return self
 end
 
----Show a chat in the current window. The log of a thread can stay in its split, but nothing replaces the sidebar.
+---Show a chat in the current window. The log of a thread can stay in its split, but nothing replaces the sidebar, or
+---the buffer of a window with 'winfixbuf'.
 ---@param buf integer
 local function show_buf(buf)
-  if windows.pane() == "sidebar" then
+  if windows.pane() == "sidebar" or (vim.wo.winfixbuf and vim.api.nvim_get_current_buf() ~= buf) then
     windows.enter_main()
   end
   if views_by_buf[buf] then
@@ -244,9 +251,19 @@ local function show_buf(buf)
   vim.wo[win].linebreak = true
 end
 
+-- On 0.13.0 decor_virt_lines can call a conceal provider while iterating extmarks.
+-- Replacing marks there can invalidate the iterator and crash even during a cursor move.
+-- Levels 0 and 1 skip that callback. Keep the workaround local to the chat in this window.
+local guard_conceal = vim.version.eq(vim.version(), "0.13.0")
+local function limit_conceal(win)
+  if guard_conceal and vim.wo[win].conceallevel > 1 then
+    vim.wo[win][0].conceallevel = 1
+  end
+end
+
 ---Leave room for the bar at the left in lines that wrap. Only for this buffer in the window.
 local function indent_wrapped_lines()
-  vim.wo[0][0].showbreak = "  "
+  vim.wo[0][0].showbreak = render.SHOWBREAK
 end
 
 ---@param buf? integer buffer to use instead of a new one
@@ -317,6 +334,10 @@ function M.open(opts)
     util.notify("unknown provider: " .. tostring(provider_name), vim.log.levels.ERROR)
     return nil
   end
+  local default = config.options.default_provider
+  if (opts.provider or "") == "" and provider_name ~= default and vim.list_contains(config.selected_providers(), default) then
+    util.notify(string.format("%s cannot be started (see :checkhealth huddle); using %s", default, provider_name), vim.log.levels.WARN)
+  end
   if opts.overrides then
     provider_cfg = vim.tbl_extend("force", provider_cfg, opts.overrides)
   end
@@ -328,7 +349,9 @@ function M.open(opts)
     return nil
   end
 
-  if not opts.stay then
+  -- A window with 'winfixbuf' can stay if it is its own buffer that becomes the chat.
+  local in_place = vim.wo.winfixbuf and not windows.pane() and buf == vim.api.nvim_get_current_buf()
+  if not opts.stay and not in_place then
     windows.enter_main()
   end
   return create_view(buf, provider_name, {
@@ -625,7 +648,7 @@ function View:_task_range_at(row0)
   return nil
 end
 
----In a channel, the topic of the title, status line, or Bot ack at the cursor.
+---In a channel, the topic of the title or status line at the cursor.
 ---@return string?
 function View:topic_at_cursor()
   if vim.api.nvim_get_current_buf() ~= self.buf then
@@ -634,11 +657,7 @@ function View:topic_at_cursor()
   local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
   local range = self:_task_range_at(row0)
   local task = range and self.session.turn_of[range.block_id]
-  if task then
-    return not task.bot and task.name or nil
-  end
-  local ack = self:_ack_at(row0)
-  return ack and not ack.ack_of_run and ack.from or nil
+  return task and not task.bot and task.name or nil
 end
 
 ---Put the cursor where the agent started to work on an answer.
@@ -669,60 +688,22 @@ function View:_show_output(output)
   end
 end
 
----Go to a Bot ack message (`#a12`) in the channel.
----@param ack_id integer
----@return boolean
-function View:goto_ack(ack_id)
-  self:show()
-  self:render_now()
-  for _, r in ipairs(self._ranges) do
-    if r.ack_id == ack_id then
-      vim.cmd("normal! m'")
-      vim.api.nvim_win_set_cursor(0, { (r.title_row or r.anchor_row) + 1, 0 })
-      vim.cmd("normal! zt")
-      self:_sync_modifiable()
-      return true
-    end
-  end
-  util.notify(string.format("there is no ack #a%d", ack_id), vim.log.levels.INFO)
-  return false
-end
-
----Go to the answer (`#r12`) or Bot ack (`#a12`) at the cursor, or to the message that a quote is of. From a log, this
----opens the channel.
----@return boolean handled false if there is none of these at the cursor
+---Go to the answer (`#r12`) at the cursor. From a log, this opens the channel.
+---@return boolean handled false if there is none at the cursor
 function View:goto_answer_at_cursor()
   local home = self._log_of or self
   if not home._group or home._closed then
     return false
   end
   local line, col = vim.api.nvim_get_current_line(), vim.api.nvim_win_get_cursor(0)[2] + 1
-  local kind, id
-  for start, prefix, digits, stop in line:gmatch("()#([ra])(%d+)()") do
+  local id
+  for start, digits, stop in line:gmatch("()#r(%d+)()") do
     if col >= start and col < stop and not line:sub(start - 1, start - 1):match("[%w_/#]") and not line:match("^[%w_]", stop) then
-      kind, id = prefix, tonumber(digits)
-    end
-  end
-  if not id and self._group then
-    -- The quote above an answer goes to the message of the user that it is for.
-    local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
-    for _, r in ipairs(self._ranges) do
-      if r.quote_row and row0 >= r.quote_row and row0 <= r.quote_end then
-        local task = self.session.turn_of[r.block_id]
-        local request = task and task.result and self.session:message_by_uid(task.result.reply_to)
-        if request then
-          self:goto_message(request)
-          return true
-        end
-      end
+      id = tonumber(digits)
     end
   end
   if not id then
     return false
-  end
-  if kind == "a" then
-    home:goto_ack(id)
-    return true
   end
   for _, task in pairs(home.session.turn_of) do
     if task.reply_id == id then
@@ -934,21 +915,6 @@ function View:_workflow_run_at(row0)
   return nil
 end
 
----In a channel, the Bot ack message whose block covers a row.
----@param row0 integer
----@return huddle.GroupMessage?
-function View:_ack_at(row0)
-  if not self._group then
-    return nil
-  end
-  for _, r in ipairs(self._ranges) do
-    if r.ack_id and row0 >= (r.title_row or r.start_row) and row0 <= r.end_row then
-      return self.session:ack_by_id(r.ack_id)
-    end
-  end
-  return nil
-end
-
 ---Cancel the turn. In a channel, cancel the task or workflow at the cursor, or else the latest unfinished task or workflow.
 ---In the prompt, while a sent message is edited, leave the edit instead.
 function View:cancel_at_cursor()
@@ -967,20 +933,6 @@ function View:cancel_at_cursor()
   local range = self:_task_range_at(row0)
   if range then
     if not self.session:cancel_task(self.session.turn_of[range.block_id]) then
-      util.notify("this task is already over; move the cursor off its title to cancel the latest task or workflow", vim.log.levels.INFO)
-    end
-    return
-  end
-  local ack = self:_ack_at(row0)
-  if ack then
-    if ack.ack_of_run then
-      if not self.session:cancel_run(ack.ack_of_run) then
-        util.notify("this workflow is already over; move the cursor off its title to cancel the latest task or workflow", vim.log.levels.INFO)
-      end
-      return
-    end
-    local task = self.session:task_of_ack(ack.ack_id)
-    if not task or not self.session:cancel_task(task) then
       util.notify("this task is already over; move the cursor off its title to cancel the latest task or workflow", vim.log.levels.INFO)
     end
     return
@@ -1009,52 +961,7 @@ function View:open_log_at_cursor(beside)
     self:open_log(self.session.turn_of[range.block_id], beside)
     return true
   end
-  local ack = self:_ack_at(row0)
-  if ack and ack.ack_of_run then
-    self:open_run_log(ack.ack_of_run, beside)
-    return true
-  elseif ack then
-    local task = self.session:task_of_ack(ack.ack_id)
-    if task then
-      self:open_log(task, beside)
-      return true
-    end
-  end
   return false
-end
-
----The steps of a workflow run that have a log.
----@param run_id string
----@return huddle.RunStep[]
-function View:_steps_with_log(run_id)
-  local card = self.session.cards[run_id]
-  return vim.tbl_filter(function(step)
-    return step.task ~= nil and (step.task.member ~= nil or step.task.log_url ~= nil)
-  end, card and card.steps or {})
-end
-
----Open the log of a step of a workflow run. The user selects the step if several have one.
----@param run_id string
----@param beside? boolean in the split of a thread
-function View:open_run_log(run_id, beside)
-  local steps = self:_steps_with_log(run_id)
-  if #steps == 0 then
-    util.notify("no log: no step of this workflow has a session", vim.log.levels.INFO)
-  elseif #steps == 1 then
-    self:open_log(steps[1].task, beside)
-  else
-    vim.ui.select(steps, {
-      prompt = "Open log of",
-      format_item = function(step)
-        local task = step.task
-        return string.format("%s · %s", step.agent, task.state == "over" and (task.outcome or "done") or task.state)
-      end,
-    }, function(step)
-      if step and not self._closed then
-        self:open_log(step.task, beside)
-      end
-    end)
-  end
 end
 
 ---Open the log of the agent of a task, where it started to work on it.
@@ -1143,6 +1050,12 @@ end
 ---@return boolean
 function View:_is_folded(block_id)
   local card, task = self.session.card_of[block_id], self.session.turn_of[block_id]
+  local entry = self.session.goal_entries[block_id]
+  if entry and block_id ~= entry.goal.root and not entry.visible and block_id ~= entry.key then
+    if not (goal_cards.expanded(entry, self._open) and self._open[entry.key]) then
+      return not (task and task.state == "running" and task.member.pending_permissions[1])
+    end
+  end
   if not card or self._open[card.id] or self._open[self:_open_key(block_id)] then
     return false
   end
@@ -1157,11 +1070,11 @@ end
 ---Below a message to several agents, a card has their answers.
 ---@return huddle.Block[]? nil for all
 function View:_blocks_with_cards()
-  if next(self.session.card_of) == nil then
+  if not next(self.session.goal_entries) and not next(self.session.card_of) then
     return nil
   end
   local out, shown = {}, {}
-  for _, blk in ipairs(self.session.blocks) do
+  local function append(blk)
     local card = self.session.card_of[blk.id]
     local is_new = card and not shown[card]
     if is_new and card.is_message then
@@ -1176,6 +1089,19 @@ function View:_blocks_with_cards()
       end
     end
     if not (is_new and card.is_message) and not self:_is_folded(blk.id) then
+      out[#out + 1] = blk
+    end
+  end
+  for _, blk in ipairs(self.session.blocks) do
+    local entry = self.session.goal_entries[blk.id]
+    if entry and blk.id == entry.goal.root then
+      append(blk)
+      goal_cards.append(out, entry.goal, self._open, append)
+    elseif not entry or entry.visible then
+      if not entry or blk.id ~= entry.prompt or self._open[entry.goal.key] then
+        append(blk)
+      end
+    elseif not (goal_cards.expanded(entry, self._open) and self._open[entry.key]) and not self:_is_folded(blk.id) then
       out[#out + 1] = blk
     end
   end
@@ -1198,8 +1124,6 @@ function View:_visible_blocks()
       return true
     elseif task then
       return not task.bot and task.name == focus
-    elseif blk.kind == "ack" then
-      return not blk.ack_of_run and blk.from == focus
     elseif blk.kind == "user" then
       local card = self.session.card_of[blk.id]
       return (not card or card.is_message) and (#(blk.to or {}) == 0 or vim.list_contains(blk.to, focus))
@@ -1219,6 +1143,17 @@ function View:_reveal(block_id)
   end
   if self._focus and not is_visible() then
     self:_leave_focus()
+  end
+  local entry = self.session.goal_entries[block_id]
+  if not self._focus and entry and entry.visible and entry.prompt == block_id then
+    self._open[entry.goal.key] = true
+  elseif not self._focus and entry and not entry.visible and block_id ~= entry.goal.root then
+    if not goal_cards.expanded(entry, self._open) then
+      self._open[entry.goal.key] = true
+    end
+    if block_id ~= entry.key then
+      self._open[entry.key] = true
+    end
   end
   if not self._focus and self:_is_folded(block_id) then
     local task = self.session.turn_of[block_id]
@@ -1247,7 +1182,10 @@ function View:_toggle_card_at_cursor()
     return false
   end
   local id, key = range.block_id, nil
-  if range.step then
+  local entry = self.session.goal_entries[id]
+  if entry and (id == entry.key or not entry.flow and self._open[entry.key] and id ~= entry.goal.root) then
+    key = entry.key
+  elseif range.step then
     local task = self.session.turn_of[id]
     if not can_open(task) then
       util.notify("this step has no answer", vim.log.levels.INFO)
@@ -1338,7 +1276,7 @@ function View:_unread_tasks()
   for _, blk in ipairs(self.session.blocks) do
     local task = self.session.turn_of[blk.id]
     local recalled = task and (task.result and task.result.recalled or task.msg and task.msg.recalled)
-    if task and task.id == blk.id and (task.seq or 0) > self._read_seq and not recalled and not task.resumed_by and task.outcome ~= "cancelled" and task.outcome ~= "skipped" and (not self:_is_folded(blk.id) or self.session.card_of[blk.id].is_message) then
+    if task and task.id == blk.id and (task.seq or 0) > self._read_seq and not recalled and not task.resumed_by and task.outcome ~= "cancelled" and task.outcome ~= "skipped" and (not self:_is_folded(blk.id) or (self.session.card_of[blk.id] or {}).is_message) then
       tasks[#tasks + 1] = task
     end
   end
@@ -1436,7 +1374,8 @@ function View:archive()
       else
         main = M.open_channel({ cwd = self._cwd })
         if main and vim.api.nvim_win_get_buf(win) == self.buf then
-          -- It was open in another window already.
+          -- open_channel focused the window already showing main.
+          vim.api.nvim_set_current_win(win)
           show_buf(main.buf)
         end
       end
@@ -1451,20 +1390,11 @@ function View:archive()
   channel_meta.replace(channel_meta.path(self.session:path()), {})
 end
 
----In a channel, go to the title of a task (or its Bot ack message if running in background mode).
+---In a channel, go to the title of a task.
 ---@param task huddle.GroupTask?
 function View:goto_task(task)
   if not task then
     return
-  end
-  if task.state ~= "over" and task.ack_id then
-    local found = vim.iter(self._ranges):any(function(r)
-      return r.block_id == task.id
-    end)
-    if not found then
-      self:goto_ack(task.ack_id)
-      return
-    end
   end
   self:goto_block(task.id)
 end
@@ -1472,10 +1402,6 @@ end
 ---In a channel, go to a message of the user or an answer.
 ---@param msg huddle.GroupMessage may be from another reading of the log
 function View:goto_message(msg)
-  if msg.kind == "ack" and msg.ack_id then
-    self:goto_ack(msg.ack_id)
-    return
-  end
   for _, item in ipairs(self.session._items) do
     local known = item.msg
     if known and not msg.id and (known == msg or (known.uid == msg.uid and known.time == msg.time and known.text == msg.text)) then
@@ -1510,19 +1436,6 @@ function View:retry_at_cursor()
   local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
   local range = self:_task_range_at(row0)
   local task = range and self.session.turn_of[range.block_id] or nil
-  if not task then
-    local ack = self:_ack_at(row0)
-    if ack then
-      if ack.ack_of_run then
-        local ok, err = self.session:retry_or_resume_run(ack.ack_of_run)
-        if not ok then
-          util.notify(err or "failed to retry", vim.log.levels.INFO)
-        end
-        return
-      end
-      task = self.session:task_of_ack(ack.ack_id)
-    end
-  end
   if not task then
     util.notify("move the cursor to the title of a task that did not finish; /retry retries all of them", vim.log.levels.INFO)
     return
@@ -1568,13 +1481,7 @@ end
 function View:reply_at_cursor()
   local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
   local range = self:_task_range_at(row0)
-  local task
-  if range then
-    task = self.session.turn_of[range.block_id]
-  else
-    local ack = self:_ack_at(row0)
-    task = ack and not ack.ack_of_run and (self.session:task_of_ack(ack.ack_id) or self.session:answer_of_ack(ack.ack_id)) or nil
-  end
+  local task = range and self.session.turn_of[range.block_id] or nil
   if not task then
     return
   end
@@ -1721,9 +1628,7 @@ end
 ---In a channel, reply to the title at the cursor, or tell that there is none.
 function View:reply_or_explain()
   local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
-  local ack = self:_ack_at(row0)
-  local has_ack_task = ack and not ack.ack_of_run and (self.session:task_of_ack(ack.ack_id) or self.session:answer_of_ack(ack.ack_id)) ~= nil
-  if not self:_task_range_at(row0) and not has_ack_task then
+  if not self:_task_range_at(row0) then
     util.notify("move the cursor to a running task or answer title", vim.log.levels.INFO)
     return
   end
@@ -1736,10 +1641,6 @@ function View:refer_at_cursor()
   local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
   local range = self:_task_range_at(row0)
   local task = range and self.session.turn_of[range.block_id] or nil
-  if not task then
-    local ack = self:_ack_at(row0)
-    task = ack and not ack.ack_of_run and self.session:task_of_ack(ack.ack_id) or nil
-  end
   if not task then
     return
   end
@@ -1997,7 +1898,7 @@ function View:_sent_texts()
   end
   if self._group then
     for _, msg in ipairs(self.session.messages) do
-      if msg.from == "user" and group_mod.is_public(msg) then
+      if msg.from == "user" and not msg.by and group_mod.is_public(msg) then
         add(group_mod.public_text(msg))
       end
     end
@@ -2212,7 +2113,7 @@ function View:_restore_buffer()
   vim.bo[self.buf].buftype = "nofile"
   vim.fn.bufload(self.buf)
   set_buf_options(self.buf)
-  self._ranges, self._titles, self._title_marks, self._rails, self._hinted = {}, {}, {}, {}, nil
+  self._ranges, self._titles, self._title_marks, self._rails, self._margins, self._right_cols, self._hinted = {}, {}, {}, {}, {}, {}, nil
   self._restore_pending, self._restore_snap = false, false
   self:_with_modifiable(function()
     self:_init_buffer()
@@ -2288,16 +2189,18 @@ function View:_stop_anim_timer(close)
   end
 end
 
----@return integer? cells for text in the narrowest window
+---@return integer? width cells for text in the narrowest window
+---@return boolean mixed whether other windows are wider
 function View:_text_width()
-  local width
+  local width, widest
   for _, win in ipairs(vim.fn.win_findbuf(self.buf)) do
     local info = vim.fn.getwininfo(win)[1]
     if info then
-      width = math.min(width or math.huge, info.width - info.textoff)
+      local cells = info.width - info.textoff
+      width, widest = math.min(width or cells, cells), math.max(widest or cells, cells)
     end
   end
-  return width
+  return width, width ~= widest
 end
 
 ---The channel that this view shows, or that the agent of this log belongs to.
@@ -2347,6 +2250,18 @@ function View:open_thread_at_cursor()
   end
 end
 
+---In a channel, go to the message that the answer of the title at the cursor is for.
+function View:goto_question_at_cursor()
+  local title = self:_title_at_cursor()
+  local task = title and self.session.turn_of[title.block_id]
+  local question = task and self.session.question_of[task.id]
+  if question then
+    self:goto_block(question.block.id)
+  else
+    util.notify("this is not an answer to a message in the channel", vim.log.levels.INFO)
+  end
+end
+
 ---In a channel, edit the message of the title at the cursor, and not another one that is waiting, as `edit_message` can.
 function View:edit_title_at_cursor()
   local title = self:_title_at_cursor()
@@ -2360,7 +2275,7 @@ function View:edit_title_at_cursor()
   end
 end
 
----Actions available for a message/answer/ack/workflow title, shared by inline hints and the action menu.
+---Actions available for a message/answer/workflow title, shared by inline hints and the action menu.
 ---@param title huddle.Title
 ---@param include_commands? boolean include answer-targeted Bot commands (for the menu)
 ---@return huddle.TitleAction[]
@@ -2387,12 +2302,6 @@ function View:_title_actions(title, include_commands)
       add("toggle", km.toggle_block, self._open[task.id] and "fold" or "answer", function()
         self:goto_block(title.block_id)
         self:_toggle_card_at_cursor()
-      end)
-    end
-    if task.result and task.result.reply_to_ack then
-      local ack_id = task.result.reply_to_ack
-      add("goto_ack", nil, "go to ack (#a" .. ack_id .. ")", function()
-        self:goto_ack(ack_id)
       end)
     end
     if task.live_id then
@@ -2434,74 +2343,7 @@ function View:_title_actions(title, include_commands)
     end
   end
 
-  local ack = not task and session:ack_of_block(title.block_id) or nil
-  if ack then
-    if ack.ack_of_run then
-      local run_id = ack.ack_of_run
-      if #self:_steps_with_log(run_id) > 0 then
-        add("log", km.send, "log", function()
-          self:open_run_log(run_id)
-        end)
-        add("thread", km.title_thread, "thread", function()
-          self:open_run_log(run_id, true)
-        end)
-      end
-      local run_retryable = session:_retryable_of_run(run_id)
-      if #run_retryable > 0 then
-        local has_paused = vim.iter(run_retryable):any(function(t) return t.paused ~= nil end)
-        local has_failed = vim.iter(run_retryable):any(function(t) return t.paused == nil end)
-        add("retry", km.retry, has_paused and not has_failed and "resume" or "retry", function()
-          local ok, err = session:retry_or_resume_run(run_id)
-          if not ok then
-            util.notify(err or "failed to retry", vim.log.levels.INFO)
-          end
-        end)
-      end
-      if session._runs[run_id] then
-        add("cancel_run", km.cancel, "cancel", function()
-          session:cancel_run(run_id)
-        end)
-      end
-    else
-      local ack_task = session:task_of_ack(ack.ack_id)
-      local writer = ack_task and (ack_task.source or ack_task)
-      if writer and (writer.member or writer.log_url) then
-        add("log", km.send, "log", function()
-          self:open_log(ack_task)
-        end)
-        add("thread", km.title_thread, "thread", function()
-          self:open_log(ack_task, true)
-        end)
-      end
-      if ack_task and ack_task.state ~= "over" then
-        if ack_task.live_id then
-          add("reply", km.reply_answer, "add instruction", function()
-            self:goto_block(title.block_id)
-            self:reply_at_cursor()
-          end)
-        end
-        if ack_task.paused then
-          add("retry", km.retry, "resume", function()
-            local ok, err = session:retry_or_resume(ack_task)
-            if not ok then
-              util.notify(err or "failed to resume", vim.log.levels.INFO)
-            end
-          end)
-        end
-        add("cancel", km.cancel, "cancel", function()
-          session:cancel_task(ack_task)
-        end)
-      end
-    end
-    local ans = session:answer_of_ack(ack.ack_id)
-    if ans then
-      add("goto_answer", nil, "go to answer (#r" .. ans.reply_id .. ")", function()
-        self:goto_block(ans.id)
-      end)
-    end
-  end
-
-  local fold_run_id = not task and not ack and title.block_id:match("^fold_(.*)") or nil
+  local fold_run_id = not task and title.block_id:match("^fold_(.*)") or nil
   if fold_run_id then
     local card = session.cards[fold_run_id]
     if card and not card.is_message then
@@ -2538,6 +2380,13 @@ function View:_title_actions(title, include_commands)
           util.notify(err or "failed to recall", vim.log.levels.WARN)
         end
       end
+    end)
+  end
+
+  if task and session.question_of[task.id] then
+    add("question", self:_on_title_line(title) and km.title_question, "question", function()
+      self:goto_block(title.block_id)
+      self:goto_question_at_cursor()
     end)
   end
 
@@ -2585,7 +2434,7 @@ function View:_action_hints(title)
   return out
 end
 
----Open the action menu for the message/answer/ack/workflow title at the cursor.
+---Open the action menu for the message/answer/workflow title at the cursor.
 function View:open_actions()
   local title = self:_title_at_cursor()
   if not title then
@@ -2659,7 +2508,8 @@ function View:_draw_title(title, hints)
   local ok, id = pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, title.row, 0, {
     id = self._title_marks[title],
     virt_text = #chunks > 0 and chunks or { { "" } },
-    virt_text_pos = "right_align",
+    virt_text_pos = not title.stop and "right_align" or nil,
+    virt_text_win_col = title.stop and math.max(0, title.stop - render.chunks_width(chunks)) or nil,
     hl_mode = "combine",
     priority = 230,
   })
@@ -2687,24 +2537,49 @@ function View:_update_hint()
   end
 end
 
----Draw the bars at the left of the messages.
+---Draw the bars at the left of the messages, and the side borders of right-aligned user bubbles.
 ---@param rails table<integer, string>
+---@param margins table<integer, integer> empty cells before a right-aligned user bubble
+---@param right_cols table<integer, integer> column of the right border of a user bubble
 ---@param from integer rows before this one still have the text they had
 ---@param rows integer
-function View:_draw_rails(rails, from, rows)
+function View:_draw_rails(rails, margins, right_cols, from, rows)
   -- A long transcript has a bar on each line, and while an agent writes, only the last lines change.
   for row = 0, from - 1 do
-    if rails[row] ~= self._rails[row] then
+    if rails[row] ~= self._rails[row] or margins[row] ~= self._margins[row] or right_cols[row] ~= self._right_cols[row] then
       from = row
       break
     end
   end
-  self._rails = rails
+  self._rails, self._margins, self._right_cols = rails, margins, right_cols
   vim.api.nvim_buf_clear_namespace(self.buf, rail_ns, from, -1)
   for row = from, rows - 1 do
-    if rails[row] then
+    if right_cols[row] then
+      local margin = margins[row] or 0
       vim.api.nvim_buf_set_extmark(self.buf, rail_ns, row, 0, {
-        virt_text = { { "  ", rails[row] == "HuddleUser" and "HuddleUserLine" or nil } },
+        virt_text = { { (" "):rep(margin), "HuddleMargin" }, { "  ", "HuddleUserLine" } },
+        virt_text_pos = "inline",
+        hl_mode = "replace",
+        priority = 100,
+      })
+      vim.api.nvim_buf_set_extmark(self.buf, rail_ns, row, 0, {
+        virt_text = { { (" "):rep(margin), "HuddleMargin" }, { "│", "HuddleUserBorder" } },
+        virt_text_win_col = 0,
+        virt_text_repeat_linebreak = true,
+        hl_mode = "replace",
+        priority = 100,
+      })
+      vim.api.nvim_buf_set_extmark(self.buf, rail_ns, row, 0, {
+        virt_text = { { "│", "HuddleUserBorder" }, { " ", "HuddleMargin" } },
+        virt_text_win_col = right_cols[row],
+        virt_text_repeat_linebreak = true,
+        hl_mode = "replace",
+        priority = 100,
+      })
+    elseif rails[row] then
+      local space = { "  ", rails[row] == "HuddleUser" and "HuddleUserLine" or nil }
+      vim.api.nvim_buf_set_extmark(self.buf, rail_ns, row, 0, {
+        virt_text = { space },
         virt_text_pos = "inline",
         hl_mode = "combine",
         priority = 100,
@@ -2893,7 +2768,8 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
     self._dirty = false
     return
   end
-  self:_stop_anim_timer(false)
+  -- The timer is left running if there are targets at the end, too. Text that streams in is drawn more often than it
+  -- fires, so with a new start each time it never would.
   self._anim_targets = {}
   self._dirty = false
 
@@ -2930,10 +2806,13 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
       self:mark_read()
     end
   end
-  self._width = self:_text_width()
+  self._width, self._mixed = self:_text_width()
   local new_lines, hls, ranges, anim_targets, decor, extra =
     render.build_transcript(self.session, {
       width = self._width,
+      -- Virtual text is the same in all windows, and the margins fit only one width.
+      full_width = self._mixed,
+      tabstop = vim.bo[self.buf].tabstop,
       channel = self:_channel_session(),
       blocks = self:_visible_blocks(),
       focus = self._focus,
@@ -2947,6 +2826,8 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
   local win_states = {}
   for _, win in ipairs(vim.fn.win_findbuf(self.buf)) do
     if vim.api.nvim_win_is_valid(win) then
+      -- A split or a filetype plugin may have changed the option since BufWinEnter.
+      limit_conceal(win)
       local cur = vim.api.nvim_win_get_cursor(win)
       local row0 = cur[1] - 1
       local last_vis = vim.fn.line("w$", win) - 1
@@ -3032,7 +2913,7 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
   end
 
   self._agent_groups = extra.agent_groups
-  self:_draw_rails(extra.rails, same_rows, new_sep_row)
+  self:_draw_rails(extra.rails, extra.margins, extra.right_cols, same_rows, new_sep_row)
   vim.api.nvim_buf_clear_namespace(self.buf, hl_ns, 0, -1)
   self._titles, self._title_marks, self._hinted = extra.titles, {}, nil
   for _, title in ipairs(self._titles) do
@@ -3306,11 +3187,17 @@ function View:open_changed_files()
       at_cursor = r.block_id
     end
   end
-  local target = nil
+  local target, in_turn = nil, false
+  local turn_of = self.session.turn_of or {}
   for _, blk in ipairs(self.session.blocks) do
+    if blk.id == at_cursor then
+      in_turn = true
+    elseif in_turn and ((blk.kind == "user" and not blk.steer) or turn_of[blk.id] ~= turn_of[at_cursor]) then
+      in_turn = false
+    end
     if blk.files then
       target = blk
-      if blk.id == at_cursor then
+      if in_turn then
         break
       end
     end
@@ -3444,6 +3331,10 @@ end
 ---Mention an agent in the prompt of the channel.
 ---@param name string
 function View:mention(name)
+  if self.session:takes_only_replies(name) then
+    util.notify(self.session:only_replies(name), vim.log.levels.INFO)
+    return
+  end
   self:show()
   self:append_prompt_text("@" .. name .. " ")
   self:focus_prompt(false)
@@ -3903,7 +3794,10 @@ function View:_setup_keymaps()
 
   if self._group or self._log_of then
     map("n", "gf", function()
-      if not (self._group and self:open_log_at_cursor()) and not self:goto_answer_at_cursor() then
+      if self._group and self:open_log_at_cursor() or self:goto_answer_at_cursor() then
+        return
+      end
+      if not (windows.pane() and windows.goto_file()) then
         vim.api.nvim_feedkeys("gf", "n", false)
       end
     end, "open the agent's log, or go to the answer of a #r12")
@@ -3953,7 +3847,7 @@ function View:_setup_keymaps()
     end
     map_title(km.refer_answer, function()
       local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
-      return (self:_task_range_at(row0) or self:_ack_at(row0)) ~= nil
+      return self:_task_range_at(row0) ~= nil
     end, "refer_at_cursor()", "refer to the answer of the title")
     local function on_title_line()
       return self:_on_title_line(self:_title_at_cursor())
@@ -3961,6 +3855,7 @@ function View:_setup_keymaps()
     map_title(km.title_thread, on_title_line, "open_thread_at_cursor()", "open the thread of the title at the right")
     map_title(km.title_reply, on_title_line, "reply_or_explain()", "reply to the answer of the title")
     map_title(km.title_edit, on_title_line, "edit_title_at_cursor()", "edit the message of the title")
+    map_title(km.title_question, on_title_line, "goto_question_at_cursor()", "go to the message that the answer is for")
   end
 
   map("i", km.send_insert, function()
@@ -4067,6 +3962,12 @@ end
 
 function View:_setup_autocmds()
   local group = vim.api.nvim_create_augroup("HuddleView_" .. tostring(self.buf), { clear = true })
+  local function check_width()
+    local width, mixed = self:_text_width()
+    if width and (width ~= self._width or mixed ~= self._mixed) then
+      self:schedule_render()
+    end
+  end
   vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "InsertEnter", "BufEnter", "WinEnter" }, {
     group = group,
     buffer = self.buf,
@@ -4090,7 +3991,14 @@ function View:_setup_autocmds()
         self._relist = nil
         vim.bo[self.buf].buflisted = true
       end
+      limit_conceal(0)
       indent_wrapped_lines()
+      -- No window has to change its size for this.
+      vim.schedule(function()
+        if not self._closed and vim.api.nvim_buf_is_valid(self.buf) then
+          check_width()
+        end
+      end)
       if self._log_of then
         self:render_now()
       elseif self._group then
@@ -4139,14 +4047,15 @@ function View:_setup_autocmds()
       end
     end,
   })
-  vim.api.nvim_create_autocmd("WinResized", {
+  vim.api.nvim_create_autocmd("WinResized", { group = group, callback = check_width })
+  vim.api.nvim_create_autocmd("OptionSet", {
     group = group,
-    callback = function()
-      local width = self:_text_width()
-      if width and width ~= self._width then
-        self:schedule_render()
+    pattern = { "number", "relativenumber", "numberwidth", "signcolumn", "foldcolumn", "statuscolumn" },
+    callback = vim.schedule_wrap(function()
+      if not self._closed then
+        check_width()
       end
-    end,
+    end),
   })
   vim.api.nvim_create_autocmd("InsertEnter", {
     group = group,

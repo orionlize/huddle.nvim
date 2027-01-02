@@ -81,7 +81,7 @@ end
 ---@return string
 function M.one_line(msg)
   local text, cut = util.truncate_chars(vim.trim((group_mod.public_text(msg):gsub("%s+", " "))), 60)
-  return (msg.from == "user" and "You" or msg.from) .. ": " .. text .. (cut and "..." or "")
+  return (msg.by or msg.from == "user" and "You" or msg.from) .. ": " .. text .. (cut and "..." or "")
 end
 
 ---@param cwd string
@@ -185,7 +185,7 @@ end
 ---Commands in the order of /help. What they do is in the list for completion.
 local HELP_SECTIONS = {
   { "Agents", { "add", "focus", "context", "reset", "remove" } },
-  { "Tasks", { "tasks", "cancel", "retry", "stats" } },
+  { "Tasks", { "delegate", "goal", "tasks", "cancel", "retry", "stats" } },
   { "Messages", { "reply", "search", "pin", "unpin", "recall" } },
   { "Channels", { "channel", "about", "fork", "handoff", "rename", "clear", "archive", "restore" } },
   { "Help", { "help" } },
@@ -247,6 +247,27 @@ function M.commands.help(_, rest, later)
   return true
 end
 
+---@param verb "delegate"|"goal"
+local function lead_goal(home, verb, rest)
+  local target, goal = rest:match("^(%S+)%s*(.*)$")
+  local name, err = (target or ""):gsub("^@", ""), nil
+  if not vim.list_contains(require("huddle.config").provider_names(), name) then
+    name, err = home.session:one_named(verb, target or "")
+    if not name or name == "all" then
+      return false, err or "/" .. verb .. " takes one agent, which leads the others"
+    end
+  end
+  return home.session:delegate(name, goal, verb == "goal")
+end
+
+function M.commands.delegate(home, rest)
+  return lead_goal(home, "delegate", rest)
+end
+
+function M.commands.goal(home, rest)
+  return lead_goal(home, "goal", rest)
+end
+
 function M.commands.reset(home, rest)
   return home.session:reset_named(rest)
 end
@@ -296,14 +317,14 @@ end
 
 function M.commands.stats(home, rest, later)
   if rest ~= "" then
-    return false, "/stats takes no arguments; it compares all workflow runs"
+    return false, "/stats takes no arguments; it shows all goals of /delegate and /goal, and workflow runs"
   end
   local lines, err = workflows.stats(home.session)
   if not lines then
     return false, err
   end
   later(function()
-    show_scratch("Workflows in #" .. home._channel .. " · q closes", lines)
+    show_scratch("Goals and workflows in #" .. home._channel .. " · q closes", lines)
   end)
   return true
 end

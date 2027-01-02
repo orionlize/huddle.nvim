@@ -301,7 +301,7 @@ run_test("skills: :Huddle skill command, completion, setup auto_install, and hea
     assert_true(not vim.tbl_contains(after_proj, "project") and vim.tbl_contains(after_proj, "claude"), vim.inspect(after_proj))
 
     -- Default setup() has auto_install = false and does not touch HOME
-    local saved_opts = vim.deepcopy(config.options)
+    local saved_opts = config.options
     local ok, err = pcall(function()
       bc.setup({ providers = saved_opts.providers, log_file = saved_opts.log_file })
       assert_true(config.options.skills.auto_install == false, "auto_install must default to false")
@@ -404,5 +404,191 @@ run_test("skills: :Huddle skill command, completion, setup auto_install, and hea
     end)
     config.options = saved_opts
     assert_true(ok, tostring(err))
+  end)
+end)
+
+run_test("skills: adapter/skill validation, empty providers fallback, format_results levels, and auto_install warnings", function()
+  with_temp_dirs(function(home)
+    local util = require("huddle.util")
+
+    -- resolve_adapter errors
+    local a1, e1 = skills.resolve_adapter("")
+    assert_true(a1 == nil and e1:find("cannot be empty", 1, true) ~= nil, tostring(e1))
+    local saved_provs = config.options.providers
+    config.options.providers = { custom = { adapter = "bogus" } }
+    local a2, e2 = skills.resolve_adapter("custom")
+    assert_true(a2 == nil and e2:find("unknown adapter 'bogus'", 1, true) ~= nil, tostring(e2))
+
+    -- empty providers falls back to default adapters (agy/codex + claude)
+    config.options.providers = {}
+    local targets, terr = skills.targets({ scope = "user", home = home })
+    config.options.providers = saved_provs
+    assert_true(targets ~= nil and terr == nil and #targets == 2, vim.inspect({ targets, terr }))
+
+    -- unknown skill name and empty skill_dir errors
+    local r_unk, e_unk = skills.status({ scope = "user", home = home, skill = "no-such-skill" })
+    assert_true(r_unk == nil and e_unk:find("unknown bundled skill", 1, true) ~= nil, tostring(e_unk))
+    local empty_dir = home .. "/empty-skills"
+    vim.fn.mkdir(empty_dir, "p")
+    local r_emp, e_emp = skills.install({ scope = "user", home = home, skill_dir = empty_dir })
+    assert_true(r_emp == nil and e_emp:find("no bundled skills found", 1, true) ~= nil, tostring(e_emp))
+
+    -- format_results severity escalation: INFO < WARN < ERROR
+    local _, l_info = skills.format_results({ { skill = "s", status = "installed", path = "/a", adapters = { "claude" } } })
+    local _, l_warn = skills.format_results({
+      { skill = "s", status = "installed", path = "/a", adapters = { "claude" } },
+      { skill = "s", status = "conflict", path = "/b", adapters = { "agy" }, err = "exists" },
+    })
+    local txt_err, l_err = skills.format_results({
+      { skill = "s", status = "conflict", path = "/a", adapters = { "claude" } },
+      { skill = "s", status = "error", path = "/b", adapters = { "agy" }, err = "EACCES" },
+    })
+    assert_true(l_info == vim.log.levels.INFO and l_warn == vim.log.levels.WARN and l_err == vim.log.levels.ERROR, vim.inspect({ l_info, l_warn, l_err }))
+    assert_true(txt_err:find("EACCES", 1, true) ~= nil, txt_err)
+
+    -- init.setup auto_install warns on install error return and error entries
+    local saved_opts = config.options
+    local notes = {}
+    local ok, err = pcall(function()
+      with_stubs(util, { notify = function(msg, lvl) notes[#notes + 1] = { msg = msg, lvl = lvl } end }, function()
+        with_stubs(skills, { install = function() return nil, "disk read-only" end }, function()
+          bc.setup({ providers = saved_opts.providers, log_file = saved_opts.log_file, skills = { auto_install = true } })
+        end)
+        assert_true(notes[#notes].lvl == vim.log.levels.WARN and notes[#notes].msg:find("disk read-only", 1, true) ~= nil, vim.inspect(notes[#notes]))
+
+        with_stubs(skills, {
+          install = function()
+            return { { skill = "huddle-role", status = "error", path = "/x", adapters = { "claude" }, err = "denied" } }
+          end,
+        }, function()
+          bc.setup({ providers = saved_opts.providers, log_file = saved_opts.log_file, skills = { auto_install = true } })
+        end)
+        assert_true(notes[#notes].lvl == vim.log.levels.WARN and notes[#notes].msg:find("denied", 1, true) ~= nil, vim.inspect(notes[#notes]))
+      end)
+    end)
+    config.options = saved_opts
+    assert_true(ok, tostring(err))
+  end)
+end)
+
+run_test("skills: runtime discovery follows valid skill links and handles unavailable directories", function()
+  with_temp_dirs(function(home, proj)
+    vim.fn.writefile({ "---", "name: demo", "---" }, proj .. "/SKILL.md")
+    assert(vim.uv.fs_symlink(proj, home .. "/linked", { dir = true }))
+    assert(vim.uv.fs_symlink(proj .. "/missing", home .. "/broken", { dir = true }))
+    local list = skills.list(home)
+    assert(#list == 1 and list[1].name == "demo" and list[1].dir == home .. "/linked")
+    with_stubs(vim.uv, { fs_scandir = function() return nil end }, function() assert(#skills.list(home) == 0) end)
+    local found = { home .. "/linked/SKILL.md" }
+    with_stubs(vim.fn, { isdirectory = function() return 0 end }, function()
+      with_stubs(vim.api, { nvim_get_runtime_file = function() return found end }, function()
+        assert(skills.bundled_dir() == home)
+        found = {}
+        assert(skills.bundled_dir() == "" and #skills.list() == 0)
+      end)
+    end)
+    with_stubs(config.options, { providers = {} }, function() assert(skills.resolve_adapter("codex") == "codex") end)
+    local results, err = skills.uninstall({ scope = "project", cwd = "" })
+    assert(not results and err == "working directory is not set")
+  end)
+end)
+
+run_test("skills: install, force replacement and removal report filesystem errors and allow retry", function()
+  with_temp_dirs(function(home, proj)
+    local opts = { home = home, adapters = { "claude" }, skill = "huddle-role" }
+    local dst = home .. "/.claude/skills/huddle-role"
+    local function check(action, status, message)
+      local entry = assert(skills[action](opts))[1]
+      assert(entry.status == status and entry.path == dst, vim.inspect(entry))
+      if message then assert(entry.err:find(message, 1, true), entry.err) end
+    end
+    local function denied() return nil, "denied" end
+    with_stubs(vim.fn, { mkdir = function() error("mkdir failed") end }, function()
+      check("install", "error", "mkdir failed")
+    end)
+    with_stubs(vim.uv, { fs_symlink = denied }, function()
+      check("install", "error", "denied")
+    end)
+    assert(vim.uv.fs_symlink(proj, dst, { dir = true }))
+    opts.force = true
+    with_stubs(vim.uv, { fs_unlink = denied }, function()
+      check("install", "error", "denied")
+      assert(vim.uv.fs_readlink(dst) == proj)
+    end)
+    with_stubs(vim.uv, { fs_symlink = denied }, function() check("install", "error", "denied") end)
+    check("install", "installed")
+    with_stubs(vim.uv, { fs_readlink = denied }, function() check("status", "conflict") end)
+    with_stubs(vim.uv, { fs_unlink = denied }, function()
+      check("uninstall", "error", "denied")
+      check("status", "installed")
+    end)
+    check("uninstall", "removed")
+    assert(not vim.uv.fs_lstat(dst) and vim.uv.fs_stat(proj))
+  end)
+end)
+
+run_test("skills: interrupted copy and failed uninstall retain a usable ownership marker for retry", function()
+  with_temp_dirs(function(home, proj)
+    local src = proj .. "/demo"
+    vim.fn.mkdir(src, "p")
+    vim.fn.writefile({ "v1" }, src .. "/SKILL.md")
+    local opts = { home = home, skill_dir = proj, adapters = { "claude" } }
+    local dst = home .. "/.claude/skills/demo"
+    local has = vim.fn.has
+    local function denied() return nil, "denied" end
+    with_stubs(vim.fn, { has = function(k) return k == "win32" and 1 or has(k) end }, function()
+      with_stubs(vim.uv, { fs_symlink = denied, fs_copyfile = denied }, function()
+        local result = assert(skills.install(opts))[1]
+        assert(result.status == "error" and result.err == "denied")
+      end)
+    end)
+    assert(vim.fn.readfile(dst .. "/.huddle-managed")[2] == "SKILL.md")
+    assert(not vim.uv.fs_stat(dst .. "/SKILL.md"))
+    assert(skills.install(opts)[1].status == "updated")
+    vim.fn.writefile({ "v2" }, src .. "/SKILL.md")
+    with_stubs(vim.fn, { writefile = function() return -1 end }, function()
+      local result = skills.install(opts)[1]
+      assert(result.status == "error" and result.err:find("could not write marker", 1, true))
+      assert(vim.fn.readfile(dst .. "/SKILL.md")[1] == "v1")
+    end)
+    with_stubs(vim.uv, { fs_unlink = denied }, function()
+      local result = skills.uninstall(opts)[1]
+      assert(result.status == "error" and result.err == "denied")
+    end)
+    assert(skills.uninstall(opts)[1].status == "removed" and not vim.uv.fs_stat(dst))
+  end)
+end)
+
+run_test("skills: managed copy reports inaccessible source, destination and final directory removal", function()
+  with_temp_dirs(function(home, proj)
+    local src = proj .. "/demo"
+    local dst = home .. "/.claude/skills/demo"
+    vim.fn.mkdir(src, "p")
+    vim.fn.writefile({ "v1" }, src .. "/SKILL.md")
+    local opts = { home = home, skill_dir = proj, adapters = { "claude" } }
+    local has, mkdir, scan = vim.fn.has, vim.fn.mkdir, vim.uv.fs_scandir
+    local function check(part)
+      local result = skills.install(opts)[1]
+      assert(result.status == "error" and result.err:find(part, 1, true), vim.inspect(result))
+      assert(not vim.uv.fs_stat(dst))
+    end
+    with_stubs(vim.fn, { has = function(k) return k == "win32" and 1 or has(k) end }, function()
+      with_stubs(vim.uv, { fs_symlink = function() return nil, "denied" end }, function()
+        with_stubs(vim.uv, { fs_scandir = function(path)
+          if path ~= src then return scan(path) end
+        end }, function() check("could not read skill directory") end)
+        with_stubs(vim.fn, { mkdir = function(path, flags)
+          if path == dst then return 0 end
+          return mkdir(path, flags)
+        end }, function() check("could not create directory") end)
+        assert(skills.install(opts)[1].status == "installed")
+      end)
+    end)
+    with_stubs(vim.uv, { fs_rmdir = function() return nil, "busy" end }, function()
+      local result = skills.uninstall(opts)[1]
+      assert(result.status == "error" and result.err == "busy")
+    end)
+    assert(vim.uv.fs_stat(dst) and not vim.uv.fs_stat(dst .. "/SKILL.md"))
+    assert(vim.fn.readfile(src .. "/SKILL.md")[1] == "v1")
   end)
 end)

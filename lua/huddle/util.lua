@@ -129,8 +129,12 @@ end
 ---@return any
 local function redact(val, depth)
   depth = depth or 0
-  if depth > 6 or type(val) ~= "table" then
+  if type(val) ~= "table" then
     return val
+  end
+  if depth > 6 then
+    -- An uninspected table may still contain secrets or a cycle.
+    return "[TRUNCATED]"
   end
   if next(val) == nil then
     if getmetatable(val) == EMPTY_DICT_MT then

@@ -47,7 +47,7 @@ local function is_float(win)
   return vim.api.nvim_win_get_config(win).relative ~= ""
 end
 
----Whether something can be opened in a window that is not the current one.
+---Whether something can be opened in a window.
 ---@param win integer
 ---@return boolean
 local function is_free(win)
@@ -60,11 +60,12 @@ local function is_free(win)
 end
 
 ---A window for a chat, a channel, or a file: the current one, the previous one, or another one in the tab page. If there
----are only panes, a new one next to them, which shows the buffer of the pane until something is opened in it.
+---are only panes and windows that keep their buffer, a new one next to them, which shows the same buffer as its
+---neighbor until something is opened in it.
 ---@return integer win
 function M.main_win()
   local current = vim.api.nvim_get_current_win()
-  if not is_float(current) and not M.pane(current) then
+  if is_free(current) then
     return current
   end
   local previous = vim.fn.win_getid(vim.fn.winnr("#"))
@@ -76,16 +77,20 @@ function M.main_win()
     return other
   end
   local sidebar = M.find("sidebar")
-  local beside = sidebar or M.find("thread")
-  if not beside then
-    return current
+  local thread = not sidebar and M.find("thread")
+  local beside = sidebar or thread or current
+  if is_float(beside) then
+    beside = assert(vim.iter(vim.api.nvim_tabpage_list_wins(0)):find(function(win)
+      return not is_float(win)
+    end))
   end
   local width = vim.api.nvim_win_get_width(beside)
-  local win = vim.api.nvim_open_win(vim.api.nvim_win_get_buf(beside), false, { split = sidebar and "right" or "left", win = beside })
+  local win = vim.api.nvim_open_win(vim.api.nvim_win_get_buf(beside), false, { split = thread and "left" or "right", win = beside })
   for _, name in ipairs(PANE_OPTIONS) do
     M.set_option(win, name, vim.api.nvim_get_option_value(name, { scope = "global" }))
   end
   M.set_option(win, "winfixwidth", false)
+  M.set_option(win, "winfixheight", false)
   M.set_option(win, "winfixbuf", false)
   if sidebar then
     -- Without another window, it had the whole width.
@@ -101,6 +106,8 @@ function M.in_thread(show)
   local thread = M.find("thread")
   if thread then
     vim.api.nvim_set_current_win(thread)
+    -- Tasks of one session are in the same buffer, where only this makes `<C-o>` go back to the one before.
+    vim.cmd("normal! m'")
     show()
     return
   end
@@ -114,6 +121,7 @@ function M.in_thread(show)
   vim.bo[placeholder].bufhidden = "wipe"
   local win = vim.api.nvim_open_win(placeholder, true, { split = "right", win = origin })
   M.mark(win, "thread")
+  M.set_option(win, "winfixbuf", false)
   -- 'equalalways' can have changed it.
   vim.api.nvim_win_set_width(win, math.floor(width * THREAD_SHARE))
   local ok, err = pcall(show)
@@ -133,12 +141,39 @@ function M.in_thread(show)
   end
 end
 
----Leave a pane, or a floating window, before something is opened.
+---Leave a pane, a floating window, or one that keeps its buffer, before something is opened.
 function M.enter_main()
   local win = M.main_win()
   if win ~= vim.api.nvim_get_current_win() then
     vim.api.nvim_set_current_win(win)
   end
+end
+
+---What `gf` does, for a pane: open the file or the URL at the cursor in the main window.
+---@return boolean handled false if there is no such file
+function M.goto_file()
+  local ok, name = pcall(vim.fn.expand, "<cfile>")
+  if not ok and not tostring(name):find("E446:", 1, true) then
+    error(name, 0)
+  end
+  -- Without a name at the cursor, Neovim 0.13 raises E446, and older ones give an empty text.
+  if not ok or name == "" then
+    return false
+  end
+  if not name:match("^%a[%w+.-]*://") then
+    local found = vim.fn.findfile(name, vim.bo.path, vim.v.count1)
+    if found == "" then
+      found = vim.fn.finddir(name, vim.bo.path, vim.v.count1)
+    end
+    if found == "" then
+      return false
+    end
+    -- The other window can have a directory of its own.
+    name = vim.fn.fnamemodify(found, ":p")
+  end
+  M.enter_main()
+  vim.cmd.edit(vim.fn.fnameescape(name))
+  return true
 end
 
 return M

@@ -214,3 +214,156 @@ run_test("windows: a file tree or a floating window is not a place for a chat", 
     vim.api.nvim_win_close(tree, true)
   end)
 end)
+
+run_test("windows: gf on a file in the split of a thread opens it outside", function()
+  with_panes(function(h)
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    local plain = vim.uv.fs_realpath(dir) .. "/plain.lua"
+    vim.fn.writefile({ "return 2" }, plain)
+
+    local function gf(text)
+      vim.api.nvim_set_current_win(h.panes.thread)
+      h.log:clear_prompt()
+      h.log:append_prompt_text(text)
+      vim.api.nvim_win_set_cursor(0, { vim.api.nvim_buf_line_count(0), #text - 2 })
+      vim.api.nvim_feedkeys("gf", "xt", false)
+    end
+    gf("see " .. plain)
+    h.check("gf")
+    eq(current(), h.main, "gf")
+    eq(vim.api.nvim_buf_get_name(0), plain)
+    vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "xt", false)
+    eq(vim.api.nvim_get_current_buf(), h.v.buf, "<C-o> goes back to the channel")
+
+    -- A name is relative to the directory of the thread, not to that of the other window.
+    vim.cmd("lcd /")
+    vim.api.nvim_set_current_win(h.panes.thread)
+    vim.cmd("lcd " .. vim.fn.fnameescape(dir))
+    gf("see plain.lua")
+    h.check("gf on a relative name")
+    eq(vim.api.nvim_buf_get_name(0), plain)
+
+    -- Without such a file, nothing moves.
+    pcall(gf, "see /no/such/file.lua")
+    eq(current(), h.panes.thread, "no file")
+    eq(vim.api.nvim_win_get_buf(h.panes.thread), h.log.buf, "no file")
+    h.log:clear_prompt()
+    vim.api.nvim_win_set_buf(h.main, h.v.buf)
+    vim.api.nvim_buf_delete(vim.fn.bufnr(plain), { force = true })
+    vim.fn.delete(dir, "rf")
+  end)
+end)
+
+run_test("windows: from a window with 'winfixbuf', a chat opens in another one", function()
+  with_group(function(h)
+    vim.cmd("silent! only")
+    vim.api.nvim_set_current_buf(h.v.buf)
+    local main = current()
+    vim.cmd("leftabove vsplit")
+    local tree, tree_buf = current(), vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_win_set_buf(tree, tree_buf)
+    windows.set_option(tree, "winfixbuf", true)
+    local before = vim.api.nvim_list_bufs()
+
+    for what, open in pairs({
+      ["a new channel"] = function() bc.open_channel({ cwd = h.cwd, channel = "other" }) end,
+      ["a chat"] = function() vim.cmd("Huddle chat mock_codex") end,
+    }) do
+      vim.api.nvim_set_current_win(tree)
+      open()
+      eq(current(), main, what)
+      assert_true(view_mod.get(vim.api.nvim_get_current_buf()) ~= nil, what .. " is shown")
+      eq(vim.api.nvim_win_get_buf(tree), tree_buf, what)
+    end
+
+    -- Alone, it gets a neighbor.
+    vim.api.nvim_set_current_win(tree)
+    vim.cmd("only")
+    bc.open_channel({ cwd = h.cwd })
+    eq(vim.api.nvim_get_current_buf(), h.v.buf, "beside the tree")
+    assert_true(current() ~= tree and not vim.wo.winfixbuf, "a new window")
+    eq(vim.api.nvim_win_get_buf(tree), tree_buf, "the tree")
+
+    vim.cmd("only")
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if not vim.tbl_contains(before, buf) then
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+      end
+    end
+    pcall(vim.api.nvim_buf_delete, tree_buf, { force = true })
+  end)
+end)
+
+run_test("windows: from a pane, the window used last is taken, not the first one", function()
+  with_panes(function(h)
+    vim.cmd("split")
+    local first, second = h.main, current()
+    for _, used in ipairs({ first, second }) do
+      for pane, win in pairs(h.panes) do
+        vim.api.nvim_set_current_win(used)
+        vim.api.nvim_set_current_win(win)
+        eq(windows.main_win(), used, "from the " .. pane)
+        windows.enter_main()
+        eq(current(), used, "entered from the " .. pane)
+      end
+    end
+    -- The one used last keeps its buffer, so another one has to do.
+    vim.api.nvim_set_current_win(second)
+    windows.set_option(second, "winfixbuf", true)
+    vim.api.nvim_set_current_win(h.panes.sidebar)
+    eq(windows.main_win(), first, "with winfixbuf")
+    windows.set_option(second, "winfixbuf", false)
+    vim.api.nvim_win_close(second, true)
+  end)
+end)
+
+run_test("windows: a failing thread opener removes the unused split and propagates the error", function()
+  local columns, origin = vim.o.columns, current()
+  local thread, placeholder
+  local ok, err = pcall(function()
+    vim.o.columns = math.max(columns, 160)
+    vim.cmd("tab split")
+    local main = current()
+    local shown, failure = pcall(windows.in_thread, function()
+      thread, placeholder = current(), vim.api.nvim_get_current_buf()
+      error("thread failed", 0)
+    end)
+    assert_true(thread and thread ~= main, "opened a new split")
+    eq({ shown, failure }, { false, "thread failed" }, "propagated")
+    eq(current(), main, "original window")
+    eq(windows.find("thread"), nil, "no marked split")
+    assert_true(not vim.api.nvim_win_is_valid(thread) and not vim.api.nvim_buf_is_valid(placeholder), "placeholder wiped")
+  end)
+  if vim.api.nvim_get_current_tabpage() ~= vim.api.nvim_win_get_tabpage(origin) then vim.cmd("tabclose!") end
+  vim.o.columns = columns
+  vim.api.nvim_set_current_win(origin)
+  assert_true(ok, tostring(err))
+end)
+
+run_test("windows: an empty file name in a thread cannot move focus or replace a buffer", function()
+  with_panes(function(h)
+    vim.api.nvim_set_current_win(h.panes.thread)
+    h.log:clear_prompt()
+    vim.api.nvim_win_set_cursor(0, { vim.api.nvim_buf_line_count(0), 0 })
+    eq(vim.api.nvim_get_current_line(), "", "empty prompt")
+    -- Neovim 0.13 raises E446 for expand("<cfile>") on a blank line, and older ones give an empty text.
+    eq(windows.goto_file(), false, "leave gf to Neovim")
+    -- Neither form of a missing name should start a path search.
+    local searches = 0
+    for _, expand in ipairs({ function() return "" end, function() error("Vim:E446: No file name under cursor") end }) do
+      with_stubs(vim.fn, { expand = expand, findfile = function() searches = searches + 1 return "" end }, function()
+        eq(windows.goto_file(), false, "no file")
+      end)
+    end
+    eq(searches, 0, "no path lookup")
+    -- Other errors are not hidden.
+    with_stubs(vim.fn, { expand = function() error("Vim:E999: other") end }, function()
+      local ok, err = pcall(windows.goto_file)
+      assert_true(not ok and tostring(err):find("E999", 1, true), "told: " .. tostring(err))
+    end)
+    eq(current(), h.panes.thread, "focus")
+    eq(vim.api.nvim_win_get_buf(h.main), h.v.buf, "channel")
+    eq(vim.api.nvim_win_get_buf(h.panes.thread), h.log.buf, "thread")
+  end)
+end)

@@ -1,6 +1,7 @@
 local bot_commands = require("huddle.bot_commands")
 local completion = require("huddle.completion")
 local config = require("huddle.config")
+local delegate = require("huddle.delegate")
 local providers = require("huddle.providers")
 local roles = require("huddle.roles")
 local skills = require("huddle.skills")
@@ -22,6 +23,7 @@ function M.check()
     local p = config.options.providers[name]
     providers.check_health(name, p)
   end
+  vim.health.info("selected providers: " .. table.concat(config.selected_providers(), ", ") .. " (change with :Huddle provider)")
 
   for _, key in ipairs({ "roles", "workflows", "commands" }) do
     local _, invalid = util.definition_names(config.options[key])
@@ -42,6 +44,17 @@ function M.check()
     if err then
       vim.health.error(err)
     end
+  end
+
+  for _, key in ipairs({ "max_rounds", "max_tasks" }) do
+    local limit, valid = delegate.limit(key)
+    if not valid then
+      vim.health.error(string.format("delegate.%s has to be a positive integer; %d is used", key, limit))
+    end
+  end
+
+  if not select(2, delegate.providers()) then
+    vim.health.error("delegate.providers has to be a list of provider names; the default is used")
   end
 
   local runnable = {}

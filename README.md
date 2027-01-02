@@ -37,7 +37,7 @@ The video is older than some changes: `/reply` no longer opens a thread, and `/r
 - **Find your way in long channels**: `/focus` shows one agent, `/reply #r12` replies to the author of an answer, `/search` finds messages in all channels and the archive, and a channel that worked in the background opens at the first new answer.
 - **See and reset context**: `/context` shows the next prompt of an agent, `/reset` gives it a new session, and a warning appears when two agents edit one file at the same time.
 - **Multiple project channels, forking & handoffs**: Separate work across channels (`main`, `review`, `release`) with `:Huddle`, `/channel <name>`, `/fork [name]` (copying a channel together with each agent's CLI session), and `/handoff <channel> <goal>`. Work keeps running in background channels with winbar status, notifications, and `:Huddle next`.
-- **Sidebar & threads side by side**: `:Huddle sidebar` keeps the channels with their new answers at the left, and `o` on a task title opens its session at the right of the channel.
+- **Sidebar & threads side by side**: `:Huddle sidebar` keeps the channels at the left as a tree, with the state of their goals, workflows and tasks, and `o` on a task title opens its session at the right of the channel.
 - **Persistent across restarts**: Channel history, topic numbers, answer ids, and CLI sessions survive Neovim restarts — including reopening logs of finished tasks.
 
 ### Single-Agent Chats (`:Huddle chat [provider]`)
@@ -135,6 +135,20 @@ Authentication:
 }
 ```
 
+### Selecting providers
+
+`agy`, `claude`, and `codex`, and those that you add in `opts.providers`, are all selected at first. When one is not available, for example because its quota is used up, deselect it:
+
+```vim
+:Huddle provider               " switch providers on and off in a picker (vim.ui.select), then choose Save
+:Huddle provider claude codex  " select exactly these
+```
+
+- The selection is saved for all projects. Another Neovim that is already running uses it after a restart.
+- Deselected providers are not offered in completion and pickers, and not used where you have not named one. New chats then use another selected provider instead of `default_provider`, reviews one instead of `review_provider`, and so do workflow steps without a `provider` of their own and new workers of `/delegate`. A workflow step with a fixed `model` does not change its provider, so it is refused.
+- The same happens with a provider whose CLI is not installed. A failed login or a used-up quota is not detected: deselect the provider yourself.
+- You can still name a deselected provider, as in `:Huddle chat agy`, `/add agy`, or `provider = "agy"` in a workflow step. Agents that are already in a channel stay on their provider.
+
 ### Customizing providers
 
 Override defaults or define alias providers via `opts.providers`:
@@ -217,6 +231,7 @@ A workflow is a list of messages that a command sends in a channel. Each workflo
 | `review` | `reader` looks how large the change is and reviews a small one (up to about 500 lines) on its own, without changing files | A larger one it only divides: `correctness`, `correctness2`, `security` and `tests` each review their part at the same time, and `verifier` checks every finding against the code, drops the wrong ones and merges the rest |
 | `deepresearch` | `planner` splits a large question into up to four; `research1` to `research4` each collect up to six claims with evidence on one of them, at the same time; `verifier1` and `verifier2` share out all claims and check them; `writer` writes the report from those that passed | Researchers and verifiers for which there is no question or claim are skipped |
 | `design` | `designer` sets the direction and acceptance criteria, creates UI/UX assets, images or 3D models, and checks the previews | `critic` judges the previews if there are any; `designer` fixes concrete defects |
+| `goalcheck` | `checker` checks on its own whether a condition holds, without changing files. [`/goal`](#working-until-a-goal-is-reached-goal) uses it | |
 
 `reviewer`, `critic`, `investigator` and all agents of `plan`, `review` and `deepresearch` have read-only roles. They use `review_provider`, except in `deepresearch`; how strict read-only is depends on the provider (see [Roles](#roles)). Commands that do more than read, such as running the tests, are asked for. Choose providers for one run with `/feature codex:dev claude:reviewer add a --json flag` or `/design claude:designer model a desk lamp and export GLB`.
 
@@ -224,16 +239,13 @@ A workflow is a list of messages that a command sends in a channel. Each workflo
 
 What an agent reads for the first time costs most; what its later requests take from the prompt cache costs far less, but not nothing. So `reader` does not read a large diff: it names the files for each reviewer, and each reads only its own part. `tests` starts from the names of the changed functions and tests, and reads only the tests that belong to them. `correctness2` runs only if there is enough code for two, and a reviewer without a part is skipped, which the result says. The size limit and the parts are instructions for `reader`, so it can deviate from them. The reviewers go on from copies of its short session: on `claude`, a copy takes the introduction of the CLI from the prompt cache instead of loading it again. This works only between agents with the same provider, role, model and effort. With `agents = { tests = { model = "sonnet" } }`, `tests` starts with a new session, and still gets its part.
 
-If `claude` writes its prompt cache for one hour (`ephemeral_1h_input_tokens` in its session logs), a provider of its own can make a review cheaper: writing for five minutes costs 1.25 times the input price instead of 2 times. The steps of a review follow each other quickly enough for that, while a chat with longer pauses keeps the hour:
+If `claude` writes its prompt cache for one hour (`ephemeral_1h_input_tokens` in its session logs), an environment variable for that workflow can make a review cheaper: writing for five minutes costs 1.25 times the input price instead of 2 times. The steps of a review follow each other quickly enough for that, while a chat with longer pauses keeps the hour:
 
 ```lua
-providers = {
-  claude_review = { adapter = "claude", env = { FORCE_PROMPT_CACHING_5M = "1" } },
-},
-workflows = { review = { provider = "claude_review" } },
+workflows = { review = { env = { FORCE_PROMPT_CACHING_5M = "1" } } },
 ```
 
-This was checked with `claude` 2.1.358. Settings in `providers.claude` do not apply to `claude_review`, nor does the model last chosen there, so repeat what you need. If a reviewer takes more than five minutes, `verifier` may have to write the shared part of the cache again.
+This was checked with `claude` 2.1.358. `env` is for all agents of the workflow, on top of the `env` of their provider. If a reviewer takes more than five minutes, `verifier` may have to write the shared part of the cache again.
 
 The channel shows a run as one card: the goal, a line for each step with what its agent is doing or how it ended, and below it the **Workflow Summary** once the run is over. The summary is the only message of the run with an id such as `#r12`, so refer to it, pin it, search for it and recall it. The messages and answers of the steps are internal: they are in the log and in the card, but not in `/search` or in the completion of `#r`. If a run fails or is cancelled, the summary says where and has the last result; `/retry`, or `<localleader>r` on the summary, goes on, and changes the same message. Recalling the summary recalls all answers of the run, and recalling the goal the whole run. Runs of earlier versions keep the ids of their steps. Permission requests and questions of its agents are shown in full while they wait for you. `za` on the line of a step shows its answer, and `za` on `▸ deepresearch · 3/8` all messages and answers of the run; again folds them. The keys for the title of a task (`<CR>` for the log, `<localleader>a`, `#`, `<C-c>`, ...) work on the lines too, and going to an answer with `gf` on `#r12` or from a search opens it.
 
@@ -289,7 +301,8 @@ opts = {
 - The summary is the last answer of the steps with `result = true`, as it is. If no step has that, it is the last answer of a step without `verdicts`, since those with them mostly decide what runs next. To have an agent write it from all answers, which costs one more call, add `summary = {}` next to `steps`. It can have `agent` (`"summary"` by default; an agent of the steps goes on with its session), `prompt`, `role`, `provider`, `model` and `effort`.
 - With `tolerant = true`, a step also runs if an agent in its `after` failed. `output = function(text, run)` returns what the channel shows as the answer and data for later steps; `nil` asks the agent once to correct the form. `input = function(run)` returns what the agent gets instead of the answers of its `after`; or `nil` and why the step is skipped; or `nil, nil` and an answer, so that no agent is needed. `run` has the `goal` and the `answers` (`text`, `data`) by agent. See `lua/huddle/checks.lua` and `lua/huddle/deepresearch.lua`.
 - A step gets the last answer of each agent in its `after`. Of an answer over 16 kB, the middle is left out, and the prompt says where to read it.
-- `role`, `model`, `effort`, and `provider` can be set in `agents.<name>` (overriding step defaults, with `false` clearing an inherited field) or on the first step of an agent. Without an agent or step `provider`, a step uses the role's `provider` when the role also fixes a `model` (and the step has no `model` of its own), otherwise the workflow's `provider` (unless `false`), then the role's `provider`, then `review_provider` for read-only roles and `default_provider` for all others. If it cannot be started, another installed provider is used unless a fixed `model` is set. For read-only roles, fallback prefers the Codex sandbox, then Claude with manual approval. `/feature codex:dev claude:reviewer <goal>` chooses them for one run (dropping any `model` paired with a different configured provider).
+- `role`, `model`, `effort`, and `provider` can be set in `agents.<name>` (overriding step defaults, with `false` clearing an inherited field) or on the first step of an agent. Without an agent or step `provider`, a step uses the role's `provider` when the role also fixes a `model` (and the step has no `model` of its own), otherwise the workflow's `provider` (unless `false`), then the role's `provider`, then `review_provider` for read-only roles and `default_provider` for all others. If it cannot be started or is [deselected](#selecting-providers), another selected and installed provider is used unless a fixed `model` is set. For read-only roles, fallback prefers the Codex sandbox, then Claude with manual approval. `/feature codex:dev claude:reviewer <goal>` chooses them for one run (dropping any `model` paired with a different configured provider).
+- `env = { NAME = "value" }` next to `steps` sets environment variables for the CLIs of all agents of the workflow, on top of the `env` of their provider.
 - Each run uses internal agents of its own, without adding bots to the channel (they do not appear in the winbar or `/remove`, and never conflict with agents of the same name in the channel). Their CLI processes stop when the run no longer needs them, while their logs stay viewable with `<CR>`.
 - `fork = "reader"` on the first step of an agent lets it start with a copy of the session of `reader`, which has to be in its `after`, so that it does not have to read the same again. It starts with a new session, and gets the answer of `reader`, if the provider, role, model or effort differ, or the CLI cannot copy sessions (`claude` with a custom `cmd`, older versions of `agy`); if `reader` has failed, it also starts with a new one, provided it is `tolerant`. A copy pays for all that `reader` has read again with each request, so let `reader` read only what all copies need. A copy also knows what `reader` thought, so use it after an agent that only reads, and not to check the work of the agent it is a copy of.
 - Waiting steps can still be edited, cancelled, or retried with `/retry`. If a workflow definition or `#r` reference is not valid, nothing runs. `:checkhealth huddle` checks the configured ones.
@@ -329,6 +342,7 @@ Or enable automatic linking on startup with `opts = { skills = { auto_install = 
 | `:Huddle sidebar` | Open or close the [channel sidebar](#multiple-channels--channel-handoffs) at the left |
 | `:Huddle chat [provider]` | Open a new single-provider chat in the current window |
 | `:Huddle resume [provider] [session_id]` | Resume a saved session (interactive picker for `agy`, `claude`, and `codex`, or pass `session_id` directly) |
+| `:Huddle provider [names]` | [Select the providers to use](#selecting-providers): switch them on and off in a picker, or name all that you want (`:Huddle provider claude codex`) |
 | `:Huddle next` | Jump to another chat or channel that needs an answer, or finished while not visible; if there is none, open a closed channel of the directory that has new answers |
 | `:[range]Huddle ref` | From a file buffer, insert `@path` or `@path:L1-L2` into the prompt of the last chat |
 | `:Huddle log` | Open the CLI debug trace log (when `opts.log_file` is configured) |
@@ -340,7 +354,7 @@ Or enable automatic linking on startup with `opts = { skills = { auto_install = 
 | Scope | Commands |
 | --- | --- |
 | Single chat & agent log | `/model`, `/effort`, `/mode`, `/clear`, `/handoff [provider] <goal>`, `/retry` (single chat only), plus each CLI's own slash commands and skills |
-| Channel | `/about`, `/add`, `/archive`, `/cancel`, `/channel`, `/clear`, `/context`, `/focus`, `/fork`, `/handoff`, `/help`, `/pin`, `/recall`, `/remove`, `/rename`, `/reply`, `/reset`, `/restore`, `/retry`, `/search`, `/stats`, `/tasks`, `/unpin`, plus one for each [workflow](#workflows) (`/feature`, `/bugfix`, `/deepresearch`, `/design`, ...) and Bot commands (`/review`, `/plan`, `/fix`, `/verify`, and custom `opts.commands`) |
+| Channel | `/about`, `/add`, `/archive`, `/cancel`, `/channel`, `/clear`, `/context`, `/delegate`, `/focus`, `/fork`, `/goal`, `/handoff`, `/help`, `/pin`, `/recall`, `/remove`, `/rename`, `/reply`, `/reset`, `/restore`, `/retry`, `/search`, `/stats`, `/tasks`, `/unpin`, plus one for each [workflow](#workflows) (`/feature`, `/bugfix`, `/deepresearch`, `/design`, ...) and Bot commands (`/review`, `/plan`, `/fix`, `/verify`, and custom `opts.commands`) |
 
 Unknown `/command` names in a channel are refused (with a hint to run `/help`) instead of being saved as plain notes; paths such as `/home/user/file` are unaffected, and prefixing text sends it as a note.
 
@@ -385,7 +399,7 @@ The title of your message shows how long the turn took, and its tokens and cost 
 ### Handoff & cross-provider review
 
 - **Handoff (`/handoff [provider] <goal>` or `<localleader>h`)**: Continues in a new chat without compaction. The current agent drafts a prompt for the goal, which lands in the new chat's prompt area for you to edit and send. Without a provider, the current one is used.
-- **Review (`<localleader>v`)**: Has another provider check the last answer and any uncommitted changes in a new chat that starts right away. It uses `opts.review_provider` (default `"claude"`), even when the current chat uses the same provider; the review always runs in a new session. Set `review_provider = false` to pick among available providers each time.
+- **Review (`<localleader>v`)**: Has another provider check the last answer and any uncommitted changes in a new chat that starts right away. It uses `opts.review_provider` (default `"claude"`), even when the current chat uses the same provider; the review always runs in a new session. If that one is [deselected](#selecting-providers) or not installed, you pick among the others. Set `review_provider = false` to do so each time.
   - Reviewers are told not to change files and start in a restricted mode: `codex` in `read-only`, `claude` in `manual`, and `agy` in `default`.
   - `claude` asks before editing unless your own permission settings already allow it. `agy` edits most files without asking even in `default` mode; to be asked, add `"ask": ["write_file(*)"]` under `permissions` in `~/.gemini/antigravity-cli/settings.json` (applies to all your `agy` sessions).
 
@@ -404,8 +418,8 @@ A channel is a chat shared with all configured providers. `:Huddle` (or `:Huddle
 - **Start a task** with `@reviewer check the parser` or `@claude#01 check the docs` (`#1` and `#01` are equivalent). Each task starts a fresh session with the agent's configured role, model and effort. Give the same agent several tasks on separate lines to run them concurrently. The channel keeps one agent. The old `:new` suffix is rejected.
 - **Add instructions while an agent works** with `/reply @reviewer check the tests` or press `<localleader>a` on its running task. If several tasks are running for that agent, use the number on the title, e.g. `/reply #t5 check the tests`. The number lasts for that turn. Claude and Codex can take instructions immediately. Agents such as agy queue them in the same session.
 - **Continue a task** with `/reply #r12 explain the second finding`. This resumes the session that produced the answer, even after a restart. Replies to a busy session queue until its turn ends. A plain `@reviewer #r12 explain` starts fresh with a copy of the answer.
-- **List agents**: `/tasks` also lists the agents that have nothing to do, with their last answer. `@` on a line inserts the agent's mention into the channel prompt.
-- **Notes**: A message with no valid mention is saved as a note without starting any provider. There is no `@all`: name each agent that should answer. Only your mentions count — agents cannot call each other. Mentions inside quotes (`> `), code spans, code blocks, file paths (`@claude/file.lua`), or out-of-range numbers (`@claude#0`; valid range is `1`–`9999`) do not trigger agents.
+- **List agents**: `/tasks` also lists the agents that have nothing to do, with their last answer. `@` on a line inserts the agent's mention into the channel prompt, except for leads and workers added by `/delegate`.
+- **Notes**: A message with no valid mention is saved as a note without starting any provider. There is no `@all`: name each agent that should answer. Only your mentions count — agents cannot call each other, unless you let one do so with [`/delegate`](#letting-an-agent-lead-delegate). Mentions inside quotes (`> `), code spans, code blocks, file paths (`@claude/file.lua`), or out-of-range numbers (`@claude#0`; valid range is `1`–`9999`) do not trigger agents.
 
 ### Chaining tasks (`after:`)
 
@@ -426,9 +440,59 @@ Put `after:` behind the agent that should wait. For example, with `reviewer`, `i
 - **Only you decide who waits**: An agent that starts is told what the others are working on, so that it does not redo it, but it cannot put off its own task.
 - **Failure & cancellation**: If an upstream task fails, tasks waiting for it are not run; [`/retry`](#task-panel-retry--recovery) brings them back with it. If an upstream task is cancelled, waiting tasks become **blocked** until you `/retry` it; other messages to its agent do not release them. You can also edit a blocked message to take the `after:` out, or cancel it.
 
+### Letting an agent lead (`/delegate`)
+
+`/delegate @claude fix the parser and have it reviewed` gives `claude` a goal, and lets it hand out tasks to the other agents of the channel until the goal is reached. You do not have to write anything in between.
+
+This also works in an empty channel, without `/add`:
+
+```markdown
+/delegate @claude fix the parser
+```
+
+To choose who gets the tasks, add these agents first:
+
+```markdown
+/add codex:dev role:developer
+/add claude:reviewer role:reviewer
+/delegate @claude fix the parser and have it reviewed
+```
+
+- **The lead**: Name only the provider. The lead needs no `/add` and has no role: it is added as `lead#01`, and the next `/delegate @claude` goes to the same agent, in a new session. A lead on another provider becomes `lead#02`. Such a lead takes only goals and replies: go on with its answer with `/reply #r12` (or `<localleader>a` on it). `@lead#01` and `/delegate @lead#01` are refused and not completed, also in `/handoff`, which still uses a lead by itself if its answer is the last. A reply gives it one task, so mention it at most once there, and no other lead can give it a task. Agents you add with `/add` still accept direct mentions even after a lead gives them work. To lead with a certain model, add an agent for it, such as `/add claude:lead model:opus`, and name that one. An agent with a role is refused. Only agents of `agy`, `claude` and `codex` can lead, so a provider of your own is not offered; to let it lead, list it in `delegate = { providers = { "agy", "claude", "codex", "my_provider" } }`. Its agents can get tasks either way. Below, `lead` stands for the agent that leads.
+- **Who gets the tasks** — The lead reuses agents suited to the task, including busy agents and agents with matching roles. Other leads created by `/delegate` and agents with an unavailable provider, CLI or role are excluded.
+- **First round** — Every new goal requires at least one assignment in the first answer. A workflow also counts. If the lead skips this step or gives an invalid plan, Huddle asks once for a correction. A second failure leaves the goal unconfirmed. The lead of a `/goal` that is blocked can still explain what it needs from you.
+- **Adding workers** — If no existing agent suits a task, the lead can add one and assign the task in a single request, such as `{"new":true,"provider":"codex","task":"Check the parser tests"}`. A Claude lead can assign this task to Codex and another to a different provider in the same round. The lead sees the providers in `delegate.providers` with an available CLI and a free worker number. Omitting `provider` selects the lead’s provider. Each request counts toward the round limit. Huddle validates the entire round before adding workers. Each worker starts with its provider’s default settings and no role. Leads can reuse it on later goals, including after `/clear`.
+- **Replying to workers** — Use `/reply #r12` on an answer or `/reply @codex#01` while the task runs. Mention the worker at most once in the reply text. You can’t start a task with `@codex#01`, name the worker in `/handoff` or a bot command, or choose it as a lead with `/delegate @codex#01`. `/handoff` without a named agent still uses a worker by itself if its answer is the last. For a new goal, use the provider, such as `/delegate @codex`.
+- **Goal card** — The channel shows the goal, a progress line and one line per task in the current round. A workflow counts as one task. When the lead finishes, only the progress line and its final answer remain below the goal. Pending permissions and questions stay visible, and the card flags failures and blocked tasks.
+- **Details** — Use `za` on the progress line to see all rounds, then `za` on a task to see its assignment and answer or its workflow card. Use `<CR>` on an agent’s task to open its log. Jumping to a folded answer from `/search` or with `gf` on its `#r` reference reveals it. The underlying messages keep their IDs.
+- **Rounds**: The lead ends its answer with a block of tasks. They run at the same time, each in a new session that gets the goal, the lead's answer and its task, unless it [resumes](#resuming-a-task) an earlier one. When all of them are over, the lead goes on in its own session with their answers, and hands out the next round or gives the result. After the first assignment, an answer without a block ends a `/delegate`.
+- **Workflows as tasks**: The lead can give a task to a workflow such as `feature` or `review` instead of an agent. It runs with its own agents, counts as one task, and the lead gets only its result. A workflow alone creates no extra channel agent. A workflow can cost several calls; to keep one from the lead, disable it with `workflows = { deepresearch = false }`.
+- <a id="resuming-a-task"></a>**Resuming a task**: With `"resume": "#r12"` in a task, the lead lets an agent go on in the session of its earlier answer for the same goal, such as a reviewer that checks the fixes for what it found. Its prompt has only what is new, and the title of the message says `reply`. If the CLI cannot resume the session, or its context is more than 30% full (200k tokens if the CLI does not tell the size of its window), the task gets a new session with that answer: each request of a session carries all of its context, so a full one soon costs more than a new one. This is saved with the answers, so it holds after a restart too. The first turn of a resumed session is cheap only while the provider still has it in its cache.
+- **What it took**: `/stats` lists each goal with its rounds, turns, tokens, cost and the share of the input that came from the cache, then each turn of the lead, task and workflow. Attempts without an answer count too, unless the agent had no session yet. A `+` after the cost says that a part has no known cost.
+- **Limits**: 3 rounds of at most 4 tasks. Change this with `delegate = { max_rounds = 3, max_tasks = 4 }`. A `/goal` has only the limit of tasks per round. A block after the last round is not run, and the answer says so.
+- **Only with `/delegate` and `/goal`**: Such a block in any other answer is only text. Only the lead can assign tasks or request new workers. New workers must use a provider listed in `delegate.providers`. The lead cannot override their permissions. `@names` and `/commands` in its tasks are only text.
+- **Permissions**: Each agent keeps its own role, model and permission settings, and still asks you where it would ask otherwise. What the lead reads, such as a web page, can influence its tasks, so add only agents that may do what they are able to.
+- **Wrong blocks**: If the block is not valid, names an unknown agent, or refers to an answer that does not exist, none of its tasks is run. The lead is asked once to correct it; if it is still wrong, the delegation ends with a notice. Files that the lead edited before a correction are missing in the list of its answer.
+- **Failures**: If a task fails or its agent is removed, the lead still gets the other answers and is told what happened. `/retry` of the lead does not run failed tasks again. A single task that you cancel blocks the lead until you `/retry` it.
+- **Stop**: `/cancel @lead` cancels everything that the lead waits for, also if it is working on something else, and `/remove @lead` too. If it leads several goals, this stops each one that waits for tasks; to stop only one, use `<C-c>` on the waiting task of the lead. `/retry @lead` goes on after a cancel, and `/retry` after a restart.
+- **Edit and recall**: `<localleader>e` on a waiting task changes its text, but not who gets it. Recalling the goal recalls all its tasks and their answers. Recalling a task that the lead has read already ends the delegation after its turn.
+
+### Working until a goal is reached (`/goal`)
+
+`/goal @claude fix the parser` works like [`/delegate`](#letting-an-agent-lead-delegate), with the same lead, tasks, workers and card, but without a limit of rounds: it goes on until a check confirms that the goal is reached.
+
+```markdown
+/goal @claude fix the parser until: all tests pass and the README describes the new flag
+```
+
+- **When it is reached**: Everything after the first `until:` (not in code or a quote) is the condition; without it, the whole goal is. An answer of the lead without a block only claims that it holds: the workflow `goalcheck` checks that in a new session, with its own look at the files and commands. If the verdict is `met`, the goal is reached; if not, the lead gets the findings and goes on by itself. A checker that gives neither `met` nor `unmet` is asked for it once; after that, the answer counts as not met. Name something that can be checked, such as a command and its result.
+- **What stops it before**: You cancel or recall it, or remove the lead. The lead needs something that only you can give (`Blocked: ...`). The lead or the check itself fails, such as when a CLI ends; `/retry` goes on. The lead gives a block that is still wrong after one correction. You get a notice, or see it in the card.
+- **Cost**: `max_rounds` does not apply, so nothing limits what a goal costs, and one that cannot be reached can go on until you stop it. `/stats` shows what it took, and `/cancel @lead` stops it.
+- **Configure the check**: It is a [workflow](#workflows) like the others, so you can choose who checks, with `workflows = { goalcheck = { agents = { checker = { provider = "codex" } } } }`, or replace its steps; its result has to end with `Verdict: met` or `Verdict: unmet`. The checker has the read-only role `reviewer`, and depending on its CLI and your settings it asks you before it runs commands such as tests. `/goalcheck condition` runs it on its own.
+
 ### Task panel, retry & recovery
 
-- **Panel (`/tasks` or `<localleader>t`)**: Lists running, blocked, paused, and queued tasks with their dependencies, those that did not finish, and the idle agents. It updates live. `<CR>` goes to the task or last answer, `l` opens its log, `@` mentions the agent, `r` retries or continues, `e` edits a waiting message, `x` cancels, `q` closes.
+- **Panel (`/tasks` or `<localleader>t`)**: Lists running, blocked, paused, and queued tasks with their dependencies, those that did not finish, and the idle agents. It updates live. `<CR>` goes to the task or last answer, `l` opens its log, `@` mentions an agent you added yourself, `r` retries or continues, `e` edits a waiting message, `x` cancels, `q` closes.
 - **Retry (`/retry` or `<localleader>r` on a title)**: `/retry @dev` gives a failed, cancelled, or dropped task to its agent again, in a new entry below the old one. The agent is told that the earlier attempt ended early, so that it checks what is already done.
   - Tasks that were dropped because of it are queued again and start when it succeeds. If several tasks they wait for failed, all of these have to be retried. Retrying a dropped task also retries what it waits for.
   - `/retry` alone continues everything that is paused and retries everything that failed, but nothing you cancelled, nor what waits for something you cancelled; `/retry @dev` runs a cancelled task again. Tasks whose agent has worked on a later message since are left out, unless others are blocked by them; retry them on their title.
@@ -439,10 +503,10 @@ Put `after:` behind the agent that should wait. For example, with `reviewer`, `i
 
 ### Tokens, time & cost
 
-- An answer has them in its title: `5.1s · ↑4.7k ⟳50.0k ↓102 · $0.0034`. `↑` are the new tokens read in all requests of the turn, `⟳` (`+50.0k cached` where there is more room) those that came from the cache and cost much less, and `↓` the tokens written. Narrow windows leave them out.
+- An answer has them below its text: `5.1s · ↑4.7k ⟳50.0k ↓102 · $0.0034`. `↑` are the new tokens read in all requests of the turn, `⟳` (`+50.0k cached` where there is more room) those that came from the cache and cost much less, and `↓` the tokens written. Narrow windows leave them out.
 - `/tasks` has the sums for each agent and, in its title, for the channel. They include failed and cancelled turns and removed agents, are saved with the channel, and start again after `/clear` and `/fork`.
 - The cost is the estimate of the CLI at list prices, not a bill; with a subscription, you do not pay it. Only `claude` reports one. A `+` (`$0.12+`) means that a part of the tokens has no known cost, such as those of `codex` and `agy`.
-- When a workflow is over, the title of its card says what it took. `/stats` compares the runs in the channel, with the average and each run's summary, and each step's time, tokens, edited files and verdict. Turns that ended without an answer are not included.
+- When a workflow is over, the title of its card says what it took. `/stats` compares the runs in the channel, below the goals of [`/delegate`](#letting-an-agent-lead-delegate), with the average and each run's summary, and each step's time, tokens, edited files and verdict. Turns that ended without an answer are not included.
 - The winbar of a chat or log shows how full the context is, not what was used.
 
 ### Pinned messages
@@ -466,30 +530,26 @@ Put `after:` behind the agent that should wait. For example, with `reviewer`, `i
 - **Reset (`/reset @dev`, `/reset all`)**: The agent goes on in a new session without its earlier messages. Its role, model, and effort stay, and its answers can still be used with `#r12`. Your notes and pinned messages are given to it again. It must not be working.
 - **File conflicts**: If two agents edit the same file while both are working, also in different channels of the directory, a warning names the file and the agents. Agents that start are told which files others have edited. Only edits by the agents' edit tools are known, not those by shell commands or of another Neovim.
 
-### Background Bots & Bot Commands
+### Bot Commands
 
-- **Background execution (`opts.background_bots = true`, default)**: Each agent decides whether a task or workflow is complex or simple. Simple tasks run directly in card/live mode with status lines or cards and no acknowledgement message. Complex tasks reply with a short persistent acknowledgement (`#a12`) before their first tool call and switch to running quietly in the background without live spinners, tool call lines, or workflow step cards. You can keep chatting freely, open `/tasks` for live status/logs/cancel/retry, or act directly on the `#a12` ack (`<CR>` log, `<C-c>` cancel, `<localleader>a` add instruction, `<localleader>m` action menu). `<CR>` on the ack of a workflow opens the log of its step, or asks which one if several steps have a log.
-  - The agent decides and writes the text of the ack itself as the first thing in its turn (between `<ack>` and `</ack>`), so this takes no extra session or request. For a workflow, the agent of the first step makes this decision for the whole workflow.
-  - When a backgrounded task finishes (or fails, is cancelled, or is empty), the Bot appends a final reply (`#r14`) quoting your message that it answers (`┌ Reply to you`). Press `gf` on the quote to jump to that message, or choose `go to ack` in `<localleader>m` to jump to the ack (`<C-o>` returns).
-  - Backgrounded workflows post a single ack and a single final reply/notification when the whole workflow finishes. Retrying a failed or cancelled workflow updates its existing summary (`#rN`) in place rather than posting a new ack/answer, keeping one result id and preserving any pins on it. Permission and question prompts still interrupt immediately in the channel.
-  - Set `background_bots = false` in `setup()` to always run directly in live/card mode without background execution.
+- **One result for each workflow run**: Retrying a failed or cancelled workflow updates its existing summary (`#rN`) in place, which keeps its id and any pins on it.
 - **Bot slash commands (`opts.commands`)**: Channels ship four default Bot commands — `/review [scope:uncommitted|branch] [input]`, `/plan <input>`, `/fix #r1 [note]`, and `/verify #r1 [note]` — and let you register custom declarative commands targeting a `workflow` or `agent` (`workflow = false` / `agent = false` clears an inherited field, `commands.<name> = false` disables a default command).
   - Options are parsed as `name:value` tokens at the start of the arguments (so URLs stay in `{input}`), validated with completion for option names and `choices`, and prompted interactively via `vim.ui.select` / `vim.ui.input` when required options or `input` are omitted.
   - Channels display the original command (e.g. `/fix #r2`, `/review scope:branch`) in the transcript, `/tasks`, and `<C-p>` history while agents receive the expanded prompt. Invalid definitions are reported by `:checkhealth huddle`.
   - If the `agent` of a command is already in the channel, the command uses it as it is. It is refused if the agent has another `role` or `provider` than the command sets. `model` and `effort` are only set when the command adds the agent; if they differ, a notice says so.
-- **Action menu (`<localleader>m`, `opts.keymaps.actions`)**: On any message, ack, answer, or workflow title, press `<localleader>m` to pick from all available actions (including `go to ack`, `go to answer`, and `answer = true` Bot commands like `/fix` and `/verify` on answers).
+- **Action menu (`<localleader>m`, `opts.keymaps.actions`)**: On any message, answer, or workflow title, press `<localleader>m` to pick from all available actions (including `answer = true` Bot commands like `/fix` and `/verify` on answers).
 
 ### Referencing answers (`#r12`) & quick actions
 
 - **Answer references**: Every answer has an id (`#r12`) in its title. Writing `@codex#01 check #r12` includes that answer in `codex#01`'s prompt. Type `#` to complete answers with previews, or press `gf` on any `#r12` (in messages, answers, prompts, or logs) to jump to it (`<C-o>` returns).
 - **Quick reply (`<localleader>a`)**: On the title of an answer, press `<localleader>a` to open a small reply popup for that answer (`<CR>` sends, `<C-j>` inserts a newline, `<Esc><Esc>` / `<C-c>` / leaving closes while keeping unsent text). Your main channel prompt is untouched.
 - **Quick reference (`#`)**: On the title or status line of a task, press `#` to append `#r12` to your prompt and continue typing there. Repeat `#` on several titles to collect multiple references (`<C-o>` in Normal mode jumps back). Anywhere else in the buffer, `#` keeps its normal Vim behavior.
-- **Keys on the title line**: On the line of a title itself, `o` opens the thread at the right, `r` replies like `<localleader>a`, and `c` edits a waiting message like `<localleader>e`. Everywhere else, and in the prompt, they are the usual Vim commands. Set `title_thread`, `title_reply` or `title_edit` to `false` to turn one off.
+- **Keys on the title line**: On the line of a title itself, `o` opens the thread at the right, `r` replies like `<localleader>a`, `c` edits a waiting message like `<localleader>e`, and `p` goes to the message that an answer is for (`<C-o>` returns). Everywhere else, and in the prompt, they are the usual Vim commands. Set `title_thread`, `title_reply`, `title_edit` or `title_question` to `false` to turn one off.
 - **Action hints**: Placing the cursor on one of your messages or on a task title/status line displays the keys that work on that line right in the title.
 
 ### Agent logs & persistence
 
-- **Live status + full log**: Each task displays one live status line (step, tool, or wait) beneath its title, plus any open permission requests or questions. When finished, the provider's final output (after its last tool call) replaces the status line, and the right side of the title shows the answer id, duration, tokens/cost, edited file count, and time. (Failed, cancelled, or empty tasks keep their status line.)
+- **Live status + full log**: Each task displays one live status line (step, tool, or wait) beneath its title, plus any open permission requests or questions. When finished, the provider's final output (after its last tool call) replaces the status line, the right side of the title shows the answer id and time, and a line below the text shows the duration, edited file count, and tokens/cost. (Failed, cancelled, or empty tasks keep their status line.)
 - **Inspecting logs**: Press `<CR>` or `gf` on a task title (`## claude#01 · #r12 · [log](...)`, rendered as `claude#01 … #r12 · log ↗`) to open the agent's full session log buffer, and `<C-o>` to return. The `huddle://...` link is the buffer name, so `:edit` works too. A prompt sent from an active log posts to the channel for that topic (queued if busy), and `<C-c>` cancels only that session. Slash commands in a log belong to that agent (not the channel): CLI commands such as `/compact` or `/context` are sent verbatim to its CLI in queue order with the result shown in the channel, `/clear` resets only that agent's session, and `/handoff` / `<localleader>h` open a new single-agent chat; channel commands (`/add`, `/cancel`, `/tasks`, etc.) are refused and must be run in the channel. Options like model and mode can be changed in a log with `<localleader>c` (`<localleader>v` is not available in channels/logs).
 - **Threads beside the channel (`o`)**: `o` on a title opens the same log in a split at the right, and the next `o` uses that split again; `<C-o>` there goes back to the log before. What you send there goes to the session of that task and shows in the channel. If the channel has less than 100 columns, the log opens in its window instead. Two kinds of logs are no threads to reply in:
   - The log of a workflow step can only be read.
@@ -513,8 +573,11 @@ Put `after:` behind the agent that should wait. For example, with `reviewer`, `i
 - **Switch or create channels**: `/channel review` opens or creates `review` in the current window. `/channel` alone or `:Huddle` opens the channel panel. `main` holds messages from earlier group chats.
 - **Channel panel**: Two lines for each channel: what goes on in it (open questions, running and waiting tasks, new answers), and what it is about with its last message. `main` comes first, then the channels that were used last. `▲` needs your answer, a colored `●` has new answers or is running, `○` is idle.
   - `<CR>` opens the channel, `n` creates one, `t` changes what it is about, `m` marks it as read, `A` lists the archived ones, `q` closes. `/` searches as in any buffer.
-- **Sidebar (`:Huddle sidebar`)**: The same channels in a split at the left that stays open, one line each with the number of new answers. The one in use is highlighted. `main` comes first and the others are sorted by name, so that new messages do not move them. It is updated every second, and `sidebar_width` (default `30`) sets its width.
-  - `<CR>` or a double click opens a channel in the window beside it. `n`, `t`, `m` and `A` work as in the panel, and `q` or `:Huddle sidebar` closes it. There is one sidebar, which moves to the tab page where you open it.
+- **Sidebar (`:Huddle sidebar`)**: The same channels in a split at the left that stays open, as a tree like that of a file explorer, each with the number of new answers. The one in use is highlighted. `main` comes first and the others are sorted by name, so that new messages do not move them. It is updated every second, and `sidebar_width` (default `30`) sets its width.
+  - **Tree**: An open channel has its goals (`/goal`, `/delegate`), workflows, messages to several agents, and tasks below it, newest first. A goal has its rounds with their tasks and workflows, and a workflow its steps. `/goal lead#01  R2 1/3` is in its second round, where one of three tasks is done. All that is not over is shown, and the last 5 that are; `… n more` has the rest. A channel that is not open has only its unfinished tasks, with the name of the agent and the state in which they were saved; `<CR>` opens it at the task, and only then can they be retried or cancelled. It also says if the channel may be open in another Neovim.
+  - **State**: `▲` needs your answer, `✖` failed, `⊘` blocked, `‖` paused, `●` running, `◷` waiting, `✓` done, `—` cancelled or skipped. What is folded and not over shows the state in it that needs you most, in this order. The channel in use and goals that are not over are unfolded at first.
+  - `<CR>` or a double click opens a channel in the window beside it, goes to a goal, workflow or task there, and folds or unfolds a round. `l` unfolds, `h` folds or goes to the parent, `E` and `W` unfold and fold all. On a task, `o` opens its log beside the channel, `r` retries or resumes it, and `x` cancels it.
+  - `n`, `t`, `m` and `A` work as in the panel, and `q` or `:Huddle sidebar` closes it. There is one sidebar, which moves to the tab page where you open it.
   - In a channel, `<M-Down>` and `<M-Up>` go to the next and previous one in the same order, also without the sidebar.
   - Commands such as `:Huddle channel` and `:Huddle chat` never open in the sidebar or in the split of a thread, but in the window beside them.
 - **Description (`/about rewrite the parser`)**: Says what the channel is about, in one line of up to 200 characters, below its title and in the panel. `/about` alone lets you change it, and an empty text removes it. It is only for you: agents do not get it (use `/pin` for that). It is kept by `/rename`, `/fork`, `/clear`, `/archive`, and `/restore`.
@@ -544,14 +607,17 @@ Put `after:` behind the agent that should wait. For example, with `reviewer`, `i
 | --- | --- | --- |
 | `/` | `claude`, `agy`, `codex` (chats & agent logs), channels | Dynamic CLI commands & skills (`claude` `initialize` + `system.init` + `.claude/commands` & `.claude/skills`; `agy` `available_commands_update` + `.agents/skills`, `~/.gemini/config/skills`, `~/.agents/skills`, builtin skills; `codex` `~/.codex/prompts`) in single chats and agent logs; channel slash commands in channels |
 | `$` | `codex` | Native Codex skills from `skills/list` (auto-refreshed on `skills/changed`, with disk fallback); referencing `$skill` attaches structured `{ type = "skill", name, path }` entries to `turn/start` |
-| `@` | all | Workspace files & directories relative to session `cwd` (`fd` / `rg` / `git` / Lua fallback, open buffers prioritized), plus channel topics in channels |
+| `@` | all | Workspace files & directories relative to session `cwd` (`fd` / `rg` / `git` / Lua fallback, open buffers prioritized), plus channel topics in channels, except leads and workers added by `/delegate` |
 | `#` | channels & their logs | Answer references (`#r1`, `#r2`, ...) with Markdown preview documentation |
 | `after:` | channels & their logs | Agents mentioned earlier in the message and agents with unfinished tasks, including after a comma (`after:dev,`) |
 | `/add ` | channels | Configured providers; also after a comma (`/add claude,`); then `model:`, `effort:`, and `role:` with their values. For `codex` and `agy`, the CLI is asked once for its models and the efforts of each; `effort:` offers those of the chosen model |
 | `/channel ` | channels | Channels of the current directory with live status |
 | `/cancel ` | channels | Topics with unfinished tasks and `all` |
 | `/remove `, `/reset `, `/focus `, `/context ` | channels | Channel agents and `all` (not for `/context`) |
+| `/delegate `, `/goal ` | channels | Providers in `delegate.providers`, and agents you added on those providers without a role |
 | `/retry ` | channels | Topics with failed or paused tasks and `all` |
+
+Workers added by `/delegate` appear in `/reply @` while running, in management commands and in `after:` when eligible. Channel completion omits automatically added leads such as `lead#01` from all agent lists, including `/reply @`, management commands and `after:`. To reply, select a running task (`/reply #t1`) or an answer (`/reply #r1`).
 
 Optional explicit `blink.cmp` configuration (not required when auto-registration is enabled):
 
@@ -616,6 +682,7 @@ completion = {
 | `n` | `o` | `title_thread` | Channel: on the line of a title, open its log in a split at the right |
 | `n` | `r` | `title_reply` | Channel: on the line of a title, same as `reply_answer` |
 | `n` | `c` | `title_edit` | Channel: on the line of a title, same as `edit_message` |
+| `n` | `p` | `title_question` | Channel: on the line of the title of an answer, go to the message that it is for |
 | `n` | `<M-Down>` / `<M-Up>` | `next_channel` / `prev_channel` | Channel: open the next / previous channel, in the order of the sidebar |
 | `n` | `#` | `refer_answer` | Channel: on a task title or status line, append its `#r12` reference to the prompt |
 | `n` | `gf` | *(built-in)* | Channel & log: open task log on a title/status line, jump to `#r12`, or fall back to standard `gf` |
@@ -627,6 +694,8 @@ completion = {
 ## Visuals & Highlights
 
 - **Rails & token highlights**: Each message has a color-coded bar at the left by author, and your messages get a subtle background tint. In channels, `@mentions`, `#r12`, `after:`, and channel slash commands are highlighted both in messages and live as you type (in agent logs, channel commands are not highlighted).
+- **Your messages at the right**: Your messages are shown as a rounded bubble at the right edge, with your name and avatar above it. The bubble sizes to its text, up to three quarters of the window, while agents write from the left edge. Only the display changes: searching and copying work on the plain Markdown text. In windows narrower than 60 columns, and while windows of different widths show the same chat, they use the whole width. Set `user_align = "left"` to always keep them at the left.
+- **Quoted message above each answer**: In a channel, a card below the title of an answer shows which message it is for: who wrote it, when, and its first two lines. So answers that come late or in another order can still be told apart. `+1 earlier` means that it also answers messages that were added to its turn. The result of a workflow quotes the goal. The card is only drawn, so searching and copying do not see it. Its colors are `HuddleQuote`, `HuddleUserQuote`, and `HuddleAgent1Quote` to `HuddleAgent6Quote`.
 - **Live winbar**: Channel winbars show up to four agents (busy ones first) with status icons: spinner (working), `▲` (needs your answer), `◷` (waiting), `⊘` (blocked), `‖` (paused), `●` (idle), or `○` (not running). Single chats show provider, active options, and status. Disable with `winbar = false`.
 - **Avatars**: Every title displays an avatar over the `##` heading (`##` stays in the underlying Markdown buffer): a person icon for you and a provider icon for agents (`✦` agy, `✻` claude, `⬢` codex). Named agents display their provider alongside (`dev (claude)`). Agents in a channel cycle through six distinct accent colors in order of appearance.
 
@@ -638,7 +707,7 @@ opts = {
 }
 ```
 
-Colors derive automatically from your colorscheme. To customize them, override `HuddleUser` and `HuddleAgent1`–`HuddleAgent6` (titles), or append `Line` (backgrounds), `Avatar`, or `Mention`. Token and chrome groups include `HuddleMention`, `HuddleRef`, `HuddleDep`, `HuddleCmd`, `HuddleUnread`, `HuddleMeta` (right side of titles), and `HuddleActionHint` (inline key hints).
+Colors derive automatically from your colorscheme. To customize them, override `HuddleUser` and `HuddleAgent1`–`HuddleAgent6` (titles), or append `Line` (backgrounds), `Avatar`, or `Mention`; `HuddleUserBorder` styles the rounded bubble outline. Token and chrome groups include `HuddleMention`, `HuddleRef`, `HuddleDep`, `HuddleCmd`, `HuddleUnread`, `HuddleMeta` (right side of titles), and `HuddleActionHint` (inline key hints).
 
 ## Testing
 

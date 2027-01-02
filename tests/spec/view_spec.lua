@@ -479,6 +479,7 @@ end)
 
 run_test("/clear starts a new session and clears Neovim buffer transcript", function()
   local view = bc.open({ provider = "mock_codex", cwd = root })
+  local cmdheight = vim.o.cmdheight
   local ok_run, err_run = pcall(function()
     wait_for(function()
       return view.session.state == "idle"
@@ -543,6 +544,8 @@ run_test("/clear starts a new session and clears Neovim buffer transcript", func
 
     local _ = old_session_id
   end)
+  -- The only window got lower, so the command line got higher.
+  vim.o.cmdheight = cmdheight
 
   if view and vim.api.nvim_buf_is_valid(view.buf) then
     vim.api.nvim_buf_delete(view.buf, { force = true })
@@ -1149,5 +1152,501 @@ run_test("view: output is followed only from the end, and <C-o> goes back after 
       assert_true(row() == 8, name .. ": <C-o> goes back, to " .. row())
     end
     vim.api.nvim_buf_delete(chat.buf, { force = true })
+  end)
+end)
+
+run_test("messages of the user are at the right, also where their lines wrap", function()
+  with_group(function(h)
+    local config = require("huddle.config")
+    local columns, lines = vim.o.columns, vim.o.lines
+    vim.o.columns, vim.o.lines = 100, 50
+    local long = "/x 优化下交互的样式，目前用户发的消息和agent bot的消息都是在一侧，无法严格区分，需要让用户的消息在右侧显示，这样看起来比较清楚。"
+    local texts = { "short", long, ("some `code` words "):rep(12), ("x"):rep(200), "\tif a then\t" .. ("word "):rep(30) }
+
+    local function screen_row(row)
+      local cells = {}
+      for col = 1, vim.o.columns do
+        cells[col] = vim.fn.screenstring(row, col)
+      end
+      return table.concat(cells)
+    end
+
+    -- Check right-aligned rounded bubble (margin > 0) or left-aligned rail (margin == 0).
+    local function check(margin, name)
+      h.v:render_now()
+      vim.cmd("normal! gg")
+      vim.cmd("redraw!")
+      local title = vim.fn.search("^## You", "n")
+      local first_body = title + 1
+      local last = title + #texts
+      local title_sr = vim.fn.screenpos(0, title, 1).row
+      local body_from = vim.fn.screenpos(0, first_body, 1).row
+      local body_to = vim.fn.screenpos(0, last, #vim.fn.getline(last)).row
+      assert_true(body_to > body_from + #texts - 1, name .. ": lines wrap")
+      if margin > 0 then
+        local hdr_shown = screen_row(title_sr)
+        assert_true(not hdr_shown:find("▎", 1, true), name .. ": bubble header has no left rail: " .. hdr_shown)
+        assert_true(vim.endswith(hdr_shown, config.options.avatars.user .. "  "), name .. ": header avatar at right edge: " .. hdr_shown)
+        local inner = vim.o.columns - margin - 3
+        assert_true(
+          screen_row(body_from - 1) == (" "):rep(margin) .. "╭" .. ("─"):rep(inner) .. "╮ ",
+          name .. ": top bubble border: " .. screen_row(body_from - 1)
+        )
+        for row = body_from, body_to do
+          local shown = screen_row(row)
+          assert_true(vim.startswith(shown, (" "):rep(margin) .. "│ "), name .. ": left border: " .. shown)
+          assert_true(vim.endswith(shown, " │ "), name .. ": right border: " .. shown)
+        end
+        assert_true(
+          screen_row(body_to + 1) == (" "):rep(margin) .. "╰" .. ("─"):rep(inner) .. "╯ ",
+          name .. ": bottom bubble border: " .. screen_row(body_to + 1)
+        )
+      else
+        for row = title_sr, body_to do
+          local shown = screen_row(row)
+          assert_true(vim.startswith(shown, "▎ "), name .. ": " .. shown)
+        end
+      end
+    end
+
+    local ok, err = pcall(function()
+      vim.api.nvim_set_current_buf(h.v.buf)
+      h.g.blocks = { { id = "u1", kind = "user", text = table.concat(texts, "\n"), to = {}, time = os.time() } }
+      check(25, "long")
+      local shown = vim.api.nvim_buf_get_lines(h.v.buf, 0, -1, false)
+      assert_true(vim.list_contains(shown, long), "the text in the buffer is not changed")
+
+      vim.cmd("vsplit | vertical resize 30")
+      h.v:render_now()
+      assert_true(next(h.v._margins) == nil, "no margin in windows of different widths")
+      vim.cmd("only")
+      check(25, "one window again")
+
+      vim.wo.number = true
+      vim.wait(100, function() return h.v._width == 96 end, 5)
+      assert_true(h.v._width == 96, "drawn again for the line numbers")
+      vim.wo.number = false
+
+      config.options.user_align = "left"
+      check(0, "left")
+      config.options.user_align = "right"
+      vim.o.columns = 50
+      check(0, "narrow")
+
+      -- Short message gets a snug bubble sized to its text, even with a long route in the header.
+      vim.o.columns = 100
+      h.g.blocks = {
+        { id = "u2", kind = "user", text = "ok", to = { "codex", "claude", "agy", "extra" }, time = os.time() },
+        { id = "u3", kind = "user", text = "recalled", recalled = true, time = os.time() },
+      }
+      h.v:render_now()
+      vim.cmd("normal! gg")
+      vim.cmd("redraw!")
+      local u2_title = vim.fn.search("^## You$", "n")
+      local u2_hdr = screen_row(vim.fn.screenpos(0, u2_title, 1).row)
+      local u2_body_sr = vim.fn.screenpos(0, u2_title + 1, 1).row
+      assert_true(vim.endswith(u2_hdr, config.options.avatars.user .. "  "), "header at right edge: " .. u2_hdr)
+      assert_true(screen_row(u2_body_sr - 1) == (" "):rep(93) .. "╭────╮ ", "snug top border: " .. screen_row(u2_body_sr - 1))
+      assert_true(screen_row(u2_body_sr) == (" "):rep(93) .. "│ ok │ ", "snug body: " .. screen_row(u2_body_sr))
+      assert_true(screen_row(u2_body_sr + 1) == (" "):rep(93) .. "╰────╯ ", "snug bottom border: " .. screen_row(u2_body_sr + 1))
+
+      -- Recalled user message renders only its right-aligned header without an empty bubble.
+      local u3_title = vim.fn.search("^## You (recalled)$", "n")
+      local u3_hdr_sr = vim.fn.screenpos(0, u3_title, 1).row
+      assert_true(vim.endswith(screen_row(u3_hdr_sr), config.options.avatars.user .. "  "), "recalled header at right edge: " .. screen_row(u3_hdr_sr))
+      assert_true(not screen_row(u3_hdr_sr + 1):find("╭", 1, true), "recalled message has no bubble")
+
+      -- Action hints on cursor appear to the left of the header without overlapping or erasing the bubble borders.
+      h.say("hi")
+      h.v:render_now()
+      local say_title = vim.fn.search("^## You$", "bn")
+      vim.api.nvim_win_set_cursor(0, { say_title, 0 })
+      h.v:_update_hint()
+      vim.cmd("redraw!")
+      local say_hdr_sr = vim.fn.screenpos(0, say_title, 1).row
+      local say_body_sr = vim.fn.screenpos(0, say_title + 1, 1).row
+      local say_hdr = screen_row(say_hdr_sr)
+      assert_true(say_hdr:find("menu", 1, true) ~= nil and vim.endswith(say_hdr, config.options.avatars.user .. "  "), "action hints sit beside header: " .. say_hdr)
+      assert_true(screen_row(say_body_sr - 1) == (" "):rep(93) .. "╭────╮ ", "bubble top border intact with hints: " .. screen_row(say_body_sr - 1))
+      assert_true(screen_row(say_body_sr) == (" "):rep(93) .. "│ hi │ ", "bubble body intact with hints: " .. screen_row(say_body_sr))
+
+      -- Showing a chat in a window of a different width re-renders via BufWinEnter's check_width.
+      local chat = bc.open({ provider = "mock_codex", cwd = root })
+      local scratch = vim.api.nvim_create_buf(false, true)
+      local chat_ok, chat_err = pcall(function()
+        wait_for(function() return chat.session.state == "idle" end, 5000, "chat ready")
+        vim.api.nvim_set_current_buf(scratch)
+        vim.o.columns = 80
+        vim.api.nvim_set_current_buf(chat.buf)
+        assert_true(vim.wait(200, function() return chat._width == 80 end, 5), "re-rendered on BufWinEnter for new width")
+      end)
+      pcall(vim.api.nvim_buf_delete, chat.buf, { force = true })
+      pcall(vim.api.nvim_buf_delete, scratch, { force = true })
+      assert_true(chat_ok, tostring(chat_err))
+    end)
+    config.options.user_align = "right"
+    vim.wo.number = false
+    vim.o.columns, vim.o.lines = columns, lines
+    assert_true(ok, tostring(err))
+  end)
+end)
+
+run_test("user bubble background, border, and action hints keep contrast and isolation on transparent dark schemes", function()
+  local function luminance(c)
+    local sum = 0
+    for i, weight in ipairs({ 0.2126, 0.7152, 0.0722 }) do
+      local v = math.floor(c / 0x100 ^ (3 - i)) % 256 / 255
+      sum = sum + weight * (v <= 0.04045 and v / 12.92 or ((v + 0.055) / 1.055) ^ 2.4)
+    end
+    return sum
+  end
+  local function contrast(a, b)
+    local la, lb = luminance(a), luminance(b)
+    return (math.max(la, lb) + 0.05) / (math.min(la, lb) + 0.05)
+  end
+
+  local bg_opt = vim.o.background
+  local ok, err = pcall(function()
+    vim.cmd("hi clear")
+    vim.o.background = "dark"
+    vim.api.nvim_set_hl(0, "Normal", { fg = 0xc8f5d4 })
+    vim.api.nvim_set_hl(0, "Function", { fg = 0x3f6f9e })
+    vim.api.nvim_set_hl(0, "Comment", { fg = 0x2c5138 })
+    render.setup_highlights()
+
+    local user_line = vim.api.nvim_get_hl(0, { name = "HuddleUserLine", link = false })
+    local border = vim.api.nvim_get_hl(0, { name = "HuddleUserBorder", link = false })
+    local hint = vim.api.nvim_get_hl(0, { name = "HuddleActionHint", link = false })
+    assert_true(user_line.bg ~= nil, "HuddleUserLine has a background")
+    assert_true(border.fg ~= nil and border.bg == nil, "HuddleUserBorder has fg and transparent bg")
+    assert_true(hint.fg ~= nil, "HuddleActionHint has a foreground")
+    assert_true(contrast(user_line.bg, 0x000000) >= 1.25, "user bubble contrast: " .. contrast(user_line.bg, 0x000000))
+    assert_true(contrast(border.fg, 0x000000) >= 1.8, "user border contrast: " .. contrast(border.fg, 0x000000))
+    assert_true(contrast(hint.fg, user_line.bg) >= 4.5, "action hint contrast: " .. contrast(hint.fg, user_line.bg))
+    assert_true(contrast(0xc8f5d4, user_line.bg) >= 7.5, "body text contrast: " .. contrast(0xc8f5d4, user_line.bg))
+
+    -- On wrapped lines, left margin (including showbreak), borders, and outer right edge keep margin/border attrs without bubble bg bleed.
+    with_group(function(h)
+      local columns, lines = vim.o.columns, vim.o.lines
+      vim.o.columns, vim.o.lines = 100, 40
+      local iso_ok, iso_err = pcall(function()
+        vim.api.nvim_set_current_buf(h.v.buf)
+        h.g.blocks = { { id = "u_wrap", kind = "user", text = ("word "):rep(30), to = {}, time = os.time() } }
+        h.v:render_now()
+        vim.cmd("normal! gg")
+        vim.cmd("redraw!")
+        local title = vim.fn.search("^## You", "n")
+        local body_from = vim.fn.screenpos(0, title + 1, 1).row
+        local body_to = vim.fn.screenpos(0, title + 1, #vim.fn.getline(title + 1)).row
+        assert_true(body_to > body_from, "wrapped bubble spans multiple screen rows")
+        local margin_attr = vim.fn.screenattr(body_from - 1, 1)
+        local border_attr = vim.fn.screenattr(body_from - 1, 26)
+        local body_attr = vim.fn.screenattr(body_from, 27)
+        assert_true(margin_attr ~= body_attr and border_attr ~= body_attr, "margin/border distinct from bubble fill")
+        for sr = body_from, body_to do
+          for col = 1, 25 do
+            assert_true(vim.fn.screenattr(sr, col) == margin_attr, "no bubble bg bleed in margin/showbreak at row " .. sr .. " col " .. col)
+          end
+          assert_true(vim.fn.screenattr(sr, 26) == border_attr, "left border attr at row " .. sr)
+          assert_true(vim.fn.screenattr(sr, 99) == border_attr, "right border attr at row " .. sr)
+          assert_true(vim.fn.screenattr(sr, 100) == margin_attr, "right outer margin attr at row " .. sr)
+        end
+      end)
+      vim.o.columns, vim.o.lines = columns, lines
+      assert_true(iso_ok, tostring(iso_err))
+    end)
+
+    -- User overrides remain effective (default = true).
+    vim.cmd("hi clear")
+    vim.o.background = "dark"
+    vim.api.nvim_set_hl(0, "Normal", { fg = 0xc8f5d4 })
+    vim.api.nvim_set_hl(0, "Function", { fg = 0x3f6f9e })
+    vim.api.nvim_set_hl(0, "Comment", { fg = 0x2c5138 })
+    vim.api.nvim_set_hl(0, "HuddleUserLine", { bg = 0x123456 })
+    vim.api.nvim_set_hl(0, "HuddleUserBorder", { fg = 0x654321 })
+    vim.api.nvim_set_hl(0, "HuddleActionHint", { fg = 0xabcdef })
+    render.setup_highlights()
+    assert_true(vim.api.nvim_get_hl(0, { name = "HuddleUserLine", link = false }).bg == 0x123456, "custom HuddleUserLine kept")
+    assert_true(vim.api.nvim_get_hl(0, { name = "HuddleUserBorder", link = false }).fg == 0x654321, "custom HuddleUserBorder kept")
+    assert_true(vim.api.nvim_get_hl(0, { name = "HuddleActionHint", link = false }).fg == 0xabcdef, "custom HuddleActionHint kept")
+  end)
+  vim.cmd("hi clear")
+  vim.o.background = bg_opt
+  render.setup_highlights()
+  assert_true(ok, tostring(err))
+end)
+
+run_test("jump keys take a count, stop at the last target, and tell when there is none", function()
+  local v = bc.open({ provider = "mock_codex" })
+  wait_for(function() return v.session:is_started() end, 5000, "ready")
+  local notes = {}
+  local ok, err = pcall(t.with_stubs, util, { notify = function(m) notes[#notes + 1] = m end }, function()
+    for i = 1, 4 do
+      table.insert(v.session.blocks, { id = "p" .. i, kind = "user", text = "prompt " .. i })
+      table.insert(v.session.blocks, { id = "e" .. i, kind = "notice", level = i % 2 == 0 and "error" or "info", text = "notice " .. i })
+    end
+    v:render_now()
+    local function at(id)
+      for _, r in ipairs(v._ranges) do
+        if r.block_id == id then return r.anchor_row + 1 end
+      end
+    end
+    local function press(keys, row, what)
+      vim.api.nvim_feedkeys(vim.keycode(keys), "xt", false)
+      assert_true(vim.api.nvim_win_get_cursor(0)[1] == row, what .. ": at " .. vim.api.nvim_win_get_cursor(0)[1] .. ", not " .. row)
+    end
+    vim.api.nvim_win_set_cursor(0, { at("p1"), 0 })
+    press("2]]", at("p3"), "two forward")
+    press("]]", at("p4"), "one forward")
+    press("2[[", at("p2"), "two back")
+    press("<C-o>", at("p4"), "back to where the jump began")
+    press("9[[", at("p1"), "too many back")
+    assert_true(#notes == 0, vim.inspect(notes))
+    press("[[", at("p1"), "none before")
+    press("]c", at("p1"), "no change")
+    assert_true(vim.deep_equal(notes, { "no previous prompt", "no next change" }), vim.inspect(notes))
+    press("2]e", at("e4"), "two errors")
+    press("[e", at("e2"), "one error back")
+    press("9]]", v:_get_sep_row() + 3, "too many forward")
+  end)
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+  assert_true(ok, tostring(err))
+end)
+
+run_test("hidden chats tell how a turn ended, but not that the user cancelled it", function()
+  local v = bc.open({ provider = "mock_codex" })
+  wait_for(function() return v.session:is_started() end, 5000, "ready")
+  local other, notes, finish = vim.api.nvim_create_buf(false, true), {}, nil
+  v.session.driver.send_prompt = function(_, _, cb) finish = cb end
+  vim.api.nvim_set_current_buf(other)
+  local function turn(e, result)
+    notes, v._unseen = {}, false
+    assert_true(v.session:send_prompt("go"))
+    finish(e, result)
+    return notes[1]
+  end
+  local ok, err = pcall(t.with_stubs, util, { notify = function(m, level) notes[#notes + 1] = { m, level } end }, function()
+    for _, reason in ipairs({ "cancelled", "interrupted" }) do
+      assert_true(turn(nil, { stop_reason = reason }) == nil and not v._unseen, reason .. ": " .. vim.inspect(notes))
+    end
+    local note = turn(nil, { stop_reason = "end_turn" })
+    assert_true(note and note[1]:find("finished", 1, true) and note[2] == vim.log.levels.INFO and v._unseen, vim.inspect(notes))
+    note = turn({ message = "broken" })
+    assert_true(note and note[1]:find("failed", 1, true) and note[2] == vim.log.levels.ERROR and v._unseen, vim.inspect(notes))
+    t.with_stubs(require("huddle.config").options, { notify_turn_end = false }, function()
+      assert_true(turn(nil, { stop_reason = "end_turn" }) == nil and v._unseen, "only marked")
+    end)
+  end)
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+  vim.api.nvim_buf_delete(other, { force = true })
+  assert_true(ok, tostring(err))
+end)
+
+run_test("render: highlights of a subagent's tool cover the same text as without the prefix", function()
+  local function marked(parent, title, kind)
+    local lines, hls = render.build_transcript({ provider_name = "mock_claude", state = "idle", blocks = {
+      { id = "t", kind = "tool_call", tool_call_id = "t", title = title, tool_kind = kind, status = "completed", parent_id = parent },
+    } })
+    local out = {}
+    for _, hl in ipairs(hls) do
+      if hl.hl_group == "HuddleShell" or hl.hl_group == "HuddlePath" then
+        out[#out + 1] = hl.hl_group .. ":" .. lines[hl.row + 1]:sub(hl.col_start + 1, hl.col_end)
+      end
+    end
+    return out, table.concat(lines, "\n")
+  end
+  for title, want in pairs({ ["Bash: make all"] = "HuddleShell:make all", ["Read lua/a.lua"] = "HuddlePath:lua/a.lua" }) do
+    local kind = title:find("Read", 1, true) and "read" or "execute"
+    local plain = marked(nil, title, kind)
+    local nested, text = marked("task", title, kind)
+    assert_true(text:find("  │ ", 1, true) ~= nil, text)
+    assert_true(vim.tbl_contains(plain, want) and vim.deep_equal(nested, plain), vim.inspect({ plain, nested }))
+  end
+end)
+
+run_test("render: a long diff tells how many lines are left out", function()
+  local function numbered(n) return table.concat(vim.fn.map(vim.fn.range(1, n), '"line " .. v:val'), "\n") end
+  t.with_stubs(require("huddle.config").options, { max_tool_output_lines = 3, max_tool_output_chars = 4000 }, function()
+    local function text_of(item)
+      item.type, item.path = "diff", "a.txt"
+      local blk = { id = "t", kind = "tool_call", tool_call_id = "t", title = "Edit a.txt", tool_kind = "edit", status = "completed", expanded = true, content = { item } }
+      return table.concat(render.build_transcript({ provider_name = "mock_claude", state = "idle", blocks = { blk } }), "\n"),
+        table.concat(render.build_tool_full_output(blk), "\n")
+    end
+    local text, full = text_of({ diff = "@@ -0,0 +1,9 @@\n" .. numbered(9) })
+    assert_true(text:find("... (7 more lines truncated)", 1, true) and not text:find("line 3", 1, true), text)
+    assert_true(full:find("line 9", 1, true) and not full:find("truncated", 1, true), full)
+    text, full = text_of({ oldText = numbered(5), newText = numbered(7) })
+    assert_true(text:find("... (6 more lines truncated)", 1, true) and text:find("-line 3\n+line 1", 1, true), text)
+    assert_true(full:find("-line 5\n+line 1", 1, true) and full:find("+line 7", 1, true) and not full:find("truncated", 1, true), full)
+    text = text_of({ oldText = numbered(3), newText = numbered(3) })
+    assert_true(not text:find("truncated", 1, true), text)
+  end)
+end)
+
+run_test("render: key labels name the leader", function()
+  local leader = vim.g.maplocalleader
+  local ok, err = pcall(function()
+    for _, case in ipairs({ { " ", "<Space>m" }, { "%", "%m" }, { ",", ",m" }, { nil, "\\m" } }) do
+      vim.g.maplocalleader = case[1]
+      for _, key in ipairs({ "<localleader>m", "<LocalLeader>m" }) do
+        assert_true(render.key_label(key) == case[2], tostring(case[1]) .. ": " .. tostring(render.key_label(key)))
+      end
+    end
+  end)
+  vim.g.maplocalleader = leader
+  assert_true(ok, tostring(err))
+  assert_true(render.key_label("<CR>") == "↵" and render.key_label("<cr>") == "↵" and render.key_label("za") == "za", "other keys")
+  assert_true(render.key_label(false) == nil and render.key_label(nil) == nil, "no key")
+end)
+
+---Run fn with a chat of the provider that is ready.
+local function with_chat(provider, fn)
+  local v = bc.open({ provider = provider, cwd = root })
+  wait_for(function() return v.session.state == "idle" end, 5000, "ready")
+  local ok, err = pcall(fn, v)
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+  assert_true(ok, tostring(err))
+end
+
+run_test("config options: modes of the session, values by name, switches, and options without choices", function()
+  with_chat("mock_codex", function(v)
+    local s, sent, picks, notes = v.session, {}, {}, {}
+    s.driver.set_mode = function(_, value, cb) table.insert(sent, { "mode", value }) cb() end
+    s.driver.set_model = function(_, value, cb) table.insert(sent, { "model", value }) cb() end
+    s.driver.set_config_option = function(_, id, value, cb) table.insert(sent, { id, value }) cb() end
+    local function say(text)
+      v:_set_prompt(text)
+      v:submit()
+      assert_true(v:get_prompt_text() == "", text .. " leaves the prompt")
+    end
+    t.with_stubs(vim.ui, { select = function(items, opts, cb)
+      table.insert(picks, { title = opts.prompt, labels = vim.tbl_map(opts.format_item, items), items = items, choose = cb })
+    end }, function()
+      t.with_stubs(util, { notify = function(m) table.insert(notes, m) end }, function()
+        s.config_options = { { id = "web", name = "Web", type = "boolean", currentValue = true }, { id = "empty", name = "Empty", category = "thought_level", options = {} } }
+        s.modes = { currentModeId = "ask", availableModes = { { id = "ask", name = "Ask First", description = "Careful" }, { id = "auto" } } }
+        s.models = { currentModelId = "m1", availableModels = { { modelId = "m1", name = "Model One" }, { modelId = "m2" } } }
+        v:select_config()
+        assert_true(vim.deep_equal(picks[1].labels, { "Mode = ask", "Model = m1", "Web = true", "Empty = default" }), vim.inspect(picks[1].labels))
+
+        picks[1].choose(picks[1].items[1])
+        assert_true(picks[2].title == "Mode (current: ask)" and vim.deep_equal(picks[2].labels, { "Ask First — Careful", "auto" }), vim.inspect(picks[2]))
+        picks[2].choose(nil)
+        assert_true(#sent == 0, "dismissed")
+        picks[2].choose(picks[2].items[2])
+
+        say("/mode ask first")
+        say("/MODE AUTO")
+        say("/model Model one")
+        assert_true(#picks == 2, "no menu for a value that is known")
+        say("/model m9")
+        assert_true(#picks == 3 and picks[3].title == "Model (current: m1)", "a menu for one that is not")
+        picks[1].choose(picks[1].items[3])
+        assert_true(vim.deep_equal(sent, { { "mode", "auto" }, { "mode", "ask" }, { "mode", "auto" }, { "model", "m1" }, { "web", false } }), vim.inspect(sent))
+
+        say("/effort")
+        assert_true(#picks == 3 and notes[#notes] == "no choices available for Empty", vim.inspect(notes))
+        -- Without efforts, they are a part of the model.
+        s.config_options = {}
+        say("/effort")
+        assert_true(#picks == 4 and picks[4].title:find("^Model"), vim.inspect(picks[4]))
+        s.modes, s.models = nil, nil
+        say("/mode")
+        assert_true(#picks == 4 and notes[#notes] == "no config options exposed by provider", vim.inspect(notes))
+      end)
+    end)
+  end)
+end)
+
+run_test("tool output window: shows everything, cannot be changed, and needs a tool at the cursor", function()
+  with_chat("mock_codex", function(v)
+    local notes, win = {}, vim.api.nvim_get_current_win()
+    local long = table.concat(vim.fn.map(vim.fn.range(1, 90), '"out " .. v:val'), "\n")
+    table.insert(v.session.blocks, { id = "say", kind = "assistant", text = "some words" })
+    table.insert(v.session.blocks, { id = "think", kind = "thought", text = "deep thought", expanded = true })
+    table.insert(v.session.blocks, { id = "run", kind = "tool_call", tool_call_id = "run", title = "Bash: make", tool_kind = "execute", status = "failed",
+      exit_code = 2, raw_input = { command = "make" }, raw_output = long, content = { { type = "terminal", terminalId = "t1" } } })
+    v:render_now()
+    local function press(pattern)
+      vim.fn.cursor(1, 1)
+      assert_true(vim.fn.search(pattern, "cW") > 0, pattern .. "\n" .. buf_text(v.buf))
+      vim.api.nvim_feedkeys(vim.keycode("<localleader>o"), "xt", false)
+    end
+    t.with_stubs(util, { notify = function(m) table.insert(notes, m) end }, function()
+      for _, pattern in ipairs({ "^some words", "deep thought" }) do
+        press(pattern)
+        assert_true(vim.api.nvim_get_current_win() == win and table.remove(notes) == "cursor is not on a tool block", pattern)
+      end
+      press("Bash: make")
+    end)
+    local text = buf_text(vim.api.nvim_get_current_buf())
+    assert_true(#notes == 0 and vim.api.nvim_get_current_win() ~= win, "a window of its own")
+    for _, want in ipairs({ "# [failed] Bash: make (exit 2)", "## Input\n```json", '"command": "make"', "terminal: t1", "## Output", "out 1\n", "out 90\n" }) do
+      assert_true(text:find(want, 1, true) ~= nil, "missing " .. want .. " in\n" .. text)
+    end
+    assert_true(not text:find("truncated", 1, true) and not vim.bo.modifiable, "all of it, and locked")
+    vim.api.nvim_feedkeys("q", "xt", false)
+    assert_true(vim.api.nvim_get_current_win() == win and #vim.api.nvim_tabpage_list_wins(0) == 1, "q closes it")
+  end)
+end)
+
+run_test("animation: one timer runs while something is going on, and stops after it", function()
+  local timers = {}
+  local new_timer = vim.uv.new_timer
+  with_chat("mock_codex", function(v)
+    local finish
+    v.session.driver.send_prompt = function(_, _, cb) finish = cb end
+    t.with_stubs(vim.api, { nvim_list_uis = function() return { {} } end }, function()
+      t.with_stubs(vim.uv, { new_timer = function()
+        -- Others, such as for late drawing, stay as they are.
+        local timer, real = { starts = 0, stops = 0 }, new_timer()
+        function timer:start(delay, every, fn)
+          if every ~= render.ANIM_INTERVAL_MS then return real:start(delay, every, fn) end
+          self.starts, self.tick = self.starts + 1, fn
+          timers[#timers + 1] = not vim.tbl_contains(timers, self) and self or nil
+        end
+        function timer:stop() self.stops = self.stops + 1 real:stop() end
+        function timer:close() self.closed = true real:close() end
+        function timer:is_closing() return self.closed or real:is_closing() end
+        return timer
+      end }, function()
+        local function tick()
+          timers[1].tick()
+          local done = false
+          vim.schedule(function() done = true end)
+          wait_for(function() return done end, 1000, "frame")
+        end
+        local function marks()
+          return #vim.api.nvim_buf_get_extmarks(v.buf, vim.api.nvim_get_namespaces().huddle_anim, 0, -1, {})
+        end
+        v.session:send_prompt("go")
+        v:render_now()
+        v:render_now()
+        assert_true(#timers == 1 and timers[1].starts == 1 and timers[1].stops == 0, "drawing does not start it again: " .. vim.inspect(timers[1]))
+        local frame, text = v._anim_frame, buf_text(v.buf)
+        tick()
+        tick()
+        assert_true(v._anim_frame == frame + 2 and marks() > 0, "frames")
+        assert_true(buf_text(v.buf) == text, "the text stays")
+
+        finish(nil, { stop_reason = "end_turn" })
+        v:render_now()
+        local stops = timers[1].stops
+        assert_true(stops > 0 and not timers[1].closed and marks() == 0, "stops at the end of the turn")
+        frame = v._anim_frame
+        tick()
+        assert_true(v._anim_frame == frame, "a late frame draws nothing")
+
+        v.session:send_prompt("again")
+        v:render_now()
+        assert_true(#timers == 1 and timers[1].starts == 2, "the same timer goes on: " .. vim.inspect(timers))
+        vim.api.nvim_buf_delete(v.buf, { force = true })
+        assert_true(timers[1].closed, "closed with the chat")
+        tick()
+      end)
+    end)
+    -- with_chat deletes it again.
+    v.buf = vim.api.nvim_create_buf(false, true)
   end)
 end)

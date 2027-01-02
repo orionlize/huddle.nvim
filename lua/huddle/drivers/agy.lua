@@ -852,7 +852,8 @@ local function extract_url_host(raw_url, keep_localhost_port)
   if u == "" or u:find("[\r\n%(%)%s]") then
     return nil
   end
-  local authority = u:match("^[%a][%w+.-]*://([^/%?#]+)") or u:match("^([^/%?#]+)")
+  u = u:gsub("^[%a][%w+.-]*://", "")
+  local authority = u:match("^([^/%?#]+)")
   if not authority or authority == "" then
     return nil
   end
@@ -979,7 +980,15 @@ local function persist_agy_allow_rule(settings_path, rule)
   end
 
   local data = vim.empty_dict()
-  if vim.fn.filereadable(settings_path) == 1 then
+  local stat, _, code = vim.uv.fs_lstat(settings_path)
+  if stat then
+    -- Atomic rename would replace the link itself, even when its target is readable.
+    if stat.type == "link" then
+      return false, "refusing to replace symbolic link " .. settings_path
+    end
+    if stat.type ~= "file" or vim.fn.filereadable(settings_path) ~= 1 then
+      return false, "failed to read " .. settings_path
+    end
     local ok_read, lines = pcall(vim.fn.readfile, settings_path)
     if not ok_read or type(lines) ~= "table" then
       return false, "failed to read " .. settings_path
@@ -987,22 +996,24 @@ local function persist_agy_allow_rule(settings_path, rule)
     local raw = vim.trim(table.concat(lines, "\n"))
     if raw ~= "" then
       local ok_dec, decoded = pcall(vim.json.decode, raw)
-      if not ok_dec or type(decoded) ~= "table" or (next(decoded) ~= nil and vim.islist(decoded)) then
+      if not ok_dec or type(decoded) ~= "table" or vim.islist(decoded) then
         return false, "invalid JSON object in " .. settings_path
       end
       data = decoded
     end
+  elseif code ~= "ENOENT" then
+    return false, "failed to read " .. settings_path
   end
 
   if data.permissions == nil then
     data.permissions = vim.empty_dict()
-  elseif type(data.permissions) ~= "table" or (next(data.permissions) ~= nil and vim.islist(data.permissions)) then
+  elseif type(data.permissions) ~= "table" or vim.islist(data.permissions) then
     return false, "permissions field in " .. settings_path .. " is not an object"
   end
 
   if data.permissions.allow == nil then
     data.permissions.allow = {}
-  elseif type(data.permissions.allow) ~= "table" then
+  elseif not vim.islist(data.permissions.allow) then
     return false, "permissions.allow in " .. settings_path .. " is not an array"
   end
 
@@ -1028,12 +1039,16 @@ local function persist_agy_allow_rule(settings_path, rule)
     return false, "failed to open temp file: " .. tostring(open_err)
   end
   local ok_write, write_err = f:write(encoded)
-  f:close()
-  if not ok_write then
+  local ok_close, close_err = f:close()
+  if not ok_write or not ok_close then
     pcall(vim.uv.fs_unlink, tmp_path)
-    return false, "failed to write temp file: " .. tostring(write_err)
+    return false, "failed to write temp file: " .. tostring(write_err or close_err)
   end
-  pcall(vim.uv.fs_chmod, tmp_path, tonumber("600", 8))
+  local ok_mode, mode_err = vim.uv.fs_chmod(tmp_path, tonumber("600", 8))
+  if not ok_mode then
+    pcall(vim.uv.fs_unlink, tmp_path)
+    return false, "failed to set temp file permissions: " .. tostring(mode_err)
+  end
   local ok_ren, ren_err = vim.uv.fs_rename(tmp_path, settings_path)
   if not ok_ren then
     pcall(vim.uv.fs_unlink, tmp_path)
@@ -1662,6 +1677,12 @@ function AgyDriver:_open_session(resume_session_id, cb)
       cb(sess_err, nil)
       return
     end
+    -- Without an id, no prompt could be sent. Who resumes knows it already.
+    local new_id = type(sess_res) == "table" and sess_res.sessionId
+    if not is_resume and (type(new_id) ~= "string" or new_id == "") then
+      cb({ message = "agy did not return a session id" }, nil)
+      return
+    end
     self:_apply_session_state(sess_res or {})
     self:_apply_initial_overrides(desired, not is_default_mode, function(mode_err)
       if mode_err then
@@ -1705,7 +1726,7 @@ function AgyDriver:_fork_session(session_id, fork_at, cb)
       return
     end
     self._client:request("session/fork", { sessionId = session_id, cwd = self._opts.cwd, mcpServers = {} }, function(err, res)
-      if err or type(res) ~= "table" or type(res.sessionId) ~= "string" then
+      if err or type(res) ~= "table" or type(res.sessionId) ~= "string" or res.sessionId == "" then
         cb(err or { message = "agy did not copy the session" }, nil)
         return
       end
@@ -1728,7 +1749,11 @@ function AgyDriver:start(resume_session_id, cb, fork_at)
       self._capabilities = type(adopted.capabilities) == "table" and adopted.capabilities or {}
       self._stopping = false
       self._client:set_handlers(self:_client_handlers())
-      self:_open_session(resume_session_id, cb)
+      if resume_session_id and fork_at then
+        self:_fork_session(resume_session_id, fork_at, cb)
+      else
+        self:_open_session(resume_session_id, cb)
+      end
       return
     end
   end

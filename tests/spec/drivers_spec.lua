@@ -1133,3 +1133,201 @@ run_test("claude resume shows CLI tags as readable text", function()
   assert_true(vim.deep_equal(events, want), "replayed events: " .. vim.inspect(events))
   assert_true(vim.inspect(sessions):find('"/model opus"', 1, true) ~= nil, "title: " .. vim.inspect(sessions))
 end)
+
+local function codex_permission(method, params, action)
+  local event, replies = nil, {}
+  local drv = drivers.get("codex").new({ cwd = root, on_event = function(ev) event = ev end })
+  drv:_on_server_request(method, params, function(result) table.insert(replies, result or false) end)
+  assert_true(event.type == "permission" and #replies == 0, vim.inspect(event))
+  local session = { pending_permissions = { event },
+    resolve_permission = function(_, _, choice) event.respond(choice) end }
+  if action == "cancel" then
+    t.with_stubs(vim.ui, { select = function(items, _, cb)
+      cb(items[3])
+    end }, function() permission.respond(session, "select") end)
+  elseif action == "dismiss" then
+    event.respond(nil)
+  else
+    permission.respond(session, action)
+  end
+  assert_true(#replies == 1, vim.inspect(replies))
+  return replies[1], event.tool_call
+end
+
+run_test("codex grants only requested permissions with turn or session scope and declines with an empty object", function()
+  local requested = { network = { enabled = true } }
+  for _, case in ipairs({ { "allow_once", "turn" }, { "allow_always", "session" }, { "reject" }, { "dismiss" } }) do
+    local reply, tool = codex_permission("item/permissions/requestApproval", {
+      itemId = "net", reason = "fetch docs", permissions = vim.deepcopy(requested),
+    }, case[1])
+    assert_true(tool.toolCallId == "net" and tool.title:find("fetch docs") and vim.deep_equal(tool.rawInput, requested),
+      vim.inspect(tool))
+    if case[2] then
+      assert_true(vim.deep_equal(reply, { permissions = requested, scope = case[2] }), vim.inspect(reply))
+    else
+      assert_true(vim.json.encode(reply) == '{"permissions":{}}', vim.inspect(reply))
+    end
+  end
+end)
+
+run_test("codex MCP elicitation maps accept, decline, explicit cancel and missing choice", function()
+  for _, case in ipairs({ { "allow_once", "accept" }, { "reject", "decline" },
+    { "cancel", "cancel" }, { "dismiss", "decline" } }) do
+    local reply, tool = codex_permission("mcpServer/elicitation/request", {
+      serverName = "docs", requestId = "r1", message = "Proceed?", requestedSchema = { type = "object" },
+    }, case[1])
+    assert_true(tool.toolCallId == "r1" and tool.title:find("docs") and tool.rawInput.type == "object", vim.inspect(tool))
+    assert_true(vim.deep_equal(reply, { action = case[2] }), vim.inspect(reply))
+  end
+end)
+
+run_test("agy permission questions return answers, alternative options or cancellation exactly once", function()
+  local event
+  local drv = drivers.get("agy").new({ cwd = root, on_event = function(ev) event = ev end })
+  local answers = { q = "yes" }
+  for _, case in ipairs({
+    { { optionId = "answer", answers = answers }, { outcome = "selected", optionId = "send", answers = answers } },
+    { { optionId = "skip" }, { outcome = "selected", optionId = "skip" } },
+    { nil, { outcome = "cancelled" } },
+  }) do
+    local replies = {}
+    event = nil
+    drv:_on_request("session/request_permission", {
+      toolCall = { name = "ask_question", rawInput = { questions = { { id = "q", question = "Ready?" } } } },
+      options = { { optionId = "send" }, { optionId = "skip" } },
+    }, function(res) table.insert(replies, res) end)
+    assert_true(event.type == "question" and event.questions[1].id == "q", vim.inspect(event))
+    event.respond(case[1])
+    assert_true(vim.deep_equal(replies, { { outcome = case[2] } }), vim.inspect(replies))
+  end
+end)
+
+run_test("agy updates active model and mode and preserves them on failed model fallback", function()
+  local events, requests, results = {}, {}, {}
+  local drv = drivers.get("agy").new({ cwd = root, on_event = function(ev) table.insert(events, ev) end })
+  drv._models = { availableModels = { { modelId = "new-high" } } }
+  drv._session_id = "s"
+  drv:_on_notification("session/update", { update = { sessionUpdate = "config_option_update", configOptions = {
+    { id = "model", currentValue = "new" }, { id = "thought_level", currentValue = "high" },
+    { id = "mode", currentValue = "auto", options = { { value = "auto" }, { value = "plan" } } },
+  } } })
+  assert_true(events[1].type == "config" and events[1].models.currentModelId == "new-high", vim.inspect(events))
+  drv:_on_notification("session/update", { update = { sessionUpdate = "current_mode_update", modeId = "plan" } })
+  assert_true(events[2].modes.currentModeId == "plan" and events[2].config_options[3].currentValue == "plan", vim.inspect(events))
+  drv._client = {
+    is_running = function() return true end,
+    request = function(_, method, params, cb)
+      table.insert(requests, { method, params })
+      cb({ message = method })
+    end,
+  }
+  drv:set_model("bad", function(err) table.insert(results, err.message) end)
+  assert_true(vim.deep_equal(requests, {
+    { "session/set_model", { sessionId = "s", modelId = "bad" } },
+    { "session/set_config_option", { sessionId = "s", configId = "model", value = "bad" } },
+  }), vim.inspect(requests))
+  assert_true(vim.deep_equal(results, { "session/set_config_option" }) and #events == 2
+    and drv._models.currentModelId == "new-high" and drv._state.mode == "plan", vim.inspect(results))
+end)
+
+run_test("claude replays thinking, ordered MultiEdit diffs and structured tool failures", function()
+  local events, path = {}, vim.fn.tempname()
+  local drv = drivers.get("claude").new({ cwd = root, on_event = function(ev) table.insert(events, ev) end })
+  drv._transcript_path = function() return path end
+  vim.fn.writefile({
+    vim.json.encode({ type = "assistant", message = { content = {
+      { type = "thinking", thinking = "check edits" },
+      { type = "tool_use", id = "edit", name = "MultiEdit", input = { file_path = "a.txt", edits = {
+        { old_string = "a", new_string = "b", replace_all = true }, { old_string = "b", new_string = "c" },
+      } } },
+      { type = "text", text = "edited" },
+    } } }),
+    vim.json.encode({ type = "user", message = { content = {
+      { type = "tool_result", tool_use_id = "edit", is_error = true, content = {
+        { type = "text", text = "failed" }, { type = "image", source = { media_type = "image/png" } }, "details",
+      } },
+    } } }),
+  }, path)
+  drv:_replay_transcript("sess")
+  vim.fn.delete(path)
+  assert_true(#events == 4 and events[1].type == "thought_delta" and events[1].text == "check edits"
+    and events[3].type == "assistant_delta" and events[3].text == "edited", vim.inspect(events))
+  local edits = events[2].content
+  assert_true(events[2].id == "edit" and #edits == 2 and edits[1].oldText == "a" and edits[1].newText == "b"
+    and edits[1].replace_all and edits[2].oldText == "b" and edits[2].newText == "c" and not edits[2].replace_all,
+    vim.inspect(edits))
+  assert_true(events[4].id == "edit" and events[4].status == "failed"
+    and events[4].raw_output == "failed\n[image: image/png]\ndetails", vim.inspect(events[4]))
+end)
+
+run_test("providers: custom cmd suppresses agy CLI flags, infers adapter from name, merges env, and sets auth_hint", function()
+  local with_stubs = t.with_stubs
+  with_stubs(vim.fn, { executable = function(bin) return (bin == "agy" or bin == "claude" or bin == "codex" or bin == "custom-agy") and 1 or 0 end }, function()
+    -- Non-custom agy with dangerously_skip_permissions, ignores empty agent/add_dirs, appends args
+    local agy_flags, err = providers.resolve("agy", {
+      dangerously_skip_permissions = true,
+      agent = "",
+      add_dirs = { "", "/tmp/ok", 123 },
+      args = { "--extra", 42 },
+      auth_hint = "custom agy login",
+    })
+    assert_true(agy_flags ~= nil and err == nil, tostring(err))
+    assert_true(agy_flags.adapter == "agy", "should infer adapter from provider name")
+    assert_true(agy_flags.auth_hint == "custom agy login", "custom auth_hint mismatch")
+    assert_true(vim.tbl_contains(agy_flags.cmd, "--dangerously-skip-permissions"), "missing --dangerously-skip-permissions")
+    assert_true(not vim.tbl_contains(agy_flags.cmd, "--agent"), "empty agent must not emit --agent")
+    assert_true(vim.tbl_contains(agy_flags.cmd, "--add-dir") and vim.tbl_contains(agy_flags.cmd, "/tmp/ok"), "valid add_dir missing")
+    assert_true(vim.tbl_contains(agy_flags.cmd, "--extra") and vim.tbl_contains(agy_flags.cmd, "42"), "args should be stringified and appended")
+    local add_dir_count = 0
+    for _, tok in ipairs(agy_flags.cmd) do
+      if tok == "--add-dir" then add_dir_count = add_dir_count + 1 end
+    end
+    assert_true(add_dir_count == 1, "empty/non-string add_dirs must be skipped, got " .. tostring(add_dir_count))
+
+    -- Custom cmd suppresses agy built-in flags but still appends cfg.args and preserves env/cwd
+    local custom, cerr = providers.resolve("my_agy", {
+      adapter = "agy",
+      cmd = { "custom-agy", "serve" },
+      args = { "--port", "9" },
+      sandbox = true,
+      dangerously_skip_permissions = true,
+      agent = "reviewer",
+      add_dirs = { "/tmp/extra" },
+      cwd = "/tmp/work",
+      env = { FOO = "bar" },
+    })
+    assert_true(custom ~= nil and cerr == nil, tostring(cerr))
+    assert_true(vim.deep_equal(custom.cmd, { "custom-agy", "serve", "--port", "9" }), vim.inspect(custom.cmd))
+    assert_true(custom.cwd == "/tmp/work" and custom.env and custom.env.FOO == "bar", vim.inspect(custom))
+    assert_true(custom.auth_hint:find("agy login", 1, true) ~= nil, "default agy auth_hint missing")
+
+    -- Default adapter inference and default auth_hint for claude & codex
+    local cl, cl_err = providers.resolve("claude", {})
+    assert_true(cl ~= nil and cl_err == nil and cl.adapter == "claude", tostring(cl_err))
+    assert_true(cl.auth_hint:find("ANTHROPIC_API_KEY", 1, true) ~= nil, tostring(cl.auth_hint))
+    assert_true(cl.env == nil, "empty env should resolve to nil")
+
+    local cx, cx_err = providers.resolve("codex", { auth_hint = "codex hint" })
+    assert_true(cx ~= nil and cx_err == nil and cx.adapter == "codex", tostring(cx_err))
+    assert_true(cx.auth_hint == "codex hint", tostring(cx.auth_hint))
+
+    -- Missing binary for agy
+    local missing, merr = providers.resolve("agy", { cmd = { "missing-bin" } })
+    assert_true(missing == nil and merr and merr:find("missing-bin", 1, true) ~= nil, tostring(merr))
+
+    -- Non-table provider config
+    local bad, berr = providers.resolve("agy", false)
+    assert_true(bad == nil and berr and berr:find("invalid provider config", 1, true) ~= nil, tostring(berr))
+  end)
+
+  -- merge_env & append_args helpers
+  assert_true(providers.merge_env(nil, nil) == nil, "merge_env nil/nil")
+  assert_true(providers.merge_env({}, {}) == nil, "merge_env empty/empty")
+  local merged = providers.merge_env({ A = "1", B = "2" }, { B = "override", C = "3" })
+  assert_true(vim.deep_equal(merged, { A = "1", B = "override", C = "3" }), vim.inspect(merged))
+
+  local base = { "bin", "--a" }
+  local appended = providers.append_args(base, { "--b", 7 })
+  assert_true(vim.deep_equal(appended, { "bin", "--a", "--b", "7" }), vim.inspect(appended))
+  assert_true(#base == 2, "append_args must not mutate base table")
+end)

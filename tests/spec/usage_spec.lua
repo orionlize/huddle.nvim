@@ -119,9 +119,12 @@ run_test("usage: a channel shows it for answers and agents, and keeps it", funct
       assert_true(util.usage_label(h.g:spent()) == "↑4.5k ⟳1.0k ↓201 · $1.00+", when .. vim.inspect(h.g:spent()))
       h.text()
       local meta = {}
-      for _, title in ipairs(h.v._titles) do
-        for _, chunk in ipairs(title.meta) do
-          meta[#meta + 1] = chunk[1]
+      -- Below the text of the answer.
+      for _, d in ipairs(select(5, require("huddle.render").build_transcript(h.g))) do
+        for _, line in ipairs(d.virt_lines or {}) do
+          for _, chunk in ipairs(line) do
+            meta[#meta + 1] = chunk[1]
+          end
         end
       end
       assert_true(table.concat(meta):find("↑1.0k ⟳1.0k ↓200 · $0.50", 1, true) ~= nil, when .. table.concat(meta))

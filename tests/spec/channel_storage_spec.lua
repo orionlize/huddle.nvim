@@ -617,3 +617,71 @@ run_test("commands: open, complete and select channels in the current directory"
     end)
   end)
 end)
+
+run_test("channel: agents are not asked for an ack, and those in logs of earlier versions are not shown", function()
+  with_group(function(h)
+    h.say("/add mock_claude:dev FIRST")
+    local prompt = h.wait_prompt("dev", 1)
+    assert_true(not prompt:find("ack>", 1, true), prompt)
+    h.done("dev", "<ack>sample</ack> is the tag")
+    assert_true(h.g:_answer(1).text == "<ack>sample</ack> is the tag", "an answer is left as it is")
+
+    local path = h.group.log_path(h.cwd)
+    vim.api.nvim_buf_delete(h.v.buf, { force = true })
+    vim.wait(30)
+    local function line(msg) return vim.json.encode(vim.tbl_extend("force", { time = os.time() }, msg)) end
+    vim.fn.writefile({
+      line({ from = "user", text = "@dev OLD_TASK", to = { "dev" }, uid = "u-old", names = { dev = "mock_claude" } }),
+      line({ from = "dev", kind = "ack", ack_id = 1, request_uid = "u-old", generated = true, provider = "mock_claude", text = "ON_IT" }),
+      line({ from = "dev", kind = "answer", id = 2, reply_to = "u-old", reply_to_ack = 1, provider = "mock_claude", session_id = "s-old", text = "OLD_ANSWER" }),
+      line({ from = "user", text = "NOTE" }),
+      -- `read` counts the ack too.
+      line({ from = "user", text = "", session = { name = "dev", id = "s-later", read = 5 } }),
+    }, path, "a")
+    h.prompts, h.finish, h.members, h.prompts_by_key, h.finish_by_key = {}, {}, {}, {}, {}
+    h.open()
+    h.has("OLD_TASK")
+    h.has("## dev · #r2")
+    h.has("OLD_ANSWER")
+    h.lacks("ON_IT")
+    h.lacks("Reply to you")
+    assert_true(h.g._last_id == 2 and h.g:_answer(2).text == "OLD_ANSWER", "ids")
+    assert_true(h.g.messages[h.g._read.dev + 1].text == "NOTE", "the session has read what is before the note")
+
+    -- Its text goes with the message that it was for.
+    local ok, err = h.g:recall({ vim.iter(h.g.messages):find(function(msg) return msg.uid == "u-old" end) })
+    assert_true(ok, tostring(err))
+    local log = table.concat(vim.fn.readfile(path), "\n")
+    assert_true(not log:find("ON_IT", 1, true) and not log:find("OLD_ANSWER", 1, true) and log:find("NOTE", 1, true) ~= nil, log)
+  end)
+end)
+
+run_test("channel: renaming a paused channel moves its tasks and preserves their dependencies", function()
+  with_group(function(h)
+    local store = require("huddle.task_store")
+    local open = bc.open_channel
+    local function channel(name)
+      vim.api.nvim_buf_delete(h.v.buf, { force = true })
+      h.prompts, h.finish = {}, {}
+      with_stubs(bc, { open_channel = function() return open({ cwd = h.cwd, channel = name }) end }, h.open)
+    end
+    channel("old")
+    h.say("/add mock_claude:a,mock_codex:b @a build @b after:a review")
+    h.wait_prompt("a", 1)
+    local old = store.path(h.g:path())
+    channel("old")
+    assert_true(#h.g._tasks == 2 and not h.running("a"), "paused on reopening")
+    h.say("/rename renamed")
+    assert_true(h.g.channel == "renamed" and not vim.uv.fs_stat(old), "no tasks under the old name")
+    local new = store.path(h.g:path())
+    assert_true(#store.load(new).tasks == 2, "snapshot follows rename")
+    channel("renamed")
+    h.say("/retry")
+    h.wait_prompt("a", 1)
+    assert_true(not h.prompts.b, "still waiting for the build")
+    h.done("a", "BUILD_RESULT")
+    assert_true(h.wait_prompt("b", 1):find("BUILD_RESULT", 1, true), "review receives build")
+    h.done("b", "reviewed")
+    assert_true(not vim.uv.fs_stat(new), "nothing remains to retry")
+  end)
+end)

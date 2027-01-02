@@ -3,6 +3,8 @@ local util = require("huddle.util")
 
 local M = {}
 
+-- Room for the bar at the left in lines that wrap.
+M.SHOWBREAK = "  "
 M.SEPARATOR = string.rep("─", 48)
 M.PROMPT_HEADER = "› You"
 M.SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
@@ -28,7 +30,6 @@ local hl_autocmd_registered = false
 ---@field anchor_row integer row to jump to
 ---@field step? boolean the line of a step of a workflow
 ---@field title_row? integer row of the title, if the block starts a message
----@field ack_id? integer id of a Bot ack message (`#a<id>`)
 
 ---@class huddle.AnimTarget
 ---@field row integer
@@ -56,10 +57,13 @@ local hl_autocmd_registered = false
 ---@field last_row integer the hints are shown while the cursor is on `row` to `last_row`
 ---@field block_id string
 ---@field meta table[] virtual text
----@field room integer cells to the right of the name
+---@field room integer cells for `meta` and the hints
+---@field stop? integer column of the window that they end before; nil for the right edge
 
 ---@class huddle.TranscriptOpts
 ---@field width? integer width of the text in the window
+---@field full_width? boolean do not place messages of the user at the right
+---@field tabstop? integer of the buffer
 ---@field channel? huddle.Group the channel that a log belongs to
 ---@field blocks? huddle.Block[] the blocks to show instead of all
 ---@field focus? string the only agent that is shown
@@ -68,6 +72,8 @@ local hl_autocmd_registered = false
 ---@class huddle.TranscriptExtra
 ---@field titles huddle.Title[]
 ---@field rails table<integer, string> highlight group of the bar at the left, by row
+---@field margins table<integer, integer> empty cells before a right-aligned user bubble, by row
+---@field right_cols table<integer, integer> column of the right border of a user bubble, by row
 ---@field agent_groups table<string, string> highlight group of each agent
 
 ---@param status? string
@@ -605,7 +611,7 @@ local function channel_card(session)
     return table.concat(out, " · ")
   end
   -- No brackets: Markdown hides them, and the frame would not fit.
-  local provider = config.provider_names()[1] or "claude"
+  local provider = config.selected_providers()[1] or "claude"
   local card = {
     string.format("/add %s add an agent · /add %s:name model:x effort:y · @name call it · #r1 refer", provider, provider),
     "after:name wait for it · /help all commands · /tasks · /search · /channel · /handoff · no mention: a note",
@@ -624,6 +630,205 @@ local function channel_card(session)
   return card, "#" .. (session.channel or "channel")
 end
 
+-- Cells of the bar and the space after it.
+local RAIL_WIDTH = 2
+-- Cells of an avatar and the space beside it.
+local AVATAR_WIDTH = 4
+-- Cells of the left border + inner space ("│ ") and inner space + right border + outer margin (" │ ") of a user bubble.
+local BUBBLE_LEFT = 2
+local BUBBLE_RIGHT = 3
+local BUBBLE_CHROME = BUBBLE_LEFT + BUBBLE_RIGHT
+-- In a narrower window, messages of the user have the whole width.
+local MIN_BUBBLE_WINDOW = 60
+
+---Where Neovim breaks a line with 'linebreak' inside a bubble of `room` text cells: before a word that does not fit, or
+---within one that is longer than a row. Neovim fills the row itself only in the first case; in the second, we fill up
+---to the window edge so the continuation starts cleanly on the next row.
+---@param line string
+---@param room integer text cells inside the bubble
+---@param margin integer empty cells before the left border
+---@param width integer of the window
+---@param tabstop integer
+---@return { col: integer, fill: integer }[] byte column of each break, and the cells to fill in the row before it
+local function soft_breaks(line, room, margin, width, tabstop)
+  local out = {}
+  -- The width of a tab depends on all cells before it, also those in earlier rows.
+  local function size_of(char, used)
+    if char == "\t" then
+      return tabstop - (#out * width + margin + BUBBLE_LEFT + used) % tabstop
+    end
+    return vim.fn.strdisplaywidth(char)
+  end
+  if #line * 2 <= room and not line:find("\t", 1, true) then
+    return out
+  end
+  local breakat = vim.o.breakat
+  -- A word goes on until the last of the break characters after it.
+  local words, word, ended = {}, nil, false
+  for _, char in ipairs(vim.fn.split(line, "\\zs")) do
+    local breaks = #char == 1 and breakat:find(char, 1, true) ~= nil
+    if not word or (ended and not breaks) then
+      word = {}
+      words[#words + 1] = word
+    end
+    word[#word + 1] = char
+    ended = breaks
+  end
+  local byte, used = 0, 0
+  for _, chars in ipairs(words) do
+    local cells = 0
+    for _, char in ipairs(chars) do
+      cells = cells + size_of(char, used + cells)
+    end
+    if used > 0 and used + cells > room then
+      out[#out + 1] = { col = byte, fill = 0 }
+      used = 0
+    end
+    for _, char in ipairs(chars) do
+      local size = size_of(char, used)
+      if used > 0 and used + size > room then
+        out[#out + 1] = { col = byte, fill = (room - used) + BUBBLE_RIGHT }
+        used = 0
+        size = size_of(char, used)
+      end
+      byte, used = byte + #char, used + size
+    end
+  end
+  return out
+end
+
+---@class huddle.Bubble
+---@field margin integer empty cells before the left border
+---@field inner integer cells between the left and right borders (including the inner 1-cell padding on each side)
+---@field breaks table<integer, { col: integer, fill: integer }[]> by line of the text
+
+-- The transcript is rendered all the time while an agent writes, and sent messages stay the same.
+---@type table<huddle.Block, { text: string, width: integer, tabstop: integer, breakat: string, bubble: huddle.Bubble }>
+local bubbles = setmetatable({}, { __mode = "k" })
+
+---Size and place a user message bubble at the right: as wide as its text, up to three quarters of the window.
+---@param blk huddle.Block
+---@param text string[]
+---@param width integer of the window
+---@param tabstop integer
+---@return huddle.Bubble
+local function bubble_of(blk, text, width, tabstop)
+  local joined = table.concat(text, "\n")
+  local breakat = vim.o.breakat
+  local known = bubbles[blk]
+  if known and known.text == joined and known.width == width and known.tabstop == tabstop and known.breakat == breakat then
+    return known.bubble
+  end
+  local widest = 0
+  for _, line in ipairs(text) do
+    widest = math.max(widest, vim.fn.strdisplaywidth((line:gsub("\t", (" "):rep(tabstop)))))
+  end
+  local max_cells = math.floor(width * 3 / 4)
+  local cells = math.min(max_cells, math.max(BUBBLE_CHROME + 2, widest + BUBBLE_CHROME))
+  local room = cells - BUBBLE_CHROME
+  local bubble = { margin = width - cells, inner = room + 2, breaks = {} }
+  for i, line in ipairs(text) do
+    bubble.breaks[i] = soft_breaks(line, room, bubble.margin, width, tabstop)
+  end
+  bubbles[blk] = { text = joined, width = width, tabstop = tabstop, breakat = breakat, bubble = bubble }
+  return bubble
+end
+
+-- Lines of a message that the card above an answer shows, and its widest line.
+local QUOTE_ROWS = 2
+local QUOTE_WIDTH = 88
+
+-- By block, as for the bubbles.
+---@type table<huddle.Block, { text: string, room: integer, rows: string[] }>
+local excerpts = setmetatable({}, { __mode = "k" })
+
+---The start of a message in a few rows, without the mentions that it begins with.
+---@param blk huddle.Block
+---@param room integer cells in a row
+---@return string[]
+local function excerpt_of(blk, room)
+  local text = blk.text or ""
+  local known = excerpts[blk]
+  if known and known.text == text and known.room == room then
+    return known.rows
+  end
+  -- A character has at least one cell, so more of them are never shown. Mentions and spaces are some more.
+  local flat = vim.trim((vim.fn.strcharpart(text, 0, room * QUOTE_ROWS + 400):gsub("%s+", " ")))
+  local rest = flat
+  while rest:find("^@%S+ ") do
+    rest = rest:gsub("^@%S+ ", "", 1)
+  end
+  local rows, row, used = {}, {}, 0
+  for _, char in ipairs(vim.fn.split(rest, "\\zs")) do
+    local cells = vim.fn.strdisplaywidth(char)
+    if used + cells > room then
+      if #rows == QUOTE_ROWS - 1 then
+        while used + 1 > room do
+          used = used - vim.fn.strdisplaywidth(table.remove(row))
+        end
+        row[#row + 1] = "…"
+        break
+      end
+      rows[#rows + 1] = table.concat(row)
+      row, used = {}, 0
+    end
+    if used > 0 or char ~= " " then
+      row[#row + 1] = char
+      used = used + cells
+    end
+  end
+  if #row > 0 then
+    rows[#rows + 1] = table.concat(row)
+  end
+  excerpts[blk] = { text = text, room = room, rows = rows }
+  return rows
+end
+
+---The card between the title of an answer and its text, with the message that it is for.
+---@param question { block: huddle.Block, more: integer }
+---@param width integer of the window
+---@param rail string highlight group of the bar of the answer
+---@param author string highlight group of who wrote the message
+---@return table[][] virtual lines
+local function quote_card(question, width, rail, author)
+  local blk = question.block
+  -- The bars of the answer and the card, a space at each side of the text, and one at the edge of the window.
+  local room = math.max(10, math.min(QUOTE_WIDTH, width - RAIL_WIDTH - 4))
+  local parts = {}
+  if blk.time then
+    parts[#parts + 1] = { clock(blk.time), "HuddleQuote", drop = 2 }
+  end
+  if question.more > 0 then
+    parts[#parts + 1] = { string.format("+%d earlier", question.more), "HuddleQuote", drop = 1 }
+  end
+  local name = "↩ " .. (blk.by or "You")
+  local head = { { name, author .. "Quote" } }
+  local meta = join_meta(parts, room - vim.fn.strdisplaywidth(name) - 2)
+  if #meta > 0 then
+    head[2] = { "  ", "HuddleQuote" }
+    for i = 1, #meta - 1 do
+      head[#head + 1] = { meta[i][1], "HuddleQuote" }
+    end
+  end
+  local rows = { head }
+  for _, text in ipairs(blk.recalled and { "(recalled)" } or excerpt_of(blk, room)) do
+    rows[#rows + 1] = { { text, "HuddleQuote" } }
+  end
+  local widest = 0
+  for _, row in ipairs(rows) do
+    widest = math.max(widest, M.chunks_width(row))
+  end
+  local out = {}
+  for _, row in ipairs(rows) do
+    local line = { { "▎ ", rail }, { "▍", author .. "Quote" }, { " ", "HuddleQuote" } }
+    vim.list_extend(line, row)
+    line[#line + 1] = { (" "):rep(widest - M.chunks_width(row) + 1), "HuddleQuote" }
+    out[#out + 1] = line
+  end
+  out[#out + 1] = { { "▎", rail } }
+  return out
+end
+
 ---@param session huddle.Session
 ---@param opts? huddle.TranscriptOpts
 ---@return string[], huddle.Highlight[], huddle.BlockRange[], huddle.AnimTarget[], huddle.Decoration[], huddle.TranscriptExtra
@@ -636,7 +841,7 @@ function M.build_transcript(session, opts)
   local ranges = {}
   local anim_targets = {}
   local decor = {}
-  local titles, rails, texts = {}, {}, {}
+  local titles, rails, margins, right_cols, texts = {}, {}, {}, {}, {}
 
   local max_lines = config.options.max_tool_output_lines
   local max_chars = config.options.max_tool_output_chars
@@ -751,12 +956,21 @@ function M.build_transcript(session, opts)
   -- The avatar is drawn over "## ". The buffer keeps the Markdown heading, so searching and copying still work.
   ---@param provider? string nil for the user
   ---@param name? string name of the agent; the provider is shown after it if it does not say it
+  ---@param plain_header? boolean draw without a tinted row background or left avatar (right-aligned bubble header)
   ---@return integer width of the avatar and the text
-  local function title_hl(row, text, group, provider, name)
+  local function title_hl(row, text, group, provider, name, plain_header)
     local width_used = 6 + vim.fn.strdisplaywidth(text) - 3
-    hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = group .. "Line" }
+    if not plain_header then
+      hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = group .. "Line", behind = provider == nil }
+    end
     hls[#hls + 1] = { row = row, col_start = 0, col_end = #text, hl_group = group, priority = 200 }
-    decor[#decor + 1] = { row = row, col = 0, virt_text = { { avatar(provider), group .. "Avatar" } }, virt_text_pos = "overlay", priority = 210 }
+    decor[#decor + 1] = {
+      row = row,
+      col = 0,
+      virt_text = { plain_header and { "   " } or { avatar(provider), group .. "Avatar" } },
+      virt_text_pos = "overlay",
+      priority = 210,
+    }
     decor[#decor + 1] = { row = row, col = 3, virt_text = { { " " } }, virt_text_pos = "inline", hl_mode = "combine" }
     if name and provider and name ~= provider and not vim.startswith(name, provider .. "#") then
       decor[#decor + 1] = {
@@ -831,15 +1045,13 @@ function M.build_transcript(session, opts)
         parts[#parts + 1] = { "live", "HuddleThinking", drop = 1 }
       elseif blk.hidden and turn.outcome and turn.outcome ~= "done" then
         parts[#parts + 1] = { turn.outcome, (turn.outcome == "failed" or turn.outcome == "dropped") and "HuddleError" or "HuddleMuted" }
-      elseif blk.hidden and turn.took then
-        parts[#parts + 1] = { turn.took, drop = 2 }
       end
-      local spent = blk.status ~= "running" and util.usage_label(turn.usage) or ""
-      if spent ~= "" then
-        parts[#parts + 1] = { spent, drop = 4 }
-      end
-      if blk.hidden and blk.files then
-        parts[#parts + 1] = { string.format("%d file%s", #blk.files, #blk.files == 1 and "" or "s"), drop = 1 }
+      if not blk.hidden and blk.status ~= "running" then
+        -- An answer has this below its text.
+        local spent = util.usage_label(turn.usage)
+        if spent ~= "" then
+          parts[#parts + 1] = { spent, drop = 4 }
+        end
       end
       if blk.pinned then
         parts[#parts + 1] = { "pinned", "HuddlePermission" }
@@ -858,14 +1070,23 @@ function M.build_transcript(session, opts)
         meta = join_meta(parts, room),
         room = room,
       }
+      local question = session.question_of and session.question_of[turn.id]
+      if question then
+        local by = question.block.by
+        decor[#decor + 1] = {
+          row = title_row,
+          col = 0,
+          virt_lines = quote_card(question, width, agent_group(speaker), by and agent_group(by) or "HuddleUser"),
+        }
+      end
       assistant_header_shown = true
       prev_kind = "user"
     end
     prev_turn = turn
     local start_row = #lines
     local anchor_row = nil
-    local quote_row, quote_end = nil, nil
 
+    local is_user_bubble = false
     if blk.kind == "user" then
       assistant_header_shown = false
       if prev_kind ~= nil then
@@ -879,8 +1100,13 @@ function M.build_transcript(session, opts)
         dropped = " (mid-turn, not applied)",
       })[blk.steer]
       title_row = hdr_row
-      lines[#lines + 1] = "## You" .. (steer_label or "") .. (blk.recalled and " (recalled)" or blk.edited and " (edited)" or blk.is_reply and " (reply)" or "")
-      local used = title_hl(hdr_row, lines[hdr_row + 1], blk.recalled and "HuddleRecalled" or "HuddleUser")
+      -- The lead of a `/delegate` writes messages for the user. They look like those of an agent.
+      local sender = "## " .. (blk.by or "You")
+      lines[#lines + 1] = sender .. (steer_label or "") .. (blk.recalled and " (recalled)" or blk.edited and " (edited)" or blk.is_reply and " (reply)" or "")
+      is_user_bubble = not blk.by and config.options.user_align == "right" and not (opts and opts.full_width) and width >= MIN_BUBBLE_WINDOW
+      local user_group = blk.recalled and "HuddleRecalled" or blk.by and agent_group(blk.by) or "HuddleUser"
+      local by_provider = blk.by and ((session.topics or {})[blk.by] or { provider = "agent" }).provider or nil
+      local used = title_hl(hdr_row, lines[hdr_row + 1], user_group, by_provider, nil, is_user_bubble)
       local mark = blk.recalled and " · recalled" or blk.edited and " · edited" or blk.is_reply and " · reply"
       if mark then
         local to = #lines[hdr_row + 1]
@@ -898,7 +1124,7 @@ function M.build_transcript(session, opts)
           if #blk.to > 3 then
             route[#route + 1] = { " +" .. #blk.to - 3, "HuddleMeta" }
           end
-          decor[#decor + 1] = { row = hdr_row, col = #"## You", virt_text = route, virt_text_pos = "inline", hl_mode = "combine" }
+          decor[#decor + 1] = { row = hdr_row, col = #sender, virt_text = route, virt_text_pos = "inline", hl_mode = "combine" }
           used = used + M.chunks_width(route)
         else
           parts[#parts + 1] = { "note", drop = 1 }
@@ -906,7 +1132,7 @@ function M.build_transcript(session, opts)
       end
       if blk.workflow then
         local route = { { "  → ", "HuddleMeta" }, { "/" .. blk.workflow, "HuddlePath" } }
-        decor[#decor + 1] = { row = hdr_row, col = #"## You", virt_text = route, virt_text_pos = "inline", hl_mode = "combine" }
+        decor[#decor + 1] = { row = hdr_row, col = #sender, virt_text = route, virt_text_pos = "inline", hl_mode = "combine" }
         used = used + M.chunks_width(route)
       end
       if blk.pinned and not blk.recalled then
@@ -926,48 +1152,80 @@ function M.build_transcript(session, opts)
         push_text(lines, blk.text or "", true)
         texts[#texts + 1] = { row = hdr_row + 1, lines = vim.list_slice(lines, hdr_row + 2) }
       end
-      local room = width - used - 1
-      titles[#titles + 1] = { row = hdr_row, last_row = #lines - 1, block_id = blk.id, meta = join_meta(parts, room), room = room }
-      for row = hdr_row + 1, #lines - 1 do
+      local stop = nil
+      if is_user_bubble then
+        -- Header sits cleanly above the bubble at the right edge; avatar follows the name.
+        local header_tail = (used - RAIL_WIDTH) + AVATAR_WIDTH
+        local pad_hdr = math.max(0, width - 1 - header_tail)
+        if pad_hdr > 0 then
+          decor[#decor + 1] = {
+            row = hdr_row,
+            col = 0,
+            virt_text = { { (" "):rep(pad_hdr), "HuddleMargin" } },
+            virt_text_pos = "inline",
+            hl_mode = "replace",
+            priority = 100,
+          }
+        end
+        decor[#decor + 1] = {
+          row = hdr_row,
+          col = #lines[hdr_row + 1],
+          virt_text = { { " " }, { avatar(nil), user_group .. "Avatar" } },
+          virt_text_pos = "inline",
+          hl_mode = "combine",
+          priority = 5000,
+        }
+        stop = math.max(0, pad_hdr + 3)
+        if not blk.recalled and #lines - 1 > hdr_row then
+          local bubble = bubble_of(blk, vim.list_slice(lines, hdr_row + 2), width, opts and opts.tabstop or 8)
+          local margin = bubble.margin
+          local right_col = width - 2
+          for row = hdr_row + 1, #lines - 1 do
+            margins[row], right_cols[row] = margin, right_col
+          end
+          decor[#decor + 1] = {
+            row = hdr_row + 1,
+            col = 0,
+            virt_lines = { {
+              { (" "):rep(margin), "HuddleMargin" },
+              { "╭" .. ("─"):rep(bubble.inner) .. "╮", "HuddleUserBorder" },
+              { " ", "HuddleMargin" },
+            } },
+            virt_lines_above = true,
+          }
+          decor[#decor + 1] = {
+            row = #lines - 1,
+            col = 0,
+            virt_lines = { {
+              { (" "):rep(margin), "HuddleMargin" },
+              { "╰" .. ("─"):rep(bubble.inner) .. "╯", "HuddleUserBorder" },
+              { " ", "HuddleMargin" },
+            } },
+          }
+          local sb_w = vim.fn.strdisplaywidth(M.SHOWBREAK)
+          for i, breaks in pairs(bubble.breaks) do
+            for _, at in ipairs(breaks) do
+              -- Neovim continues a line at the left of the window, so fill this row and indent the next one.
+              decor[#decor + 1] = {
+                row = hdr_row + i,
+                col = at.col,
+                virt_text = {
+                  { (" "):rep(at.fill), "HuddleUserLine" },
+                  { (" "):rep(margin - sb_w), "HuddleMargin" },
+                  { (" "):rep(BUBBLE_LEFT), "HuddleUserLine" },
+                },
+                virt_text_pos = "inline",
+                hl_mode = "replace",
+              }
+            end
+          end
+        end
+      end
+      local room = stop or width - used - 1
+      titles[#titles + 1] = { row = hdr_row, last_row = #lines - 1, block_id = blk.id, meta = join_meta(parts, room), room = room, stop = stop }
+      for row = hdr_row + 1, blk.by and hdr_row or #lines - 1 do
         hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "HuddleUserLine", behind = true }
       end
-    elseif blk.kind == "ack" then
-      assistant_header_shown = false
-      if prev_kind ~= nil then
-        lines[#lines + 1] = ""
-        start_row = #lines
-      end
-      local hdr_row = #lines
-      title_row = hdr_row
-      local ack_speaker = blk.from or "bot"
-      local ack_topic = channel and channel.topics and channel.topics[ack_speaker]
-      local ack_provider = ack_topic and ack_topic.provider or blk.provider or "agent"
-      local ack_head = "## " .. ack_speaker
-      local ack_ref = blk.ack_id and ("#a" .. blk.ack_id) or nil
-      local line = ack_head .. (ack_ref and (" · " .. ack_ref) or "")
-      lines[#lines + 1] = line
-      local used = title_hl(hdr_row, ack_head, agent_group(ack_speaker), ack_provider, blk.provider and ack_speaker)
-      if #line > #ack_head then
-        replace_text(hdr_row, #ack_head, #line, {})
-      end
-      decor[#decor + 1] = {
-        row = hdr_row,
-        col = #ack_head,
-        virt_text = { { " BOT", "HuddleMeta" } },
-        virt_text_pos = "inline",
-        hl_mode = "combine",
-      }
-      used = used + 4
-      local parts = {}
-      if ack_ref then
-        parts[#parts + 1] = { ack_ref }
-      end
-      if blk.time then
-        parts[#parts + 1] = { clock(blk.time), drop = 2 }
-      end
-      push_text(lines, blk.text or "", true)
-      local room = width - used - 1
-      titles[#titles + 1] = { row = hdr_row, last_row = #lines - 1, block_id = blk.id, meta = join_meta(parts, room), room = room }
     elseif blk.kind == "assistant" or blk.kind == "thought" or blk.kind == "tool_call" or blk.kind == "plan" then
       if not assistant_header_shown then
         assistant_header_shown = true
@@ -984,29 +1242,28 @@ function M.build_transcript(session, opts)
         start_row = #lines
       end
       if blk.kind == "assistant" then
-        if not blk.parent_id and turn and turn.result and turn.result.reply_to_ack then
-          local request = channel and channel.message_by_uid and channel:message_by_uid(turn.result.reply_to) or nil
-          if request then
-            local preview = request.recalled and "" or vim.trim((channel.public_text(request) or ""):gsub("%s+", " "))
-            local zh = preview:find("[\228-\233][\128-\191][\128-\191]") ~= nil
-            quote_row = #lines
-            lines[#lines + 1] = zh and "┌ 回复你" or "┌ Reply to you"
-            if preview ~= "" then
-              local cut, was_cut = util.truncate_chars(preview, math.max(20, width - 8))
-              lines[#lines + 1] = "│ " .. (was_cut and (cut .. "...") or cut)
-            end
-            lines[#lines + 1] = "└"
-            quote_end = #lines - 1
-            for row = quote_row, quote_end do
-              hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
-            end
-            lines[#lines + 1] = ""
-          end
-        end
         local row = #lines
         push_text(lines, blk.text or "", true)
         if not blk.parent_id then
           texts[#texts + 1] = { row = row, lines = vim.list_slice(lines, row + 1) }
+        end
+        if turn and turn.state == "over" and turn.outcome == "done" then
+          local parts = {}
+          if turn.took then
+            parts[#parts + 1] = { turn.took, drop = 2 }
+          end
+          if turn.files and #turn.files > 0 then
+            parts[#parts + 1] = { string.format("%d file%s", #turn.files, #turn.files == 1 and "" or "s"), drop = 1 }
+          end
+          local spent = util.usage_label(turn.usage)
+          if spent ~= "" then
+            parts[#parts + 1] = { spent, drop = 3 }
+          end
+          if #parts > 0 then
+            local rail = agent_group(speaker)
+            local footer = vim.list_extend({ { "▎ ", rail } }, join_meta(parts, width - RAIL_WIDTH))
+            decor[#decor + 1] = { row = #lines - 1, col = 0, virt_lines = { { { "▎", rail } }, footer } }
+          end
         end
       elseif blk.kind == "thought" then
         local tlines = util.split_lines(blk.text or "")
@@ -1228,7 +1485,7 @@ function M.build_transcript(session, opts)
             for oi, opt in ipairs(q.options or {}) do
               local r = #lines
               local desc = (type(opt.description) == "string" and opt.description ~= "") and (" — " .. opt.description) or ""
-              push_line(lines, string.format("  [%d] %s%s", oi, tostring(opt.label or opt.name or (opt.value ~= nil and opt.value or "")), desc))
+              push_line(lines, string.format("  [%d] %s%s", oi, tostring(opt.label or opt.name or (opt.value == nil and "" or opt.value)), desc))
               hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddlePermission" }
             end
           end
@@ -1349,9 +1606,9 @@ function M.build_transcript(session, opts)
       start_row = #lines
       local arrow = blk.expanded and "▾" or "▸"
       lines[#lines + 1] = arrow .. " " .. blk.text
-      hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #lines[start_row + 1], hl_group = "HuddleTitle" }
+      hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #lines[start_row + 1], hl_group = blk.level == "error" and "HuddleError" or "HuddleTitle" }
       if km.toggle_block then
-        local hint = M.key_label(km.toggle_block) .. (blk.expanded and " fold" or blk.is_message and " show all answers" or " show all messages")
+        local hint = M.key_label(km.toggle_block) .. (blk.expanded and " fold" or blk.goal_card and " show rounds" or blk.is_message and " show all answers" or " show all messages")
         titles[#titles + 1] = { row = start_row, last_row = start_row, block_id = blk.id, meta = { { hint .. " ", "HuddleMeta" } }, room = width - vim.fn.strdisplaywidth(lines[start_row + 1]) - 3 }
       end
     elseif blk.kind == "step" then
@@ -1475,17 +1732,15 @@ function M.build_transcript(session, opts)
 
     local owner, rail = nil, nil
     if blk.kind == "user" then
-      owner, rail = blk, blk.recalled and "HuddleRecalled" or "HuddleUser"
-    elseif blk.kind == "ack" then
-      owner, rail = blk, agent_group(blk.from or "bot")
+      owner, rail = blk, blk.recalled and "HuddleRecalled" or blk.by and agent_group(blk.by) or "HuddleUser"
     elseif blk.kind == "workflow" or blk.kind == "step" then
       owner, rail = "workflow", "HuddleSeparator"
     elseif turn or (blk.kind ~= "notice" and blk.kind ~= "status") then
       owner, rail = turn or "assistant", agent_group(speaker)
     end
     for row = first_row, #lines - 1 do
-      -- The empty line between two messages belongs to neither.
-      if rail and not (row == first_row and lines[row + 1] == "" and owner ~= prev_owner) then
+      -- The empty line between two messages belongs to neither; right-aligned bubble headers sit above the bubble without a rail.
+      if rail and not (is_user_bubble and row == title_row) and not (row == first_row and lines[row + 1] == "" and owner ~= prev_owner) then
         rails[row] = rail
       end
     end
@@ -1504,9 +1759,6 @@ function M.build_transcript(session, opts)
       anchor_row = anchor_row or start_row,
       title_row = title_row,
       step = step ~= nil or nil,
-      ack_id = blk.ack_id,
-      quote_row = quote_row,
-      quote_end = quote_end,
     }
     if not blk.hidden then
       prev_kind = blk.kind
@@ -1544,7 +1796,7 @@ function M.build_transcript(session, opts)
     end
   end
 
-  return lines, hls, ranges, anim_targets, decor, { titles = titles, rails = rails, agent_groups = agent_groups }
+  return lines, hls, ranges, anim_targets, decor, { titles = titles, rails = rails, margins = margins, right_cols = right_cols, agent_groups = agent_groups }
 end
 
 ---@param text string
@@ -1841,25 +2093,50 @@ local function luminance(c)
   return sum
 end
 
+---@param c1 integer
+---@param c2 integer
+---@return number
+local function contrast_rgb(c1, c2)
+  local a, b = luminance(c1), luminance(c2)
+  return (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05)
+end
+
 ---Move a color towards the text color until it is easy to read on the background.
 ---@param fg integer
 ---@param bg integer
 ---@param text_fg integer
 ---@return integer
 local function readable_rgb(fg, bg, text_fg)
-  local function contrast(color)
-    local a, b = luminance(color), luminance(bg)
-    return (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05)
-  end
   -- If the text itself has little contrast, asking for more would make all colors the same.
-  local enough = math.min(6, contrast(text_fg) * 0.7)
+  local enough = math.min(6, contrast_rgb(text_fg, bg) * 0.7)
   for step = 0, 10 do
     local color = blend_rgb(fg, text_fg, step / 10)
-    if contrast(color) >= enough then
+    if contrast_rgb(color, bg) >= enough then
       return color
     end
   end
   return text_fg
+end
+
+---Blend `fg` into `bg`, raising the mix until the surface stands out from `bg`.
+---@param bg integer
+---@param fg integer
+---@param tint number minimum mix
+---@param min_contrast number target contrast against `bg`
+---@return integer
+local function surface_rgb(bg, fg, tint, min_contrast)
+  local color = blend_rgb(bg, fg, tint)
+  if contrast_rgb(color, bg) >= min_contrast then
+    return color
+  end
+  for step = 1, 20 do
+    local mix = tint + (0.45 - tint) * (step / 20)
+    color = blend_rgb(bg, fg, mix)
+    if contrast_rgb(color, bg) >= min_contrast then
+      return color
+    end
+  end
+  return color
 end
 
 ---Define the groups of the user and the agents from colors of the color scheme: `<name>` for the title text, and
@@ -1883,7 +2160,16 @@ local function set_speaker_highlights()
     })
   end
 
-  local function define(name, source, tint)
+  local quote_bg = blend_rgb(bg, text_fg, 0.07)
+  local muted = vim.api.nvim_get_hl(0, { name = "Comment", link = false })
+  vim.api.nvim_set_hl(0, "HuddleQuote", {
+    fg = muted.fg and readable_rgb(muted.fg, quote_bg, text_fg) or nil,
+    bg = quote_bg,
+    ctermfg = muted.ctermfg,
+    default = true,
+  })
+
+  local function define(name, source, tint, min_contrast)
     local hl = vim.api.nvim_get_hl(0, { name = source, link = false })
     local fg = hl.fg and readable_rgb(hl.fg, bg, text_fg) or nil
     vim.api.nvim_set_hl(0, name, { fg = fg, ctermfg = hl.ctermfg, bold = true, cterm = { bold = true }, default = true })
@@ -1899,7 +2185,9 @@ local function set_speaker_highlights()
       default = true,
     })
     chip(name .. "Mention", title.fg, 0.16, true)
-    vim.api.nvim_set_hl(0, name .. "Line", { bg = fg and blend_rgb(bg, fg, tint) or nil, default = true })
+    local line_bg = fg and (min_contrast and surface_rgb(bg, fg, tint, min_contrast) or blend_rgb(bg, fg, tint)) or nil
+    vim.api.nvim_set_hl(0, name .. "Line", { bg = line_bg, default = true })
+    vim.api.nvim_set_hl(0, name .. "Quote", { fg = title.fg, bg = quote_bg, ctermfg = title.ctermfg, bold = true, cterm = { bold = true }, default = true })
   end
 
   for name, source in pairs({ HuddleRef = "Directory", HuddleUnread = "DiagnosticInfo", HuddleDep = "DiagnosticWarn", HuddleCmd = "Keyword" }) do
@@ -1908,8 +2196,21 @@ local function set_speaker_highlights()
   end
   chip("HuddleMention", text_fg, 0.12, true)
 
-  define("HuddleUser", "HuddleRoleUser", 0.08)
+  define("HuddleUser", "HuddleRoleUser", 0.08, 1.3)
   define("HuddleRecalled", "Comment", 0)
+
+  local user_hl = vim.api.nvim_get_hl(0, { name = "HuddleUser", link = false })
+  local border_fg = user_hl.fg and surface_rgb(bg, user_hl.fg, 0.35, 2.2) or nil
+  vim.api.nvim_set_hl(0, "HuddleUserBorder", { fg = border_fg, ctermfg = user_hl.ctermfg, default = true })
+
+  local comment = vim.api.nvim_get_hl(0, { name = "Comment", link = false })
+  local user_bg = vim.api.nvim_get_hl(0, { name = "HuddleUserLine", link = false }).bg or bg
+  local hint_fg = comment.fg and readable_rgb(comment.fg, user_bg, text_fg) or nil
+  if hint_fg or comment.ctermfg then
+    vim.api.nvim_set_hl(0, "HuddleActionHint", { fg = hint_fg, ctermfg = comment.ctermfg, default = true })
+  else
+    vim.api.nvim_set_hl(0, "HuddleActionHint", { link = "Comment", default = true })
+  end
 
   local used = { resolve_hl_fg("HuddleRoleUser") }
   local distinct, rest = {}, {}
@@ -1945,6 +2246,7 @@ end
 function M.setup_highlights()
   local defs = {
     HuddleTitle = { link = "Title" },
+    HuddleMargin = { link = "Normal" },
     HuddleRoleUser = { link = "Function" },
     HuddleRoleAssistant = { link = "Keyword" },
     HuddleThought = { link = "Comment" },
@@ -1960,7 +2262,6 @@ function M.setup_highlights()
     HuddleError = { link = "DiagnosticError" },
     HuddleMuted = { link = "Comment" },
     HuddleMeta = { link = "Comment" },
-    HuddleActionHint = { link = "Comment" },
     HuddleCardBorder = { link = "DiagnosticWarn" },
     HuddleComposerEdit = { link = "DiagnosticWarn" },
     HuddleSeparator = { link = "NonText" },

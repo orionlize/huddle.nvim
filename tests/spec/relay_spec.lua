@@ -13,6 +13,55 @@ local function submit(view, text)
   view:submit()
 end
 
+local function pending_draft(target, origin)
+  local message = "Handoff draft is being written " .. origin
+  target:render_now()
+  assert_true(target:get_prompt_text() == "", "the draft is still pending")
+  assert_true(buf_text(target.buf):find(message, 1, true), buf_text(target.buf))
+  assert_true(vim.iter(target.session.blocks):any(function(block)
+    return block.kind == "notice" and block.level == "info" and block.text == message
+  end), message)
+end
+
+run_test("handoff from a channel or its log identifies the writer before the draft arrives", function()
+  t.with_group(function(h)
+    h.say("/add mock_claude:writer")
+    h.say("@writer start")
+    h.wait_prompt("writer", 1)
+    local task = h.running("writer")
+    h.done("writer", "ready")
+    local origin = "by writer in #" .. h.g.channel
+    local function destination(source)
+      wait_for(function() return vim.api.nvim_get_current_buf() ~= source.buf end, 1000, "handoff target")
+      local dst = require("huddle.view").get(vim.api.nvim_get_current_buf())
+      table.insert(h.views, dst)
+      pending_draft(dst, origin)
+      return dst
+    end
+
+    h.say("/handoff next @writer prepare @mock_codex")
+    h.wait_prompt("writer", 2)
+    local channel = destination(h.v)
+    assert_true(channel.session.channel == "next")
+    h.done("writer", "<handoff>channel draft</handoff>")
+    wait_for(function() return channel:get_prompt_text() == "/add mock_codex\nchannel draft" end, 1000, "channel draft")
+    assert_true(#channel.session.messages == 0)
+
+    vim.api.nvim_set_current_buf(h.v.buf)
+    h.v:open_log(task)
+    local log = require("huddle.view").get(vim.api.nvim_get_current_buf())
+    submit(log, "/handoff mock_codex continue")
+    h.wait_prompt("writer", 3)
+    local chat = destination(log)
+    assert_true(not chat._group and chat.session.provider_name == "mock_codex")
+    h.done("writer", "<handoff>log draft</handoff>")
+    wait_for(function() return chat:get_prompt_text() == "log draft" end, 1000, "log draft")
+    for _, block in ipairs(chat.session.blocks) do
+      assert_true(block.kind ~= "user", "the log draft stays unsent")
+    end
+  end)
+end)
+
 ---Send a `/handoff` and wait for the new chat.
 local function handoff(src, args)
   submit(src, "/handoff " .. args)
@@ -134,12 +183,7 @@ run_test("review sends the last exchange to a restricted reviewer", function()
   end
 end)
 
-run_test("messages sent mid-turn reach the agent and the turn ends once", function()
-  local config = require("huddle.config")
-  config.options.providers.mock_claude_steer = {
-    adapter = "claude",
-    cmd = { "python3", "-u", mock_cli, "claude", "--replay-user-messages" },
-  }
+local function check_steering()
   local function hold(provider, trigger)
     local v = bc.open({ provider = provider })
     wait_for(function() return v.session.state == "idle" end, 5000, provider .. " ready")
@@ -225,7 +269,46 @@ run_test("messages sent mid-turn reach the agent and the turn ends once", functi
   type_and_send(v, "extra")
   assert_true(v:get_prompt_text() == "extra", "refused message should stay in the prompt")
   vim.api.nvim_buf_delete(v.buf, { force = true })
+end
+
+run_test("messages sent mid-turn reach the agent and the turn ends once", function()
+  local config = require("huddle.config")
+  local provider = {
+    adapter = "claude",
+    cmd = { "python3", "-u", mock_cli, "claude", "--replay-user-messages" },
+  }
+  t.with_stubs(config.options.providers, { mock_claude_steer = provider }, check_steering)
 end)
+
+---All quickfix lists, and which one is shown.
+local function quickfix_lists()
+  local lists = { nr = vim.fn.getqflist({ nr = 0 }).nr }
+  for nr = 1, vim.fn.getqflist({ nr = "$" }).nr do
+    local list = vim.fn.getqflist({ nr = nr, title = 1, items = 1, idx = 0, context = 1 })
+    lists[nr] = { title = list.title, items = list.items, idx = list.idx, context = list.context }
+  end
+  return lists
+end
+
+local function set_quickfix_lists(lists)
+  vim.fn.setqflist({}, "f")
+  for _, list in ipairs(lists) do
+    vim.fn.setqflist({}, " ", list)
+  end
+  if lists.nr > 0 then
+    vim.cmd("silent " .. lists.nr .. "chistory")
+  end
+end
+
+---Run fn without quickfix lists, and bring back those that were there, which other tests share.
+local function with_quickfix(fn)
+  local lists = quickfix_lists()
+  vim.fn.setqflist({}, "f")
+  local ok, err = pcall(fn)
+  vim.cmd("cclose")
+  set_quickfix_lists(lists)
+  assert_true(ok, tostring(err))
+end
 
 run_test("turns end with the edited files, which open in quickfix", function()
   local dir = vim.fn.tempname()
@@ -267,7 +350,7 @@ run_test("turns end with the edited files, which open in quickfix", function()
     content = { { type = "diff", path = "turn diff", diff = "@@ -1 +1 @@\n-a\n+b\n" } } })
   finish(nil, { stop_reason = "end_turn" })
 
-  local ok, err = pcall(function()
+  local ok, err = pcall(with_quickfix, function()
     local text = buf_text(v.buf)
     for _, want in ipairs({ "Edited 3 files", "clean.txt  +3 -2", "dirty.txt  +0 -1  (this file has unsaved", "new.txt  written" }) do
       assert_true(text:find(want, 1, true) ~= nil, "missing " .. want .. "\n" .. text)
@@ -309,4 +392,350 @@ run_test("turns end with the edited files, which open in quickfix", function()
   vim.api.nvim_buf_delete(dirty, { force = true })
   vim.fn.delete(dir, "rf")
   assert_true(ok, tostring(err))
+end)
+
+run_test("the list of edited files is that of the turn at the cursor, or else of the last one", function()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  dir = vim.uv.fs_realpath(dir)
+  local v = bc.open({ provider = "mock_codex", cwd = dir })
+  wait_for(function() return v.session:is_started() end, 5000, "ready")
+  local s, finish = v.session, nil
+  s.driver.send_prompt = function(_, _, cb) finish = cb end
+  local function turn(name)
+    assert_true(s:send_prompt("turn " .. name))
+    s:_on_event({ type = "assistant_delta", text = "answer " .. name })
+    if name ~= "none" then
+      vim.fn.writefile({ "x" }, dir .. "/" .. name)
+      s:_on_event({ type = "tool_call", id = name, title = "Edit " .. name, tool_kind = "edit", status = "completed",
+        content = { { type = "diff", path = name, file = dir .. "/" .. name, whole = true, oldText = "", newText = "x\n" } } })
+    end
+    finish(nil, { stop_reason = "end_turn" })
+  end
+  local win = vim.api.nvim_get_current_win()
+  local ok, err = pcall(with_quickfix, function()
+    for _, name in ipairs({ "one", "none", "two" }) do turn(name) end
+    v:render_now()
+    local function listed(pattern)
+      vim.fn.cursor(1, 1)
+      assert_true(vim.fn.search(pattern, "cW") > 0, pattern .. "\n" .. buf_text(v.buf))
+      vim.api.nvim_feedkeys(vim.keycode("<localleader>f"), "xt", false)
+      local names = vim.tbl_map(function(i) return vim.fs.basename(vim.api.nvim_buf_get_name(i.bufnr)) end, vim.fn.getqflist())
+      assert_true(vim.fn.getqflist({ nr = "$" }).nr == 1, "each key press makes one list")
+      vim.fn.setqflist({}, "f")
+      vim.cmd("cclose")
+      vim.api.nvim_set_current_win(win)
+      return table.concat(names, " ")
+    end
+    for pattern, want in pairs({
+      ["^  one  written"] = "one", ["^turn one"] = "one", ["^answer one"] = "one", ["Edit one"] = "one",
+      ["^  two  written"] = "two", ["^answer two"] = "two",
+      -- This one has no files.
+      ["^answer none"] = "two",
+    }) do
+      local got = listed(pattern)
+      assert_true(got == want, pattern .. " lists " .. got)
+    end
+  end)
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+  vim.fn.delete(dir, "rf")
+  assert_true(ok, tostring(err))
+end)
+
+run_test("quickfix lists that were there before a test are there after it", function()
+  with_quickfix(function()
+    for i = 1, 3 do
+      vim.fn.setqflist({}, " ", { title = "mine " .. i, items = { { text = "a" .. i }, { text = "b" .. i } }, idx = 2 })
+    end
+    vim.cmd("silent colder")
+    local before = quickfix_lists()
+    assert_true(#before == 3 and before.nr == 2 and before[1].title == "mine 1", vim.inspect(before))
+    local ok, err = pcall(with_quickfix, function()
+      assert_true(#quickfix_lists() == 0, "starts without lists")
+      for _ = 1, 12 do vim.fn.setqflist({ { text = "other" } }, " ") end
+      error("failed", 0)
+    end)
+    assert_true(not ok and tostring(err):find("failed", 1, true), "errors are passed on")
+    assert_true(vim.deep_equal(quickfix_lists(), before), vim.inspect(quickfix_lists()))
+  end)
+end)
+
+run_test("relay: closed target buffer warns safely; channel_handoff and chat_handoff guard invalid targets", function()
+  local relay = require("huddle.relay")
+  local util = require("huddle.util")
+  local config = require("huddle.config")
+  local providers = require("huddle.providers")
+
+  -- 1. start_handoff when target chat is closed before draft finishes notifies WARN without error
+  local src = bc.open({ provider = "mock_claude" })
+  wait_for(function() return src.session.state == "idle" end, 5000, "source ready")
+  src.session:send_prompt("hello")
+  wait_for(function() return not src.session:is_busy() end, 5000, "source answered")
+
+  local finish_draft
+  local orig_send = src.session.driver.send_prompt
+  src.session.driver.send_prompt = function(_, _, cb) finish_draft = cb end
+  local notes = {}
+  t.with_stubs(util, { notify = function(msg, lvl) notes[#notes + 1] = { msg = msg, lvl = lvl } end }, function()
+    local ok, err = relay.chat_handoff(src, "mock_codex ship it")
+    assert_true(ok and err == nil, tostring(err))
+    wait_for(function() return vim.api.nvim_get_current_buf() ~= src.buf and finish_draft ~= nil end, 3000, "target opened")
+    pending_draft(require("huddle.view").get(vim.api.nvim_get_current_buf()), "in " .. vim.api.nvim_buf_get_name(src.buf))
+    vim.api.nvim_buf_delete(vim.api.nvim_get_current_buf(), { force = true })
+    src.session:_on_event({ type = "assistant_delta", text = "<handoff>DRAFT</handoff>" })
+    finish_draft(nil, { stop_reason = "end_turn" })
+  end)
+  src.session.driver.send_prompt = orig_send
+  assert_true(vim.iter(notes):any(function(n) return n.msg:find("handoff chat was closed", 1, true) ~= nil and n.lvl == vim.log.levels.WARN end), vim.inspect(notes))
+
+  -- 2. chat_handoff guards removed/workflow_bot log and unresolvable provider
+  local ok1, err1 = relay.chat_handoff({ _log_of = true, session = { removed = true, group_name = "dev" } }, "go")
+  assert_true(not ok1 and err1:find("was removed", 1, true) ~= nil, tostring(err1))
+  local ok2, err2 = relay.chat_handoff({ _log_of = true, session = { workflow_bot = true, group_name = "reviewer" } }, "go")
+  assert_true(not ok2 and err2:find("internal workflow agent", 1, true) ~= nil, tostring(err2))
+  t.with_stubs(providers, { resolve = function() return nil, "binary missing" end }, function()
+    local ok3, err3 = relay.chat_handoff(src, "mock_codex go")
+    assert_true(not ok3 and err3 == "binary missing", tostring(err3))
+  end)
+  vim.api.nvim_buf_delete(src.buf, { force = true })
+
+  -- 3. channel_handoff guards removed writer, unconfigured provider, and takes_only_replies mention
+  t.with_group(function(h)
+    h.say("/add mock_claude:dev one")
+    h.wait_prompt("dev", 1)
+    h.done("dev", "ANS")
+
+    -- Writer whose provider is no longer configured
+    local orig_prov = config.options.providers.mock_claude
+    config.options.providers.mock_claude = nil
+    local ok_p, err_p = relay.channel_handoff(h.v, "next check it")
+    config.options.providers.mock_claude = orig_prov
+    assert_true(not ok_p and err_p:find("provider is not configured", 1, true) ~= nil, tostring(err_p))
+
+    -- Mentioning an agent that takes only replies
+    h.g.topics.dev.options = { worker = true }
+    local ok_w, err_w = relay.channel_handoff(h.v, "next @dev check it")
+    h.g.topics.dev.options = nil
+    assert_true(not ok_w and err_w and err_w:find("reply", 1, true) ~= nil, tostring(err_w))
+
+    -- Removed writer returned by topic_at_cursor
+    h.say("/remove dev")
+    t.with_stubs(h.v, { topic_at_cursor = function() return "dev" end }, function()
+      local ok_r, err_r = relay.channel_handoff(h.v, "next check it")
+      assert_true(not ok_r and err_r:find("was removed", 1, true) ~= nil, tostring(err_r))
+    end)
+  end)
+end)
+
+run_test("relay.review: handles unknown provider, 0/1 fallback providers, and includes only applied steers", function()
+  local relay = require("huddle.relay")
+  local util = require("huddle.util")
+  local config = require("huddle.config")
+  local providers = require("huddle.providers")
+  local views = require("huddle.view")
+
+  local src = bc.open({ provider = "mock_claude" })
+  wait_for(function() return src.session.state == "idle" end, 5000, "source ready")
+  src.session:send_prompt("initial ask")
+  wait_for(function() return not src.session:is_busy() end, 5000, "source answered")
+
+  -- Inject applied, waiting, and dropped steer blocks after the user message
+  table.insert(src.session.blocks, 2, { id = "s1", kind = "user", text = "APPLIED_STEER", steer = "applied" })
+  table.insert(src.session.blocks, 3, { id = "s2", kind = "user", text = "DROPPED_STEER", steer = "dropped" })
+  table.insert(src.session.blocks, 4, { id = "s3", kind = "user", text = "WAITING_STEER", steer = "waiting" })
+
+  local notes = {}
+  local saved_rp = config.options.review_provider
+  local ok, err = pcall(function()
+    t.with_stubs(util, { notify = function(msg, lvl) notes[#notes + 1] = { msg = msg, lvl = lvl } end }, function()
+      -- 1. Unknown review_provider -> ERROR notice
+      config.options.review_provider = "nonexistent_provider"
+      relay.review()
+      assert_true(notes[#notes].lvl == vim.log.levels.ERROR and notes[#notes].msg:find("unknown provider", 1, true) ~= nil, vim.inspect(notes[#notes]))
+
+      -- 2. review_provider = false with 0 other available providers -> WARN notice
+      config.options.review_provider = false
+      t.with_stubs(providers, { resolve = function() return nil, "missing" end }, function()
+        relay.review()
+      end)
+      assert_true(notes[#notes].lvl == vim.log.levels.WARN and notes[#notes].msg:find("no other provider", 1, true) ~= nil, vim.inspect(notes[#notes]))
+
+      -- 3. review_provider = false with exactly 1 other available provider -> auto-opens without vim.ui.select
+      local select_called, opened_opts = false, nil
+      t.with_stubs(vim.ui, { select = function() select_called = true end }, function()
+        t.with_stubs(providers, {
+          resolve = function(name)
+            return name == "mock_codex" and { cmd = { "true" } } or nil
+          end,
+        }, function()
+          t.with_stubs(views, {
+            open = function(opts) opened_opts = opts end,
+          }, function()
+            relay.review()
+          end)
+        end)
+      end)
+      assert_true(not select_called and opened_opts and opened_opts.provider == "mock_codex", vim.inspect({ select_called, opened_opts }))
+      assert_true(opened_opts.initial_prompt:find("APPLIED_STEER", 1, true) ~= nil, "applied steer must be included")
+      assert_true(opened_opts.initial_prompt:find("DROPPED_STEER", 1, true) == nil, "dropped steer must be excluded")
+      assert_true(opened_opts.initial_prompt:find("WAITING_STEER", 1, true) == nil, "waiting steer must be excluded")
+    end)
+  end)
+  config.options.review_provider = saved_rp
+  vim.api.nvim_buf_delete(src.buf, { force = true })
+  assert_true(ok, tostring(err))
+end)
+
+local function with_relay(fn)
+  local relay = require("huddle.relay")
+  local session = {
+    provider_name = "mock_claude", cwd = t.root, is_busy = function() return false end,
+    blocks = { { kind = "user", text = "ask" }, { kind = "assistant", text = "reply" } },
+  }
+  local src, opened, notes = { session = session }, {}, {}
+  t.with_stubs(require("huddle.view"), {
+    get = function() return src end,
+    open = function(opts)
+      opened[#opened + 1] = opts
+      return nil
+    end,
+  }, function()
+    t.with_stubs(require("huddle.util"), {
+      notify = function(msg, level) notes[#notes + 1] = { msg, level } end,
+    }, function() fn(relay, src, opened, notes) end)
+  end)
+end
+
+run_test("relay: reviewer picker excludes the source and ignores cancellation, lost context and closed chats", function()
+  with_relay(function(relay, src, opened)
+    local cfg = require("huddle.config").options
+    local providers = { mock_claude = cfg.providers.mock_claude, mock_codex = cfg.providers.mock_codex, mock_agy = cfg.providers.mock_agy }
+    t.with_stubs(cfg, { review_provider = false, providers = providers }, function()
+      local choose
+      t.with_stubs(vim.ui, { select = function(names, _, cb)
+        assert(vim.deep_equal(names, { "mock_agy", "mock_codex" }), vim.inspect(names))
+        choose = cb
+      end }, function()
+        relay.review()
+        choose(nil)
+        relay.review()
+        src._closed = true
+        choose("mock_agy")
+        src._closed = false
+        relay.review()
+        local saved = src.session.blocks
+        src.session.blocks = {}
+        choose("mock_codex")
+        src.session.blocks = saved
+        assert(#opened == 0)
+        relay.review()
+        choose("mock_codex")
+        assert(#opened == 1 and opened[1].provider == "mock_codex" and opened[1].cwd == t.root)
+        assert(opened[1].overrides.sandbox == "read-only" and opened[1].initial_prompt:find("> reply", 1, true))
+      end)
+    end)
+  end)
+end)
+
+local function drain_relay()
+  local done = false
+  vim.schedule(function() done = true end)
+  wait_for(function() return done end, 1000, "relay dispatch")
+end
+
+run_test("relay: busy chats and failed dispatches never open a target, closing cancels scheduled handoff", function()
+  with_relay(function(relay, src, opened, notes)
+    src.session.is_busy = function() return true end
+    relay.review()
+    relay.handoff()
+    assert(#notes == 2)
+    for _, note in ipairs(notes) do assert(note[1]:find("wait for the current turn", 1, true) and note[2] == vim.log.levels.WARN) end
+    src.session.is_busy = function() return false end
+    src.session.send_prompt = function() return false, "offline" end
+    assert(relay.chat_handoff(src, "goal"))
+    src._closed = true
+    drain_relay()
+    assert(#notes == 2)
+    src._closed = false
+    assert(relay.chat_handoff(src, "goal"))
+    drain_relay()
+    assert(#notes == 3 and notes[3][1] == "offline" and #opened == 0)
+    src._log_of = { session = { ask = function() return nil, "queue full" end } }
+    src.session.group_name = "dev"
+    relay.review()
+    assert(relay.chat_handoff(src, "goal"))
+    drain_relay()
+    assert(#notes == 4 and notes[4][1] == "queue full" and #opened == 0)
+  end)
+end)
+
+run_test("relay: channel handoff ignores cancelled prompts and reports invalid names or goals", function()
+  with_relay(function(relay, src, opened, notes)
+    src._group = true
+    local function input(values)
+      local i = 0
+      t.with_stubs(vim.ui, { input = function(_, cb)
+        i = i + 1
+        assert(i <= #values)
+        cb(values[i] or nil)
+      end }, relay.handoff)
+      assert(i == #values)
+    end
+    input({ false })
+    input({ "next", " " })
+    assert(#notes == 0)
+    input({ "two names" })
+    input({ "next", "@dev" })
+    assert(#opened == 0 and #notes == 2)
+    assert(notes[1][1]:find("no spaces", 1, true) and notes[2][1]:find("say what to do", 1, true))
+  end)
+end)
+
+run_test("relay: failed log drafts and late handoffs never write to a closed target", function()
+  with_relay(function(relay, src, _, notes)
+    local finish, requests = nil, 0
+    local group = {
+      channel = "main", topics = { dev = { provider = "mock_claude" } },
+      topic_names = function() return { "dev" } end, takes_only_replies = function() return false end,
+      path = function() return "history" end, last_thread = function() return "thread" end,
+      ask = function(_, text, done, key)
+        assert(key == "thread" and text:find("@dev ", 1, true) == 1)
+        requests, finish = requests + 1, done
+        return {}
+      end,
+    }
+    local home = { session = group, _channel = "main" }
+    src._log_of = home
+    src.session.group_name, src.session.group_key = "dev", "thread"
+    local target = { session = { add_notice = function() end } }
+    local function open() return target end
+    t.with_stubs(require("huddle.view"), { open = open, open_channel = open }, function()
+      assert(relay.chat_handoff(src, "goal"))
+      drain_relay()
+      finish({ outcome = "failed", output = "partial" })
+      assert(relay.chat_handoff(src, "goal"))
+      drain_relay()
+      target._closed = true
+      finish({ outcome = "done", output = "draft" })
+      target._closed = false
+      assert(relay.channel_handoff(home, "next @dev goal"))
+      drain_relay()
+      target._closed = true
+      finish({ outcome = "done", output = "draft" })
+      assert(requests == 3 and #notes == 3)
+      assert(notes[1][1]:find("dev wrote no draft", 1, true) and notes[1][2] == vim.log.levels.ERROR)
+      assert(notes[2][1]:find("chat was closed", 1, true) and notes[2][2] == vim.log.levels.WARN)
+      assert(notes[3][1] == "#next was closed; the draft is in #main" and notes[3][2] == vim.log.levels.WARN)
+    end)
+  end)
+end)
+
+run_test("relay: invoking handoff or review outside a chat leaves the current buffer alone", function()
+  local relay = require("huddle.relay")
+  local buf = vim.api.nvim_get_current_buf()
+  t.with_stubs(require("huddle.view"), { get = function() return nil end }, function()
+    relay.handoff()
+    relay.review()
+  end)
+  assert(vim.api.nvim_get_current_buf() == buf)
 end)

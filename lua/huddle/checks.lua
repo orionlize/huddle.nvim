@@ -52,6 +52,17 @@ function M.verdict(text)
   return text, { verdict = verdict }
 end
 
+---The `output` of the step that checks a condition. Any other verdict than its two is asked for again as well.
+---@param text? string
+---@return string? shown, table? data
+function M.condition(text)
+  local verdict = verdict_of(text)
+  if verdict ~= "met" and verdict ~= "unmet" then
+    return nil
+  end
+  return M.verdict(text)
+end
+
 ---The `output` of the step that reviews a small change itself, or divides a large one.
 ---@param text? string
 ---@return string? shown, table? data with the `parts` of a large change by agent; an agent without one has nothing to do

@@ -10,27 +10,36 @@ local function state_path()
   return ok and dir .. "/state.json" or nil
 end
 
----@return table
-local function load_state()
-  if cache ~= nil then
-    return cache
-  end
-  cache = { last_models = {} }
+---@return table? data nil if there is no file that can be read
+local function read_state()
   local path = state_path()
   if not path then
-    return cache
+    return nil
   end
   local ok_read, lines = pcall(vim.fn.readfile, path)
   if not ok_read or type(lines) ~= "table" or #lines == 0 then
-    return cache
+    return nil
   end
   local ok_decode, data = pcall(vim.json.decode, table.concat(lines, "\n"))
-  if ok_decode and type(data) == "table" then
-    if type(data.last_models) ~= "table" then
-      data.last_models = {}
-    end
-    cache = data
+  if not ok_decode or type(data) ~= "table" then
+    return nil
   end
+  if type(data.last_models) ~= "table" then
+    data.last_models = {}
+  end
+  return data
+end
+
+---@return table
+local function load_state()
+  cache = cache or read_state() or { last_models = {} }
+  return cache
+end
+
+---The state to change and save: what another Neovim has saved in the meantime is kept.
+---@return table
+local function latest_state()
+  cache = read_state() or load_state()
   return cache
 end
 
@@ -74,9 +83,22 @@ function M.set_last_model(provider_name, model_id)
   if type(model_id) ~= "string" or model_id == "" then
     return
   end
-  local data = load_state()
+  local data = latest_state()
   data.last_models = data.last_models or {}
   data.last_models[provider_name] = model_id
+  save_state(data)
+end
+
+---@return string[] names of the providers that the user has deselected with `:Huddle provider`
+function M.get_disabled_providers()
+  local names = load_state().disabled_providers
+  return type(names) == "table" and vim.islist(names) and names or {}
+end
+
+---@param names string[]
+function M.set_disabled_providers(names)
+  local data = latest_state()
+  data.disabled_providers = #names > 0 and names or nil
   save_state(data)
 end
 

@@ -44,6 +44,7 @@ opts = {
     my_flow = {
       description = "Short one-line summary shown in /help and completion",
       provider = "claude", -- optional default provider for steps; false clears an inherited default
+      env = nil,           -- optional table of environment variables for all its agents, on top of their provider's; no extra provider needed
       agents = {           -- optional per-agent overrides (provider, role, model, effort; false clears inherited; never fresh)
         dev = { provider = "codex", role = "developer", effort = "high" },
         reviewer = { provider = "claude", role = "reviewer", model = "opus" },

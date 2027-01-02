@@ -78,6 +78,7 @@ local M = {}
 ---@field private _turn_active boolean
 ---@field private _thinking_started_ns? integer
 ---@field private _started boolean
+---@field private _pending_start? table
 ---@field private _pre_perm_state? string
 ---@field private _on_change? fun(reason: string)
 ---@field private _on_permission? fun(block: huddle.Block)
@@ -361,12 +362,18 @@ function Session:start(load_session_id, fork_at)
   if not self.driver then
     return
   end
+  local pending = {}
+  self._pending_start = pending
   self:_set_state("starting")
   self._closing_on_error = false
   self._started = false
   self:_emit("state")
 
   self.driver:start(load_session_id, function(err, info)
+    if self._pending_start ~= pending then
+      return
+    end
+    self._pending_start = nil
     if err then
       local msg = format_error(err)
       if msg:lower():find("auth", 1, true) or msg:lower():find("login", 1, true) then
@@ -445,6 +452,7 @@ function Session:send_prompt(text, on_done, opts)
   local turn_start_idx = #self.blocks
   self.driver:send_prompt(trimmed, function(err, res)
     self._turn_active = false
+    local was_cancelled = self.state == "cancelling"
     local reason = type(res) == "table" and res.stop_reason or nil
     self._held_steers = {}
     self:_settle_steers((err or reason == "cancelled" or reason == "interrupted") and "dropped" or "applied")
@@ -484,7 +492,7 @@ function Session:send_prompt(text, on_done, opts)
     if on_done then
       on_done(err, res)
     end
-    self:_send_reject_reasons(not err and reason ~= "cancelled" and reason ~= "interrupted")
+    self:_send_reject_reasons(not err and not was_cancelled and reason ~= "cancelled" and reason ~= "interrupted")
   end)
 
   return true
@@ -540,6 +548,11 @@ function Session:cancel()
     return
   end
   self:_set_state("cancelling")
+  local held = self._held_steers
+  self._held_steers = {}
+  for _, steer in ipairs(held) do
+    self:_finish_steer(steer.id, "dropped")
+  end
   self.driver:cancel()
   self:_emit("state")
 end
@@ -548,6 +561,8 @@ function Session:stop()
   if self.state == "stopped" then
     return
   end
+  -- Stopping the driver may immediately fail a pending start, or finish it after a restart.
+  self._pending_start = nil
   self._reject_reasons = {}
   self._held_steers = {}
   self:_resolve_all_permissions_cancelled()
@@ -599,7 +614,7 @@ function Session:_on_event(event)
           parent_id = event.parent_id,
         })
       end
-      if #self.pending_permissions == 0 and self._turn_active then
+      if #self.pending_permissions == 0 and self._turn_active and self.state ~= "cancelling" then
         self:_set_state("streaming")
       end
       self:_emit("stream")
@@ -673,7 +688,9 @@ function Session:_on_event(event)
     end
     self.pending_permissions[#self.pending_permissions + 1] = blk
     self:_append_block(blk)
-    self:_set_state("permission")
+    if self.state ~= "cancelling" then
+      self:_set_state("permission")
+    end
     self:_emit("permission")
     if self._on_permission then
       self._on_permission(blk)
@@ -701,7 +718,9 @@ function Session:_on_event(event)
     end
     self.pending_permissions[#self.pending_permissions + 1] = blk
     self:_append_block(blk)
-    self:_set_state("permission")
+    if self.state ~= "cancelling" then
+      self:_set_state("permission")
+    end
     self:_emit("permission")
     if self._on_permission then
       self._on_permission(blk)
@@ -901,7 +920,7 @@ function Session:resolve_permission(block, option)
   block.respond = nil
 
   if #self.pending_permissions == 0 then
-    if self._turn_active then
+    if self._turn_active and self.state ~= "cancelling" then
       self:_set_state((self._pre_perm_state == "streaming") and "streaming" or "thinking")
     elseif self.state == "permission" then
       self:_set_state("idle")

@@ -28,7 +28,11 @@ end
 
 ---@return string[] names in the order of the lines
 local function names()
-  return vim.tbl_map(function(line) return line:match("#(%S+)") end, lines())
+  local out = {}
+  for _, row in ipairs(sidebar.current.rows) do
+    if not row.node then out[#out + 1] = row.channel.name end
+  end
+  return out
 end
 
 ---@return string? name of the channel that is highlighted
@@ -36,15 +40,15 @@ local function highlighted()
   local ns = vim.api.nvim_get_namespaces().huddle_sidebar
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(sidebar.current.buf, ns, 0, -1, { details = true })) do
     if mark[4].line_hl_group then
-      return names()[mark[2] + 1]
+      return sidebar.current.rows[mark[2] + 1].channel.name
     end
   end
 end
 
 local function press(key, name)
   vim.api.nvim_set_current_win(sidebar.current.win)
-  for i, other in ipairs(names()) do
-    if other == name then
+  for i, row in ipairs(sidebar.current.rows) do
+    if not row.node and row.channel.name == name then
       vim.api.nvim_win_set_cursor(0, { i, 0 })
     end
   end
@@ -68,23 +72,23 @@ end
 
 run_test("sidebar: lines for each state", function()
   local function entry(name, fields)
-    return vim.tbl_extend("force", { name = name, status = "", open = true, asks = false, running = 0, unread = 0, used = 0 }, fields or {})
+    return { depth = 0, channel = vim.tbl_extend("force", { name = name, status = "", open = true, asks = false, running = 0, unread = 0, used = 0 }, fields or {}) }
   end
   local got, marks = sidebar.build({
     entry("main", { asks = true, unread = 2 }),
     entry("a-very-long-name-of-a-channel", { unread = 12 }),
     entry("需求需求需求需求需求", { running = 1 }),
     entry("x"),
-  }, 20, "x")
+  }, 22, "x")
   eq(got, {
-    "▲ #main           2",
-    "● #a-very-long-… 12",
-    "● #需求需求需求需求…",
-    "○ #x",
+    "  ▲ #main           2",
+    "  ● #a-very-long-… 12",
+    "  ● #需求需求需求需求…",
+    "  ○ #x",
   })
   local icons, current = {}, nil
   for _, mark in ipairs(marks) do
-    if mark.from == 0 then icons[#icons + 1] = mark.group end
+    if mark.from == 2 then icons[#icons + 1] = mark.group end
     if mark.line then current = mark.row end
   end
   eq(icons, { "HuddlePermission", "HuddleUnread", "HuddleThinking", "HuddleMuted" })
@@ -111,12 +115,12 @@ run_test("sidebar: follows the channels while the cursor is elsewhere, and keeps
     -- An answer in a channel that is not visible.
     h.say("/add mock_claude:a one")
     h.wait_prompt("a", 1)
-    wait_for(function() return lines()[1]:match("^● #main$") end, 1600, "running")
+    wait_for(function() return lines()[1]:match("^▸ ● #main$") end, 1600, "running")
     h.done("a", "ANSWER")
-    wait_for(function() return lines()[1]:match("^● #main +1$") end, 1600, "new answer")
+    wait_for(function() return lines()[1]:match("^▸ ● #main +1$") end, 1600, "new answer")
     eq(names(), { "main", "alpha", "zeta" }, "order")
     bc.open_channel({ cwd = h.cwd })
-    wait_for(function() return lines()[1]:match("^○ #main$") end, 1600, "read")
+    wait_for(function() return lines()[1]:match("^▾ ○ #main$") end, 1600, "read")
 
     work.session:send_prompt("a note")
     bc.open_channel({ cwd = h.cwd, channel = "alpha" })
@@ -170,9 +174,9 @@ run_test("sidebar: its keys", function()
     vim.fn.writefile({ '{"id":1,"from":"dev","text":"hello"}' }, path)
     meta_mod.replace(meta_mod.path(path), { read = 0, unread = 1 })
     h.side.refresh()
-    assert_true(lines()[2]:match("^● #closed +1$") ~= nil, lines()[2])
+    assert_true(lines()[2]:match("^  ● #closed +1$") ~= nil, lines()[2])
     press("m", "closed")
-    eq(lines()[2], "○ #closed", "m")
+    eq(lines()[2], "  ○ #closed", "m")
     eq(vim.api.nvim_get_current_win(), h.side.win, "m stays")
 
     -- The floating panel is as before.
@@ -210,6 +214,39 @@ run_test("sidebar: there is one, which can be closed in every way", function()
     press("q")
     assert_true(not sidebar.current and #vim.api.nvim_tabpage_list_wins(0) == 1, "q in the last window")
     assert_true(vim.bo.buftype == "" and not vim.wo.winfixbuf and vim.wo.number == vim.go.number, "an ordinary window")
+  end)
+end)
+
+run_test("sidebar: closing its window also closes those that :split made of it", function()
+  with_sidebar(function(h)
+    local function split_and_close(close)
+      local old = sidebar.current
+      vim.api.nvim_set_current_win(old.win)
+      vim.cmd("split")
+      vim.api.nvim_set_current_win(old.win)
+      vim.cmd(close)
+      return old
+    end
+    local old = split_and_close("close")
+    assert_true(not sidebar.current, "forgotten at once")
+    wait_for(function() return not vim.api.nvim_buf_is_valid(old.buf) end, 1000, "the other window to close")
+    eq(#vim.api.nvim_tabpage_list_wins(0), 1, "windows")
+
+    -- Also if no autocommand tells it.
+    vim.cmd("Huddle sidebar")
+    old = split_and_close("noautocmd close")
+    vim.cmd("Huddle sidebar")
+    assert_true(sidebar.current and sidebar.current ~= old and vim.api.nvim_win_is_valid(sidebar.current.win), "opens again")
+    assert_true(not vim.api.nvim_buf_is_valid(old.buf), "the old one is gone")
+    eq(#vim.api.nvim_tabpage_list_wins(0), 2, "windows")
+
+    -- With nothing else in the tab page, a window for files is left.
+    vim.api.nvim_set_current_win(sidebar.current.win)
+    vim.cmd("only")
+    old = split_and_close("close")
+    wait_for(function() return not vim.api.nvim_buf_is_valid(old.buf) end, 1000, "the last one to close")
+    eq(#vim.api.nvim_tabpage_list_wins(0), 1, "windows")
+    assert_true(not vim.wo.winfixbuf and not require("huddle.windows").pane(), "an ordinary window")
   end)
 end)
 

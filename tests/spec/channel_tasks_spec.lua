@@ -402,7 +402,6 @@ run_test("channel: cancelling one agent leaves others running and blocks only it
 end)
 
 run_test("channel: only /retry of a cancelled task releases the tasks blocked by it", function()
-  t.with_live_mode(function()
   with_group(function(h)
     h.show_answers()
     local g = h.g
@@ -499,7 +498,6 @@ run_test("channel: only /retry of a cancelled task releases the tasks blocked by
     vim.fn.maparg("<C-c>", "n", false, true).callback()
     wait_for(function() return #g._tasks == 0 end, 5000, "all cancelled")
     h.lacks("Blocked:")
-  end)
   end)
 end)
 
@@ -662,9 +660,12 @@ run_test("channel: abnormal agent exit fails only that task and allows recovery"
     h.wait_prompt("mock_codex#01", 1)
     local old_claude = g.members["mock_claude#01"]
 
+    local transport = old_claude.driver._transport
     old_claude.driver._opts.on_exit(1, 0, false)
-    wait_for(function() return old_claude.state == "stopped" and not g._running["mock_claude#01"] end, 5000, "crash settled")
-    vim.wait(30)
+    old_claude.driver:stop()
+    wait_for(function()
+      return transport._exited and old_claude.state == "stopped" and not g._running["mock_claude#01"]
+    end, 5000, "crash settled and mock process exited")
 
     h.has("Failed: CLI process exited (code=1, signal=0)")
     assert_true(g.members["mock_codex#01"]:is_busy(), "other agent should keep running")
@@ -819,7 +820,6 @@ run_test("channel: failed startup drops queued work and dependents, then allows 
 end)
 
 run_test("channel: messages to a busy topic are queued, and send_now adds them to its turn", function()
-  t.with_live_mode(function()
   with_group(function(h)
     local steered = {}
     -- What the stubbed CLIs of claude and codex do in a real turn.
@@ -871,6 +871,8 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     h.v:send_now()
     assert_true(#steered == 2 and not steered[2].text:find("LATER", 1, true), "added past a task that waits")
     h.g:cancel_topic("dev")
+    h.has("Cancelling...")
+    h.lacks("has not read your message yet")
     h.finish.dev(nil, { stop_reason = "cancelled" })
     wait_for(function() return not h.g._running.dev end, 1000, "cancelled")
     h.go_on("@dev FIFTH")
@@ -924,11 +926,9 @@ run_test("channel: messages to a busy topic are queued, and send_now adds them t
     h.wait_prompt("other", 2)
     h.done("other", "two")
   end)
-  end)
 end)
 
 run_test("channel: send_now works while the CLI starts, but not during a handoff", function()
-  t.with_live_mode(function()
   with_group(function(h)
     local finish_start = hold_start(h.g)
     local steered = {}
@@ -958,7 +958,6 @@ run_test("channel: send_now works while the CLI starts, but not during a handoff
     h.wait_prompt("dev", 3)
     assert_true(got == "SUMMARY", tostring(got))
     h.done("dev", "ok")
-  end)
   end)
 end)
 
@@ -1011,5 +1010,181 @@ run_test("channel: <C-c> from the prompt cancels only the latest task, and repea
     assert_true(g.members.a.state == "cancelling", "a cancelling")
     h.finish.a(nil, { stop_reason = "cancelled" })
     wait_for(function() return #g._tasks == 0 end, 5000, "all tasks over")
+  end)
+end)
+
+run_test("channel: a failure that drops a waiting task notifies once, about the task that failed", function()
+  with_group(function(h)
+    t.with_stubs(require("huddle.config").options, { notify_turn_end = true }, function()
+      h.say("/add mock_claude:dev step one\n/add mock_codex:rev after:dev step two")
+      h.wait_prompt("dev", 1)
+      vim.cmd("enew")
+      local notified = {}
+      t.with_stubs(vim, { notify = function(msg, level) notified[#notified + 1] = { msg = msg, level = level } end }, function()
+        h.finish.dev({ message = "boom" }, nil)
+        wait_for(function() return #notified > 0 end, 1000, "notification")
+        vim.wait(40)
+      end)
+      assert_true(#notified == 1 and notified[1].msg:find("dev .*failed") ~= nil and notified[1].level == vim.log.levels.ERROR, vim.inspect(notified))
+    end)
+  end)
+end)
+
+run_test("channel: only the dropped part of two steers is replayed on the next turn", function()
+  with_group(function(h)
+    local g, ids = h.g, {}
+    h.say("/add mock_codex:dev INITIAL")
+    h.wait_prompt("dev", 1)
+    local first = h.running("dev")
+    local live, member = first.live_id, first.member
+    local driver = member.driver
+    driver.can_steer = function() return true end
+    driver.joins_channel_turn = driver.can_steer
+    driver.steer = function(_, _, id)
+      ids[#ids + 1] = id
+      return true
+    end
+    h.say("/add mock_claude:reader after:dev review")
+    local reader = g._tasks[2]
+    for i, text in ipairs({ "APPLIED_PART", "DROPPED_PART" }) do
+      assert_true(g:reply_running(live, text))
+      local current = h.running("dev")
+      assert_true(current.live_id == live and #ids == i and current.msg.text == "@dev " .. text)
+      assert_true(#reader.deps == 1 and reader.deps[1] == current and not h.prompts.reader)
+      member:_on_event({ type = i == 1 and "steer_applied" or "steer_dropped", id = ids[i] })
+    end
+    local turn = h.running("dev")
+    h.done("dev", "SHARED_RESULT")
+    local p = h.wait_prompt("reader", 1)
+    assert_true(p:find("SHARED_RESULT", 1, true) and turn.result.reply_to == turn.msg.uid)
+    assert_true(vim.deep_equal(turn.result.also_reply_to, { first.msg.uid, first.resumed_by.msg.uid }))
+    h.done("reader", "reviewed")
+    h.go_on("@dev NEXT")
+    p = h.wait_prompt("dev", 2)
+    assert_true(select(2, p:gsub("DROPPED_PART", "")) == 1 and not p:find("APPLIED_PART", 1, true), p)
+    h.done("dev", "done")
+    assert_true(#h.prompts.reader == 1 and #g._tasks == 0)
+  end)
+end)
+
+for _, starting in ipairs({ false, true }) do
+  run_test("channel: rejected steer stays queued " .. (starting and "during startup" or "during a turn"), function()
+    with_group(function(h)
+      local g = h.g
+      local ready = starting and hold_start(g)
+      h.say("/add mock_codex:dev ORIGINAL")
+      if not starting then h.wait_prompt("dev", 1) end
+      local old, attempts = h.running("dev"), 0
+      local live, driver = old.live_id, old.member.driver
+      driver.can_steer = function() return true end
+      driver.is_running = driver.can_steer
+      driver.joins_channel_turn = driver.can_steer
+      driver.steer = function()
+        attempts = attempts + 1
+        return false, "rejected by mock"
+      end
+      h.say("/add mock_claude:reader after:dev review")
+      local reader = g._tasks[2]
+      h.go_on("@dev FOLLOW_UP")
+      local queued = g._tasks[3]
+      local ok, err = g:send_now(queued)
+      if starting then
+        assert_true(ok and queued.can_join and attempts == 0)
+        h.say("a note before startup finishes")
+        assert_true(queued.can_join and attempts == 0)
+        h.has("Sent as soon as the agent has started")
+        ready(nil)
+        h.wait_prompt("dev", 1)
+        h.lacks("Sent as soon as the agent has started")
+        h.has("## dev\nQueued")
+        h.noted("rejected by mock")
+        assert_true(not queued.can_join)
+      else
+        assert_true(not ok and err:find("rejected by mock", 1, true), tostring(err))
+      end
+      assert_true(attempts == 1 and queued.state == "queued" and not queued.sent)
+      assert_true(h.running("dev") == old and old.live_id == live and not old.resumed_by)
+      assert_true(reader.deps[1] == old and not g._got.dev[queued.msg])
+      assert_true(not h.prompts.dev[1]:find("FOLLOW_UP", 1, true))
+      h.say("a note while waiting")
+      assert_true(attempts == 1, "another message retried a rejected steer")
+      h.done("dev", "ORIGINAL_RESULT")
+      assert_true(h.wait_prompt("reader", 1):find("ORIGINAL_RESULT", 1, true))
+      local p = h.wait_prompt("dev", 2)
+      assert_true(h.running("dev") == queued and queued.live_id ~= live)
+      assert_true(select(2, p:gsub("FOLLOW_UP", "")) == 1, p)
+      h.done("dev", "followed up")
+      h.done("reader", "reviewed")
+      assert_true(#g._tasks == 0 and #h.prompts.dev == 2 and attempts == 1)
+      if starting then
+        local _, count = table.concat(h.notes, "\n"):gsub("rejected by mock", "")
+        assert_true(count == 1, "the deferred steer rejection is reported once")
+      end
+    end)
+  end)
+end
+
+run_test("tasks: reuse the panel and keep it open when a queued task has no log", function()
+  with_group(function(h)
+    h.say("/add mock_claude:a first")
+    h.wait_prompt("a", 1)
+    h.say("/add mock_codex:b after:a second")
+    h.v:_set_prompt("draft")
+    local tasks = require("huddle.tasks")
+    local count = #vim.api.nvim_list_wins()
+    tasks.open(h.v)
+    local panel = h.v._tasks_panel
+    assert_true(panel.list[2].name == "b" and panel.list[2].task.state == "queued", "queued task")
+    vim.api.nvim_win_set_cursor(panel.win, { 4, 0 })
+    -- Keep the panel alive without scheduling its WinLeave cleanup.
+    vim.cmd("noautocmd wincmd p")
+    assert_true(vim.api.nvim_get_current_win() ~= panel.win, "focus left the panel")
+    tasks.open(h.v)
+    assert_true(h.v._tasks_panel == panel and #vim.api.nvim_list_wins() == count + 1, "one panel")
+    assert_true(vim.api.nvim_get_current_win() == panel.win and vim.fn.line(".") == 4, "kept the selected task")
+    vim.api.nvim_feedkeys("l", "xt", false)
+    h.noted("no log: this task has not started")
+    assert_true(h.v._tasks_panel == panel and vim.api.nvim_get_current_win() == panel.win and vim.fn.line(".") == 4, "still on b")
+    assert_true(not h.prompts.b and h.v:get_prompt_text() == "draft", "not released")
+    vim.api.nvim_feedkeys("q", "xt", false)
+    assert_true(not h.v._tasks_panel and not vim.api.nvim_buf_is_valid(panel.buf), "panel wiped")
+  end)
+end)
+
+run_test("tasks: @ on an internal workflow agent leaves the prompt and panel intact", function()
+  local workflows = { tiny = { steps = { { agent = "dev", prompt = "{goal}" } } } }
+  t.with_stubs(require("huddle.config").options, { workflows = workflows }, function()
+    with_group(function(h)
+      h.say("/tiny check")
+      h.wait_prompt("dev", 1)
+      h.v:_set_prompt("draft")
+      require("huddle.tasks").open(h.v)
+      local panel = h.v._tasks_panel
+      assert_true(panel.list[1].internal and panel.list[1].name == "dev", "workflow agent")
+      vim.api.nvim_feedkeys("@", "xt", false)
+      h.noted("dev is an internal workflow agent")
+      assert_true(vim.api.nvim_get_current_win() == panel.win and h.v._tasks_panel == panel, "panel stays open")
+      assert_true(h.v:get_prompt_text() == "draft" and not h.g.topics.dev, "no mention")
+      panel.close()
+    end)
+  end)
+end)
+
+run_test("tasks: silence starts at one minute since the last update and excludes permission waits", function()
+  local tasks = require("huddle.tasks")
+  local now = 200 * 1e9
+  local function line(status, seconds)
+    local entry = {
+      name = "dev", status = status, text = "work", agent = "", spent = "", deps = "", title = "",
+      task = { state = "running", started_ns = now - 120 * 1e9, heard_ns = now - seconds * 1e9 },
+    }
+    return tasks.build({ entry })[1]
+  end
+  t.with_stubs(vim.uv, { hrtime = function() return now end }, function()
+    assert_true(not line("running", 59):find("silent for", 1, true), "recent update")
+    local silent = line("running", 60)
+    assert_true(silent:find("2m 00s · silent for 1m 00s", 1, true), silent)
+    local waiting = line("permission", 90)
+    assert_true(waiting:find("needs you", 1, true) and not waiting:find("silent for", 1, true), waiting)
   end)
 end)

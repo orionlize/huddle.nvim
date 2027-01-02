@@ -85,6 +85,7 @@ end
 ---@class huddle.WorkflowConfig
 ---@field description? string
 ---@field provider? string|false for the steps without one; another one that is installed if it cannot be started; false clears a default one
+---@field env? table<string, string> environment variables for its agents, on top of those of their provider
 ---@field agents? table<string, huddle.WorkflowAgentConfig> per-agent settings overriding the step defaults
 ---@field steps huddle.WorkflowStep[]
 ---@field summary? huddle.WorkflowSummaryConfig a last step that writes the result of the run from the answers of all others; without it, the answer of a step is used as it is
@@ -152,6 +153,7 @@ end
 ---@field title_thread string|false only on the line of a title, as are title_reply and title_edit
 ---@field title_reply string|false
 ---@field title_edit string|false
+---@field title_question string|false
 ---@field next_prompt string|false
 ---@field prev_prompt string|false
 ---@field older_input string|false
@@ -175,13 +177,12 @@ end
 ---@field auto_install boolean automatically link bundled skills into configured agents' user skill directories on setup()
 
 ---@class huddle.Config
----@field default_provider string
+---@field default_provider string another selected one is used if it is deselected with `:Huddle provider` or not installed
 ---@field review_provider string|false provider for the `review` key; false asks each time
 ---@field providers table<string, huddle.ProviderConfig>
 ---@field roles table<string, huddle.RoleConfig|false> by name; false takes out a default one
 ---@field workflows table<string, huddle.WorkflowConfig|false> by name, which is also their command; false takes out a default one
 ---@field commands table<string, huddle.CommandConfig|false> channel Bot slash commands, by name; false takes out a default one
----@field background_bots boolean when true, agents decide whether complex tasks run in the background (posting an `<ack>` reply) while simple tasks run directly in card mode
 ---@field request_timeout_ms integer
 ---@field render_throttle_ms integer
 ---@field max_tool_output_lines integer
@@ -192,7 +193,9 @@ end
 ---@field auto_prompt_permissions boolean
 ---@field notify_turn_end boolean notify when a turn ends in a chat that is not visible
 ---@field silence_notice_ms integer tell when the CLI of a working channel agent sends nothing for so long; 0 for never
+---@field delegate { providers: string[], max_rounds: integer, max_tasks: integer } providers allowed to lead a `/delegate` or `/goal` or supply new workers, how often the lead of a `/delegate` can hand out tasks (a `/goal` has no limit), and how many tasks at a time
 ---@field winbar boolean
+---@field user_align "right"|"left" side of the window where your own messages are
 ---@field sidebar_width integer columns of `:Huddle sidebar`
 ---@field avatars table<string, string> icon in titles: `user`, a provider or adapter name, or `agent` for all others
 ---@field log_file? string
@@ -241,6 +244,20 @@ M.defaults = {
     },
   },
   workflows = {
+    -- `/goal @claude goal` runs it each time the lead says that the goal is reached. {goal} is the condition after `until:`, or else the whole goal.
+    goalcheck = {
+      description = "Check on its own whether a condition holds; changes no files",
+      steps = {
+        {
+          agent = "checker",
+          role = "reviewer",
+          result = true,
+          prompt = "Check whether this condition holds now, without changing files:\n\n{goal}\n\nIf it is a task and not a condition, it holds when all that it asks for is done. Take it literally, and go through its parts one by one. What other agents say is a claim, not evidence: look at the files themselves, and run the commands that the condition is about. For each part, say what you looked at or ran, and what came out. A part that you could not check does not hold. If something is missing, say exactly what, so that another agent can go on from there. Leave out everything that the condition does not ask for.",
+          verdicts = { met = "every part of the condition holds, and you have seen the evidence", unmet = "a part does not hold, or could not be checked" },
+          output = checks.condition,
+        },
+      },
+    },
     feature = {
       description = "Implement and test, then review; fix only what the review finds",
       steps = {
@@ -505,7 +522,6 @@ M.defaults = {
     },
   },
   request_timeout_ms = 60000,
-  background_bots = true,
   commands = {
     review = {
       description = "Review a change with the review workflow",
@@ -556,7 +572,9 @@ M.defaults = {
   auto_prompt_permissions = true,
   notify_turn_end = true,
   silence_notice_ms = 600000,
+  delegate = { providers = { "agy", "claude", "codex" }, max_rounds = 3, max_tasks = 4 },
   winbar = true,
+  user_align = "right",
   sidebar_width = 30,
   avatars = {
     user = "\u{f007}", -- Nerd Font
@@ -607,6 +625,7 @@ M.defaults = {
     title_thread = "o",
     title_reply = "r",
     title_edit = "c",
+    title_question = "p",
     next_prompt = "]]",
     prev_prompt = "[[",
     older_input = "<C-p>",
@@ -630,12 +649,15 @@ function M.setup(opts)
   return M.options
 end
 
----@param name? string
+---@param name? string without it, `default_provider`, or another selected one if that is deselected or cannot be started
 ---@return string, huddle.ProviderConfig?
 function M.get_provider(name)
   local provider_name = name
   if not provider_name or provider_name == "" then
     provider_name = M.options.default_provider
+    if M.options.providers[provider_name] and not M.is_usable(provider_name) then
+      provider_name = vim.iter(M.selected_providers()):find(M.is_usable) or provider_name
+    end
   end
   return provider_name, M.options.providers[provider_name]
 end
@@ -667,11 +689,30 @@ function M.command_names()
   return names
 end
 
----@return string[]
+---@return string[] all that are configured, also those that are deselected: they can still be named
 function M.provider_names()
   local names = vim.tbl_keys(M.options.providers)
   table.sort(names)
   return names
+end
+
+---The providers to offer, and to choose from when the user names none. See `:Huddle provider`.
+---@return string[]
+function M.selected_providers()
+  local disabled = require("huddle.state").get_disabled_providers()
+  local names = M.provider_names()
+  local selected = vim.tbl_filter(function(name)
+    return not vim.list_contains(disabled, name)
+  end, names)
+  -- The selected ones may have been removed from setup() since.
+  return #selected > 0 and selected or names
+end
+
+---@param name string
+---@return boolean whether the provider is selected and its CLI is installed
+function M.is_usable(name)
+  return vim.list_contains(M.selected_providers(), name)
+    and require("huddle.providers").resolve(name, M.options.providers[name]) ~= nil
 end
 
 return M

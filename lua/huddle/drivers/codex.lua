@@ -375,7 +375,8 @@ function CodexDriver:start(resume_session_id, cb, fork_at)
   local cmd = build_cmd(self._pcfg)
   util.log("spawn", cmd)
 
-  self._rpc = jsonrpc_mod.new({
+  local rpc
+  rpc = jsonrpc_mod.new({
     cmd = cmd,
     cwd = self._opts.cwd,
     env = self._opts.env,
@@ -392,6 +393,9 @@ function CodexDriver:start(resume_session_id, cb, fork_at)
       end
     end,
     on_exit = function(code, signal)
+      if self._rpc ~= rpc then
+        return
+      end
       local turn_cb = self._active_turn_cb
       self._active_turn_cb = nil
       self._active_turn_id = nil
@@ -403,24 +407,39 @@ function CodexDriver:start(resume_session_id, cb, fork_at)
       end
     end,
   })
+  self._rpc = rpc
 
-  local ok, err = self._rpc:start()
+  local finished = false
+  local function finish(start_err, info)
+    if finished then
+      return
+    end
+    finished = true
+    cb(start_err, info)
+  end
+
+  local function stopped()
+    return self._rpc ~= rpc or not rpc:is_running()
+  end
+
+  local ok, err = rpc:start()
   if not ok then
-    cb({ message = "Failed to start codex CLI: " .. tostring(err) }, nil)
+    self._rpc = nil
+    finish({ message = "Failed to start codex CLI: " .. tostring(err) }, nil)
     return
   end
 
-  self._rpc:request("initialize", {
+  rpc:request("initialize", {
     clientInfo = CLIENT_INFO,
     capabilities = {
       experimentalApi = true,
     },
   }, function(init_err)
-    if init_err then
-      cb(init_err, nil)
+    if init_err or stopped() then
+      finish(init_err or { message = "codex stopped" }, nil)
       return
     end
-    self._rpc:notify("initialized", vim.empty_dict())
+    rpc:notify("initialized", vim.empty_dict())
 
     ---@param last_turn_id? string copy the thread up to this turn instead of resuming it
     local open_thread = function(last_turn_id)
@@ -435,9 +454,9 @@ function CodexDriver:start(resume_session_id, cb, fork_at)
         method = last_turn_id and "thread/fork" or "thread/resume"
         params.threadId, params.lastTurnId = resume_session_id, last_turn_id
       end
-      self._rpc:request(method, params, function(thread_err, res)
-        if thread_err then
-          cb(thread_err, nil)
+      rpc:request(method, params, function(thread_err, res)
+        if thread_err or stopped() then
+          finish(thread_err or { message = "codex stopped" }, nil)
           return
         end
         local thread = type(res) == "table" and res.thread or nil
@@ -461,7 +480,7 @@ function CodexDriver:start(resume_session_id, cb, fork_at)
           self:_replay_turns(thread.turns)
         end
         local cfg = self:_build_config_payload()
-        cb(nil, {
+        finish(nil, {
           session_id = self._thread_id,
           title = type(thread) == "table" and thread.name or nil,
           models = cfg.models,
@@ -472,7 +491,11 @@ function CodexDriver:start(resume_session_id, cb, fork_at)
     end
 
     -- Fetch available models best-effort before starting the thread.
-    self._rpc:request("model/list", { includeHidden = false }, function(merr, mres)
+    rpc:request("model/list", { includeHidden = false }, function(merr, mres)
+      if stopped() then
+        finish(merr or { message = "codex stopped" }, nil)
+        return
+      end
       if not merr and type(mres) == "table" and type(mres.data) == "table" then
         self._raw_models = mres.data
       end
@@ -480,7 +503,11 @@ function CodexDriver:start(resume_session_id, cb, fork_at)
         open_thread()
         return
       end
-      self._rpc:request("thread/read", { threadId = resume_session_id, includeTurns = true }, function(read_err, res)
+      rpc:request("thread/read", { threadId = resume_session_id, includeTurns = true }, function(read_err, res)
+        if stopped() then
+          finish(read_err or { message = "codex stopped" }, nil)
+          return
+        end
         local thread, last = type(res) == "table" and res.thread or nil, nil
         for _, turn in ipairs(type(thread) == "table" and type(thread.turns) == "table" and thread.turns or {}) do
           -- The times of turns are whole seconds.
@@ -489,7 +516,7 @@ function CodexDriver:start(resume_session_id, cb, fork_at)
           end
         end
         if read_err or not last then
-          cb(read_err or { message = "cannot copy the session: it had no turn yet" }, nil)
+          finish(read_err or { message = "cannot copy the session: it had no turn yet" }, nil)
           return
         end
         open_thread(last)

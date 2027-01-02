@@ -12,10 +12,18 @@ local log_file = vim.fn.tempname() .. ".log"
 
 local passed = 0
 local failed = 0
+local skipped = 0
+local SKIP = {}
+
+-- Use "return t.skip(reason)" only for an explicit prerequisite.
+local function skip(reason)
+  assert(type(reason) == "string" and reason:match("%S"), "missing skip reason")
+  return SKIP, reason
+end
 
 local function assert_true(cond, msg)
   if not cond then
-    error("ASSERTION FAILED: " .. msg, 2)
+    error("ASSERTION FAILED: " .. tostring(msg or "expected a truthy value"), 2)
   end
 end
 
@@ -32,15 +40,58 @@ end
 
 -- `TEST_SHARD=2/4` runs every fourth test, starting with the second, to run parts at the same time.
 local shard, shards = (vim.env.TEST_SHARD or "1/1"):match("^(%d+)/(%d+)$")
+shard, shards = tonumber(shard), tonumber(shards)
+assert(shard and shards and shard >= 1 and shard <= shards, "Invalid TEST_SHARD: expected 1 <= index <= count")
 local test_count = 0
+
+-- Scheduled callback errors escape pcall. Inspect Neovim's typed message history
+-- only after the test so normal notifications and editor errors still reach stderr.
+local ns = vim.api.nvim_create_namespace("huddle_test_errors")
+local function callback_errors()
+  -- A queue marker covers already scheduled work. Tests must still wait_for
+  -- completion of their own timers, jobs and chained callbacks.
+  local drained = false
+  vim.schedule(function() drained = true end)
+  wait_for(function() return drained end, 5000, "scheduled callbacks")
+  local errors = {}
+  vim.ui_attach(ns, { ext_messages = true, set_cmdheight = false }, function(event, entries)
+    if event == "msg_history_show" then
+      for _, entry in ipairs(entries) do
+        if entry[1] == "lua_error" then
+          for _, chunk in ipairs(entry[2]) do
+            errors[#errors + 1] = chunk[2]
+          end
+        end
+      end
+    end
+  end)
+  vim.cmd("messages")
+  vim.ui_detach(ns)
+  if #errors > 0 then
+    vim.cmd("messages clear")
+    return table.concat(errors, "\n")
+  end
+end
 
 local function run_test(name, fn)
   test_count = test_count + 1
-  if (test_count - 1) % tonumber(shards) ~= tonumber(shard) - 1 then
+  if (test_count - 1) % shards ~= shard - 1 then
     return
   end
-  local ok, err = pcall(fn)
-  if ok then
+  local ok, err, detail = pcall(fn)
+  -- No return value means success. Preserve an explicit false, reason.
+  if ok and err == false then
+    ok, err = false, detail or "test returned false"
+  end
+  local async = callback_errors()
+  if async then
+    err = ok and async or tostring(err) .. "\n" .. async
+    ok = false
+  end
+  if ok and err == SKIP then
+    skipped = skipped + 1
+    print("SKIP: " .. name .. " (" .. detail .. ")")
+  elseif ok then
     passed = passed + 1
     print("PASS: " .. name)
   else
@@ -49,15 +100,26 @@ local function run_test(name, fn)
   end
 end
 
----@return integer passed, integer failed
+---@return integer passed, integer failed, integer skipped
 local function summary()
-  return passed, failed
+  return passed, failed, skipped
+end
+
+-- Work queued outside a test must still affect the runner's exit code.
+local function finish()
+  local err = callback_errors()
+  if err then
+    failed = failed + 1
+    print("FAIL: unclaimed callback error\n  " .. err)
+  end
+  return summary()
 end
 
 bc.setup({
   default_provider = "mock_codex",
   log_file = log_file,
   render_throttle_ms = 10,
+  delegate = { providers = { "mock_agy", "mock_claude", "mock_codex" } },
   providers = {
     mock_agy = {
       adapter = "agy",
@@ -227,10 +289,6 @@ local function in_panel(key, name)
   vim.api.nvim_feedkeys(vim.keycode(key), "xt", false)
 end
 
-local function with_live_mode(fn)
-  return with_stubs(require("huddle.config").options, { background_bots = false }, fn)
-end
-
 return {
   root = root,
   in_panel = in_panel,
@@ -240,8 +298,9 @@ return {
   wait_for = wait_for,
   buf_text = buf_text,
   run_test = run_test,
+  skip = skip,
+  finish = finish,
   summary = summary,
   with_group = with_group,
   with_stubs = with_stubs,
-  with_live_mode = with_live_mode,
 }

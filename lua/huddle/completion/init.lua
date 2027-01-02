@@ -55,6 +55,8 @@ local BUILTIN_COMMANDS = {
     { name = "about", description = "Say what this channel is about; agents do not get it", argument_hint = "[text]", scope = "builtin", source = "builtin" },
     { name = "add", description = "Add an agent in a new topic, with or without a task", argument_hint = "provider[:name] [task]", scope = "builtin", source = "builtin" },
     { name = "cancel", description = "Cancel the task of a topic, or all tasks", argument_hint = "@topic", scope = "builtin", source = "builtin" },
+    { name = "delegate", description = "Let an agent reach a goal by giving tasks to the other agents", argument_hint = "@provider goal", scope = "builtin", source = "builtin" },
+    { name = "goal", description = "Like /delegate, without a limit of rounds: go on until a check confirms that the goal is reached", argument_hint = "@provider goal [until: condition]", scope = "builtin", source = "builtin" },
     { name = "channel", description = "Open or create a channel, or list them", argument_hint = "[name]", scope = "builtin", source = "builtin" },
     { name = "fork", description = "Copy this channel, with its agents and what they know, to a new one", argument_hint = "[name]", scope = "builtin", source = "builtin" },
     { name = "handoff", description = "Have an agent draft the first message of a new channel", argument_hint = "name goal", scope = "builtin", source = "builtin" },
@@ -149,6 +151,8 @@ end
 
 ---@type table<string, { files: huddle.FileEntry[], truncated: boolean, fetched_at_ms: number }>
 local file_cache = {}
+-- Only the newest base listing can populate a directory's cache.
+local pending_files = {}
 ---@type table<string, { entries: huddle.CompletionEntry[], fetched_at_ms: number }>
 local local_skill_cache = {}
 ---@type table<string, { entries: huddle.CompletionEntry[], fetched_at_ms: number }>
@@ -586,12 +590,14 @@ end
 function M.invalidate_cache(cwd)
   if not cwd then
     file_cache = {}
+    pending_files = {}
     local_skill_cache = {}
     local_cmd_cache = {}
     return
   end
   local norm_cwd = normalize_path(cwd)
   file_cache[norm_cwd] = nil
+  pending_files[norm_cwd] = nil
   for k in pairs(local_skill_cache) do
     if k:find("\0" .. norm_cwd .. "\0", 1, true) then
       local_skill_cache[k] = nil
@@ -750,12 +756,34 @@ local function ignore_dir_set()
   return set
 end
 
+---Whether a path has the text of a query. As in fd, the case only counts if the query has an upper case letter.
+---@param query string
+---@return fun(path: string): boolean
+local function path_matcher(query)
+  if query == "" then
+    return function() return true end
+  end
+  local fold = vim.fn.tolower(query) == query
+  return function(path)
+    if fold then
+      path = vim.fn.tolower(path)
+    end
+    return path:find(query, 1, true) ~= nil
+  end
+end
+
+-- A query can match nothing in a large tree, and the walk blocks the editor, so it ends after this many times `max_files`.
+local MAX_WALK_FACTOR = 20
+
 ---@param cwd string
 ---@param max_files integer
 ---@param include_hidden boolean
+---@param query string only paths with this text
 ---@return huddle.FileEntry[], boolean
-local function scan_files_lua(cwd, max_files, include_hidden)
+local function scan_files_lua(cwd, max_files, include_hidden, query)
   local ignore = ignore_dir_set()
+  local matches = path_matcher(query)
+  local walked = 0
   local out = {}
   local truncated = false
   local queue = { "" }
@@ -772,6 +800,11 @@ local function scan_files_lua(cwd, max_files, include_hidden)
         if not name then
           break
         end
+        walked = walked + 1
+        if walked > max_files * MAX_WALK_FACTOR then
+          truncated = true
+          break
+        end
         if name ~= ".git" and (include_hidden or name:sub(1, 1) ~= ".") then
           local rel = rel_dir == "" and name or (rel_dir .. "/" .. name)
           local is_dir = (ftype == "directory")
@@ -780,14 +813,16 @@ local function scan_files_lua(cwd, max_files, include_hidden)
           end
           if is_dir then
             if not ignore[name] then
-              if #out >= max_files then
-                truncated = true
-                break
+              if matches(rel .. "/") then
+                if #out >= max_files then
+                  truncated = true
+                  break
+                end
+                out[#out + 1] = { path = rel .. "/", is_dir = true }
               end
-              out[#out + 1] = { path = rel .. "/", is_dir = true }
               queue[#queue + 1] = rel
             end
-          else
+          elseif matches(rel) then
             if #out >= max_files then
               truncated = true
               break
@@ -805,36 +840,43 @@ end
 ---@param raw_lines string[]
 ---@param max_files integer
 ---@param include_dirs boolean
+---@param query string only paths with this text
+---@param hide_dotfiles boolean
 ---@return huddle.FileEntry[], boolean
-local function parse_file_lines(raw_lines, max_files, include_dirs)
+local function parse_file_lines(raw_lines, max_files, include_dirs, query, hide_dotfiles)
+  local matches = path_matcher(query)
   local out = {}
   local seen_dirs = {}
   local truncated = false
 
   for _, raw in ipairs(raw_lines) do
     local line = raw:gsub("\r$", ""):gsub("^%./", "")
-    if line ~= "" then
+    if line ~= "" and not (hide_dotfiles and (line:sub(1, 1) == "." or line:find("/.", 1, true))) then
       local is_dir = line:sub(-1) == "/"
       if include_dirs and not is_dir then
         local dir = line:match("^(.*)/[^/]+$")
         while dir and dir ~= "" and not seen_dirs[dir] do
           seen_dirs[dir] = true
-          if #out >= max_files then
-            truncated = true
-            break
+          if matches(dir .. "/") then
+            if #out >= max_files then
+              truncated = true
+              break
+            end
+            out[#out + 1] = { path = dir .. "/", is_dir = true }
           end
-          out[#out + 1] = { path = dir .. "/", is_dir = true }
           dir = dir:match("^(.*)/[^/]+$")
         end
         if truncated then
           break
         end
       end
-      if #out >= max_files then
-        truncated = true
-        break
+      if matches(line) then
+        if #out >= max_files then
+          truncated = true
+          break
+        end
+        out[#out + 1] = { path = line, is_dir = is_dir }
       end
-      out[#out + 1] = { path = line, is_dir = is_dir }
     end
   end
 
@@ -885,10 +927,10 @@ end
 
 ---@param cwd string
 ---@param query string
----@param max_files integer
+---@param candidate_limit integer
 ---@param include_hidden boolean
 ---@return string[]?, boolean
-local function build_file_cmd(cwd, query, max_files, include_hidden)
+local function build_file_cmd(cwd, query, candidate_limit, include_hidden)
   local finder = M.file_finder_name()
   local is_git = (vim.fn.isdirectory(cwd .. "/.git") == 1 or vim.fn.filereadable(cwd .. "/.git") == 1)
 
@@ -902,7 +944,7 @@ local function build_file_cmd(cwd, query, max_files, include_hidden)
       "--type",
       "d",
       "--max-results",
-      tostring(max_files + 1),
+      tostring(candidate_limit),
     }
     if include_hidden then
       cmd[#cmd + 1] = "--hidden"
@@ -910,10 +952,19 @@ local function build_file_cmd(cwd, query, max_files, include_hidden)
       cmd[#cmd + 1] = ".git"
     end
     if query and query ~= "" then
+      -- fd applies --max-results to absolute paths. Match only after the real cwd,
+      -- even when the query itself occurs in a parent directory.
+      local root = normalize_path(vim.uv.fs_realpath(cwd) or cwd):gsub("/$", "")
+      local function literal(text)
+        return vim.fn.escape(text, "\\.^$|?*+()[]{}")
+      end
       cmd[#cmd + 1] = "--full-path"
-      cmd[#cmd + 1] = "--fixed-strings"
+      cmd[#cmd + 1] = vim.fn.tolower(query) == query and "--ignore-case" or "--case-sensitive"
       cmd[#cmd + 1] = "--"
-      cmd[#cmd + 1] = query
+      -- fd appends the directory slash only when printing. Recheck these
+      -- candidates below to exclude regular files whose names end the same way.
+      local pattern = literal(query):gsub("/$", "(?:/|$)")
+      cmd[#cmd + 1] = "^" .. literal(root) .. "/.*" .. pattern
     end
     return cmd, false
   elseif finder == "rg" then
@@ -925,7 +976,7 @@ local function build_file_cmd(cwd, query, max_files, include_hidden)
     end
     return cmd, true
   elseif finder == "git" and is_git then
-    return { "git", "ls-files", "--cached", "--others", "--exclude-standard" }, true
+    return { "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard" }, true
   end
 
   return nil, false
@@ -1080,7 +1131,9 @@ local function build_mention_items(group, trigger, row0, col0)
     }
   end
   for _, topic in ipairs(group:topic_list()) do
-    add(topic.name, topic.provider .. ", " .. topic.state, topic.title)
+    if not group:takes_only_replies(topic.name) then
+      add(topic.name, topic.provider .. ", " .. topic.state, topic.title)
+    end
   end
   return items
 end
@@ -1121,10 +1174,11 @@ local function build_ref_items(group, line, row0, col0, home)
     local seen = {}
     for _, task in ipairs(group._tasks) do
       if task.live_id then
+        local lead = group:is_lead(task.name)
         local label = "@" .. task.name
         if before:sub(start, start) == "#" then
-          add(task.live_id, label .. " · " .. task.msg.text:match("^[^\n]*"), task.msg.text)
-        elseif not seen[label] then
+          add(task.live_id, (lead and "Running goal" or label) .. " · " .. task.msg.text:match("^[^\n]*"), task.msg.text)
+        elseif not lead and not seen[label] then
           add(label, "running", task.msg.text)
           seen[label] = true
         end
@@ -1135,7 +1189,8 @@ local function build_ref_items(group, line, row0, col0, home)
     end
   end
   for _, answer in ipairs(group:answers(200)) do
-    add("#r" .. answer.id, answer.from .. ": " .. answer.title, answer.text)
+    local author = group:is_lead(answer.from) and "Goal" or answer.from
+    add("#r" .. answer.id, author .. ": " .. answer.title, answer.text)
   end
   return items
 end
@@ -1168,7 +1223,7 @@ local function build_add_items(line, row0, col0)
     end
   end
   local items = {}
-  for i, name in ipairs(names) do
+  for i, name in ipairs(config.selected_providers()) do
     if not vim.tbl_contains(listed, name) then
       items[#items + 1] = {
         label = name,
@@ -1402,9 +1457,10 @@ local function complete_add_options(group, line, row0, col0, cb)
   return true
 end
 
-local NAMED_COMMANDS = { cancel = "every task", remove = "every agent", retry = "every paused or failed task", reset = "every agent", focus = "every agent", context = false }
+local NAMED_COMMANDS = { cancel = "every task", remove = "every agent", retry = "every paused or failed task", reset = "every agent", focus = "every agent", context = false, delegate = false, goal = false }
 
----Topics to choose from, if the cursor is in the names after `/cancel`, `/remove`, or `/retry`.
+---Topics to choose from, if the cursor is in the names after `/cancel`, `/remove`, or `/retry`. For `/delegate` and `/goal`, these
+---are the providers, and the agents without a role.
 ---@param group huddle.Group
 ---@param line string
 ---@param row0 integer
@@ -1416,6 +1472,10 @@ local function build_cancel_items(group, line, row0, col0, around)
   local cmd, names = before:match("^%s*/(%a+)%s(.*)$")
   cmd = cmd and cmd:lower()
   if NAMED_COMMANDS[cmd] == nil or vim.trim(table.concat(around and around.above or {})) ~= "" then
+    return nil
+  end
+  if (cmd == "delegate" or cmd == "goal") and names:find("%S%s") then
+    -- In the goal, which can mention anything.
     return nil
   end
   local word = names:match("[^%s,]*$")
@@ -1440,6 +1500,15 @@ local function build_cancel_items(group, line, row0, col0, around)
     }
   end
   local open = cmd == "cancel" and group:cancellable() or cmd == "retry" and group:retry_choices() or group:agent_list()
+  if cmd == "delegate" or cmd == "goal" then
+    local leads
+    leads, open = group:delegate_choices(open)
+    for _, provider in ipairs(leads) do
+      add(provider, "provider")
+    end
+  else
+    open = vim.tbl_filter(function(entry) return not group:is_lead(entry.name) end, open)
+  end
   for _, entry in ipairs(open) do
     add(entry.name, entry.status, entry.text or entry.title)
   end
@@ -1519,7 +1588,7 @@ local function build_after_items(group, own, after, line, row0, col0, around)
   local before = vim.list_extend(vim.list_slice(around.above), { line:sub(1, after.start_col0) })
   local items = {}
   for i, agent in ipairs(group:waitable_agents(table.concat(before, "\n"), own)) do
-    if not vim.tbl_contains(after.listed, agent.name) then
+    if not group:is_lead(agent.name) and not vim.tbl_contains(after.listed, agent.name) then
       items[#items + 1] = {
         label = agent.name,
         filterText = agent.name,
@@ -1657,7 +1726,7 @@ end
 
 ---@param cwd string
 ---@param query string
----@param cb fun(entries: huddle.FileEntry[], truncated: boolean)
+---@param cb fun(entries: huddle.FileEntry[], truncated: boolean, filtered: boolean)
 ---@return fun()?
 function M.list_files_async(cwd, query, cb)
   local norm_cwd = normalize_path(cwd or vim.fn.getcwd())
@@ -1668,64 +1737,84 @@ function M.list_files_async(cwd, query, cb)
 
   if cached and (now_ms() - cached.fetched_at_ms) < cache_ttl_ms() then
     if not cached.truncated or query == "" then
-      cb(cached.files, cached.truncated)
+      cb(cached.files, cached.truncated, false)
       return nil
     end
   end
 
-  local use_query = (cached and cached.truncated and query ~= "") and query or ""
-  local cmd, include_dirs = build_file_cmd(norm_cwd, use_query, max_files, include_hidden)
-  if not cmd then
-    local entries, truncated = scan_files_lua(norm_cwd, max_files, include_hidden)
+  local cancelled, proc = false, nil
+  local request = {}
+  local function search(use_query, limit)
+    limit = limit or max_files + 1
+    local cmd, include_dirs = build_file_cmd(norm_cwd, use_query, limit, include_hidden)
+    local git = cmd and cmd[1] == "git"
+    local hide_dotfiles = git and not include_hidden
     if use_query == "" then
-      file_cache[norm_cwd] = { files = entries, truncated = truncated, fetched_at_ms = now_ms() }
+      pending_files[norm_cwd] = request
     end
-    cb(entries, truncated)
-    return nil
-  end
 
-  local cancelled = false
-  local proc = nil
-  local ok, obj = pcall(vim.system, cmd, { cwd = norm_cwd, text = true }, function(res)
-    if cancelled then
-      return
+    local function deliver(entries, truncated, lines)
+      local filtered = use_query ~= ""
+      if not filtered then
+        if pending_files[norm_cwd] == request then
+          pending_files[norm_cwd] = nil
+          file_cache[norm_cwd] = { files = entries, truncated = truncated, fetched_at_ms = now_ms() }
+        end
+        if truncated and query ~= "" then
+          -- A pasted query may be the first request. Reuse the full rg/git output.
+          if lines and include_dirs then
+            entries, truncated = parse_file_lines(lines, max_files, true, query, hide_dotfiles)
+          elseif lines then
+            return search(query)
+          else
+            entries, truncated = scan_files_lua(norm_cwd, max_files, include_hidden, query)
+          end
+          filtered = true
+        end
+      end
+      cb(entries, truncated, filtered)
     end
-    vim.schedule(function()
-      if cancelled then
-        return
-      end
-      local entries = {}
-      local truncated = false
-      if res.code == 0 and type(res.stdout) == "string" then
-        local lines = vim.split(res.stdout, "\n", { plain = true, trimempty = true })
-        entries, truncated = parse_file_lines(lines, max_files, include_dirs)
-      elseif use_query == "" then
-        entries, truncated = scan_files_lua(norm_cwd, max_files, include_hidden)
-      end
-      if use_query == "" then
-        file_cache[norm_cwd] = { files = entries, truncated = truncated, fetched_at_ms = now_ms() }
-      end
-      cb(entries, truncated)
-    end)
-  end)
 
-  if not ok then
-    local entries, truncated = scan_files_lua(norm_cwd, max_files, include_hidden)
-    if use_query == "" then
-      file_cache[norm_cwd] = { files = entries, truncated = truncated, fetched_at_ms = now_ms() }
+    local function fallback()
+      deliver(scan_files_lua(norm_cwd, max_files, include_hidden, use_query))
     end
-    cb(entries, truncated)
-    return nil
-  end
+    if not cmd then
+      return fallback()
+    end
 
-  proc = obj
-  return function()
-    cancelled = true
-    if proc then
-      pcall(function()
-        proc:kill(15)
+    local ok, obj = pcall(vim.system, cmd, { cwd = norm_cwd, text = not git }, function(res)
+      if cancelled then return end
+      vim.schedule(function()
+        if cancelled then return end
+        if res.code ~= 0 or type(res.stdout) ~= "string" then
+          return fallback()
+        end
+        local lines = vim.split(res.stdout, git and "\0" or "\n", { plain = true, trimempty = true })
+        local filter = (include_dirs or use_query:sub(-1) == "/") and use_query or ""
+        local entries, truncated = parse_file_lines(lines, max_files, include_dirs, filter, hide_dotfiles)
+        -- fd matches names before appending "/" to directories. Regular files
+        -- ending like the requested directory can exhaust its candidate limit.
+        if not include_dirs and filter ~= "" and not truncated and #lines >= limit then
+          return search(use_query, limit * 2)
+        end
+        deliver(entries, truncated, lines)
       end)
+    end)
+    if not ok then
+      return fallback()
     end
+    proc = obj
+  end
+
+  search(cached and cached.truncated and query or "")
+  if not proc then return end
+  return function()
+    if cancelled then return end
+    cancelled = true
+    if pending_files[norm_cwd] == request then
+      pending_files[norm_cwd] = nil
+    end
+    pcall(function() proc:kill(15) end)
   end
 end
 
@@ -1809,7 +1898,7 @@ function M.get_completions(session, line, row0, col0, callback, around)
   elseif trigger.kind == "file" then
     local cwd = session.cwd or vim.fn.getcwd()
     local done = false
-    return M.list_files_async(cwd, trigger.query, function(entries, truncated)
+    return M.list_files_async(cwd, trigger.query, function(entries, truncated, filtered)
       if done then
         return
       end
@@ -1820,7 +1909,7 @@ function M.get_completions(session, line, row0, col0, callback, around)
       end
       callback({
         is_incomplete_forward = truncated,
-        is_incomplete_backward = truncated,
+        is_incomplete_backward = truncated or filtered,
         items = items,
       })
     end)

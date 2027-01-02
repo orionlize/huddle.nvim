@@ -115,6 +115,14 @@ function M.get(name)
   if workflow.provider ~= nil and workflow.provider ~= false and type((config.options.providers or {})[workflow.provider]) ~= "table" then
     return nil, string.format("the workflow %s has the unknown provider %s", name, tostring(workflow.provider))
   end
+  if workflow.env ~= nil and type(workflow.env) ~= "table" then
+    return nil, string.format("the workflow %s has an env that is not a table", name)
+  end
+  for key, value in pairs(workflow.env or {}) do
+    if type(key) ~= "string" or type(value) ~= "string" then
+      return nil, string.format("the workflow %s has an env with %s, which needs a name and a string", name, tostring(key))
+    end
+  end
   if workflow.agents ~= nil and type(workflow.agents) ~= "table" then
     return nil, string.format("the workflow %s has agents that are not a table", name)
   end
@@ -230,7 +238,7 @@ local function default_provider(agent, settings, preferred)
   local role_model = role and type(role.model) == "string" and role.model or nil
   local fixed_model = settings.model or role_model
   local wanted = config.options.default_provider
-  local names = config.provider_names()
+  local names = config.selected_providers()
   if role and role.permission == "read-only" then
     -- Prefer a sandbox, then manual approval, when there is no usable review provider.
     local priority = { codex = 1, claude = 2 }
@@ -253,13 +261,13 @@ local function default_provider(agent, settings, preferred)
   end
   for _, name in ipairs(names) do
     -- A model is only for its own provider, so there is no other choice with one.
-    if type(config.options.providers[name]) == "table" and can_start(name) then
+    if config.is_usable(name) then
       return name
     elseif fixed_model then
       break
     end
   end
-  return nil, string.format("no provider can be started for %s (see :checkhealth huddle)", agent)
+  return nil, string.format("no provider can be started for %s (see :checkhealth huddle and :Huddle provider)", agent)
 end
 
 M.default_provider = default_provider
@@ -412,15 +420,53 @@ local function usage_parts(usage, secs)
   return parts
 end
 
----What the runs of the workflows in a channel took, for `/stats`.
+---What the goals of `/delegate` in a channel took, as a whole and by part.
+---@param group huddle.Group
+---@return string[] lines
+local function goal_stats(group)
+  local lines = {}
+  local goals = group:delegations()
+  for i = #goals, 1, -1 do
+    local goal = goals[i]
+    if goal.turns > 0 then
+      local usage = goal.usage
+      local total = vim.list_extend({
+        string.format("%d round%s", goal.rounds, goal.rounds == 1 and "" or "s"),
+        string.format("%d turn%s", goal.turns, goal.turns == 1 and "" or "s"),
+      }, usage_parts(usage, goal.secs))
+      if usage and usage.input > 0 and usage.cached > 0 then
+        total[#total + 1] = string.format("%.1f%% of the input from the cache", 100 * usage.cached / usage.input)
+      end
+      vim.list_extend(lines, { "", string.format("## %s · %s · %s", goal.lead, os.date("%Y-%m-%d %H:%M", goal.time), table.concat(total, " · ")), "", (vim.fn.strcharpart(goal.goal:gsub("%s+", " "), 0, 200)), "" })
+      for _, part in ipairs(goal.parts) do
+        local parts = usage_parts(part.usage)
+        if part.turns > 1 then
+          table.insert(parts, 1, part.turns .. " turns")
+        end
+        parts[#parts + 1] = part.resumes and "resumes #r" .. part.resumes
+        parts[#parts + 1] = part.outcome or not part.answered and "no answer" or nil
+        parts[#parts + 1] = part.answer and "#r" .. part.answer
+        local when = part.kind == "root" and "start" or (part.kind == "collect" and "after round " or "round ") .. part.round
+        lines[#lines + 1] = string.format("- %s, %s: %s", when, part.name, table.concat(parts, " · "))
+      end
+    end
+  end
+  return #lines > 0 and vim.list_extend({ "# Goals of /delegate and /goal, newest first" }, lines) or lines
+end
+
+---What the goals and the runs of the workflows in a channel took, for `/stats`.
 ---@param group huddle.Group
 ---@return string[]? lines, string? err
 function M.stats(group)
   local runs = vim.tbl_filter(function(run)
     return run.ran > 0
   end, group:workflow_runs())
+  local goals = goal_stats(group)
   if #runs == 0 then
-    return nil, "no answer of a workflow in this channel yet"
+    if #goals > 0 then
+      return goals
+    end
+    return nil, "no answer of a workflow or /delegate in this channel yet"
   end
   local sums, names = {}, {}
   for _, run in ipairs(runs) do
@@ -433,7 +479,8 @@ function M.stats(group)
     sum.usage = util.add_usage(sum.usage, run.usage)
   end
   table.sort(names)
-  local lines = { "# Average of a run", "" }
+  local lines = vim.list_extend(goals, #goals > 0 and { "" } or {})
+  vim.list_extend(lines, { "# Average of a run", "" })
   for _, name in ipairs(names) do
     local sum = sums[name]
     local mean = sum.usage and vim.tbl_extend("force", sum.usage, {}) or nil

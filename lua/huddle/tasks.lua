@@ -140,7 +140,13 @@ function M.open(view)
         return
       end
       if not entry.task then
-        util.notify(entry.name .. " has no answer yet; @ mentions it in the prompt", vim.log.levels.INFO)
+        local hint = "@ mentions it in the prompt"
+        if view.session:is_lead(entry.name) then
+          hint = "give it a goal with /delegate @" .. view.session.topics[entry.name].provider
+        elseif view.session:is_worker(entry.name) then
+          hint = "start a new goal with /delegate"
+        end
+        util.notify(entry.name .. " has no answer yet; " .. hint, vim.log.levels.INFO)
         return
       end
       local ok, err = action(entry.task)

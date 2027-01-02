@@ -1048,7 +1048,7 @@ function ClaudeDriver:_emit_result_usage(msg)
   for name, mu in pairs(type(msg.modelUsage) == "table" and msg.modelUsage or {}) do
     if type(mu) == "table" and type(mu.contextWindow) == "number" then
       largest = math.max(largest or 0, mu.contextWindow)
-      if name == self._answer_model or mu.canonicalModel == self._answer_model then
+      if self._answer_model and (name == self._answer_model or mu.canonicalModel == self._answer_model) then
         size = mu.contextWindow
       end
     end

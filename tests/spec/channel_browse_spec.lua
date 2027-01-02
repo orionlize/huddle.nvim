@@ -582,7 +582,6 @@ local function cursor_to(h, pattern)
 end
 
 run_test("card: a message to several agents has a line for each, and za opens one answer or all", function()
-  t.with_live_mode(function()
   with_group(function(h)
     h.say("/add mock_claude:a,mock_codex:b,mock_agy:c @a one @b two @c after:a three")
     h.wait_prompt("a", 1)
@@ -648,11 +647,9 @@ run_test("card: a message to several agents has a line for each, and za opens on
     h.has("▸ Agents · 2/3 completed\na            Done")
     h.lacks("ANSWER_A")
   end)
-  end)
 end)
 
 run_test("card: a message to one agent has none, and a focus shows the message and the answer of its agent", function()
-  t.with_live_mode(function()
   with_group(function(h)
     h.say("/add mock_claude:a,mock_codex:b BOTH")
     h.wait_prompt("a", 1)
@@ -675,11 +672,9 @@ run_test("card: a message to one agent has none, and a focus shows the message a
     h.has("▸ Agents · 2/2 completed")
     h.lacks("ANSWER_B")
   end)
-  end)
 end)
 
 run_test("card: a later message in the same turn takes over the line of its agent only", function()
-  t.with_live_mode(function()
   with_group(function(h)
     h.say("/add mock_claude:a,mock_codex:b BOTH")
     h.wait_prompt("a", 1)
@@ -708,11 +703,9 @@ run_test("card: a later message in the same turn takes over the line of its agen
     h.v:toggle_block_at_cursor()
     assert_true(vim.api.nvim_get_current_line():match("^## a") ~= nil, "at the answer")
   end)
-  end)
 end)
 
 run_test("card: a channel that is shown again opens the first new answer", function()
-  t.with_live_mode(function()
   with_group(function(h)
     h.say("/add mock_claude:a,mock_codex:b BOTH")
     h.wait_prompt("a", 1)
@@ -727,5 +720,63 @@ run_test("card: a channel that is shown again opens the first new answer", funct
     h.has("ANSWER_A")
     h.lacks("ANSWER_B")
   end)
+end)
+
+run_test("search: enforces MAX_RESULTS cap, h/w time units, @/instance from-matching, missing time, and UTF-8 snippet truncation", function()
+  with_group(function(h)
+    local path = h.group.log_path(h.cwd)
+    vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+    local now = os.time()
+    local lines = {}
+    -- 205 timestamped messages sharing the same time + 1 timeless message + 1 long UTF-8 message
+    for i = 1, 205 do
+      lines[#lines + 1] = vim.json.encode({ from = "user", text = "bulk_hit_" .. i, time = now - 60 })
+    end
+    lines[#lines + 1] = vim.json.encode({ from = "user", text = "timeless_hit" })
+    lines[#lines + 1] = vim.json.encode({
+      from = "dev#02",
+      id = 1,
+      provider = "mock_codex",
+      text = ("前缀"):rep(35) .. "目标关键字" .. ("后缀"):rep(40),
+      time = now - 30,
+    })
+    vim.fn.writefile(lines, path)
+
+    -- MAX_RESULTS = 200 cap with more = true and reverse tie-breaking for equal timestamps
+    local res, more = search.run(h.cwd, assert(search.parse("bulk_hit")))
+    assert_true(#res == search.MAX_RESULTS and more == true, vim.inspect({ #res, more }))
+    assert_true(res[1].msg.text == "bulk_hit_205" and res[200].msg.text == "bulk_hit_6", vim.inspect({ res[1].msg.text, res[200].msg.text }))
+
+    -- Relative h/d/w units with fixed clock, from:@dev#01 stripping @ and matching base name dev#02, from:you -> user, invalid in:
+    local fixed_now, orig_time = 1700000000, os.time
+    with_stubs(os, {
+      time = function(tbl)
+        return tbl == nil and fixed_now or orig_time(tbl)
+      end,
+    }, function()
+      local q_hw = assert(search.parse("bulk_hit since:2h until:0h"))
+      assert_true(q_hw.since == fixed_now - 2 * 3600 and q_hw.until_ == fixed_now, vim.inspect(q_hw))
+      local q_d = assert(search.parse("since:3d"))
+      assert_true(q_d.since == fixed_now - 3 * 86400, vim.inspect(q_d))
+      local q_w = assert(search.parse("since:2w"))
+      assert_true(q_w.since == fixed_now - 2 * 7 * 86400, vim.inspect(q_w))
+    end)
+    assert_true(assert(search.parse("from:you")).from == "user", "you -> user")
+    local _, bad_in = search.parse("in:bad/name")
+    assert_true(bad_in ~= nil, "invalid channel name in in:")
+
+    -- Timeless message excluded when since/until is present, included otherwise
+    assert_true(#search.run(h.cwd, assert(search.parse("timeless_hit"))) == 1, "timeless found without time filter")
+    assert_true(#search.run(h.cwd, assert(search.parse("timeless_hit since:1d"))) == 0, "timeless excluded with since:")
+
+    -- from:@dev matches dev#02 and long multibyte snippet matches exact UTF-8 character slice with ellipsis
+    local utf8_res = search.run(h.cwd, assert(search.parse("目标关键字 from:@dev")))
+    assert_true(#utf8_res == 1, vim.inspect(utf8_res))
+    local parts = vim.split(utf8_res[1].label, " · ", { plain = true })
+    local snip = parts[#parts]
+    local want_snip = "..." .. ("前缀"):rep(20) .. "目标关键字" .. ("后缀"):rep(37) .. "后..."
+    assert_true(snip == want_snip, "snippet mismatch: " .. vim.inspect({ got = snip, want = want_snip }))
+    local utf8_ok, positions = pcall(vim.str_utf_pos, snip)
+    assert_true(utf8_ok and #positions == 126, vim.inspect({ utf8_ok, positions and #positions }))
   end)
 end)

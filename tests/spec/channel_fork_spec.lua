@@ -75,6 +75,8 @@ run_test("fork: agents go on in copies of their sessions, and the channels are s
     for _, name in ipairs({ "cx", "ag", "cl" }) do
       h.wait_prompt(name, 1)
     end
+    -- The mock returns the same id for every new process. Give the source a distinct one.
+    h.g.members.ag:_on_event({ type = "session", session_id = "agy-source" })
     h.g.members.cl:_on_event({ type = "session", session_id = "cl-1" })
     h.done("cx", "CX ONE")
     h.done("ag", "AG ONE")
@@ -85,7 +87,16 @@ run_test("fork: agents go on in copies of their sessions, and the channels are s
 
     refused(h, h.v, "/fork a b", "a channel name has only")
     refused(h, h.v, "/fork main", "there is a channel main already")
-    local c = fork(h, "/fork try", "try")
+    -- Fork 3.25 seconds into cx's turn. Idle agents use the fork time itself.
+    local c
+    local turn_ns = h.running("cx").turn_ns
+    t.with_stubs(vim.uv, {
+      gettimeofday = function() return 1800000000, 750000 end,
+      hrtime = function() return turn_ns + 3250000000 end,
+    }, function()
+      c = fork(h, "/fork try", "try")
+    end)
+    h.noted("unfinished tasks stay in #main; #try has only their messages")
     assert_true(#h.non_acks() == 5 and h.g._running.cx, "the source is not changed")
     assert_true(#c.g._tasks == 0 and #c.g:answers(10) == 3, "answers are copied, tasks are not")
     c.v:render_now()
@@ -99,7 +110,7 @@ run_test("fork: agents go on in copies of their sessions, and the channels are s
     lacks(p, "CX TWO")
     lacks(p, "FIRST")
     local start = c.starts[1]
-    assert_true(start.resume == ids.cx and start.fork_at < os.time() + 1, vim.inspect(start))
+    assert_true(start.resume == ids.cx and start.fork_at == 1799999997.5, vim.inspect(start))
     -- Its first turn there was before the fork, the second one was not.
     assert_true(c.g.members.cx.session_id == ids.cx .. "-copy-t0", c.g.members.cx.session_id)
     c.done("cx", "FORK ONE")
@@ -110,8 +121,17 @@ run_test("fork: agents go on in copies of their sessions, and the channels are s
     p = c.say("@ag go on", 1)
     has(p, "You are \"ag\"")
     has(p, "AG ONE")
-    assert_true(c.g.members.ag.session_id ~= ids.ag or not c.g.members.ag.resume_id, "not the session of the source")
+    local attempt, fallback = c.starts[2], c.starts[3]
+    assert_true(attempt.name == "ag" and attempt.resume == "agy-source" and attempt.fork_at == 1800000000.75, vim.inspect(c.starts))
+    assert_true(fallback.name == "ag" and not fallback.resume and not fallback.fork_at, vim.inspect(c.starts))
+    assert_true(c.g.members.ag.session_id == "agy-conv-1" and not c.g.members.ag.resume_id, "fresh session")
+    assert_true(vim.iter(c.g.members.ag.blocks):any(function(block)
+      return block.kind == "notice" and block.level == "warn"
+        and block.text == "The earlier session could not be copied. This is a new one, which gets the messages of the topic."
+    end), "the fresh agent log explains why the session was not copied")
     c.done("ag", "AG FORK")
+    assert_true(h.g.members.ag.session_id == ids.ag and ids.ag == "agy-source", "source session unchanged")
+    lacks(table.concat(vim.fn.readfile(h.g:path()), "\n"), "AG FORK")
 
     -- A custom command cannot copy its session, so the agent gets the messages of its topic.
     p = c.say("@cl go on", 1)
@@ -341,5 +361,44 @@ run_test("log: /clear clears the agent log view and keeps following its new sess
     wait_for(function() return vim.api.nvim_get_current_buf() == log.buf end, 1000, "switches to cleared live log")
     assert_true(#log.session.blocks == 0, "live log cleared")
     lacks(t.buf_text(log.buf), "SECOND_A")
+  end)
+end)
+
+run_test("fork: a failed copy leaves neither a partial channel nor a change to the source", function()
+  with_group(function(h)
+    h.say("source note")
+    h.say("/about source description")
+    local path = h.group.log_path(h.cwd, "copy")
+    local before = vim.fn.readfile(h.g:path())
+    local write, rename = vim.fn.writefile, vim.fn.rename
+    for _, failure in ipairs({ "write", "rename" }) do
+      local reached = false
+      t.with_stubs(vim.fn, {
+        writefile = function(lines, file, ...)
+          if file == path .. ".tmp" and failure == "write" then
+            reached = true
+            write({ "partial" }, file)
+            return -1
+          end
+          return write(lines, file, ...)
+        end,
+        rename = function(from, to)
+          if to == path and failure == "rename" then
+            reached = true
+            return -1
+          end
+          return rename(from, to)
+        end,
+      }, function()
+        local ok, err = h.g:fork("copy")
+        assert_true(reached and not ok, failure)
+        has(err, "could not write")
+      end)
+      assert_true(not vim.uv.fs_stat(path) and not vim.uv.fs_stat(path .. ".tmp"), "no partial copy")
+      assert_true(not vim.uv.fs_stat(require("huddle.channel_meta").path(path)), "no metadata")
+      assert_true(vim.deep_equal(vim.fn.readfile(h.g:path()), before), "source preserved")
+    end
+    assert_true(h.g:fork("copy"))
+    has(table.concat(vim.fn.readfile(path), "\n"), "source note")
   end)
 end)
